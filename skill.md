@@ -46,22 +46,26 @@ https://www.cometchat.com/docs/agent-skills#more-agents-through-the-skills-cli
 
 Then reload the skills (restart the agent if it doesn't pick them up) and follow the
 `cometchat` skill. It plans the work with the user, shows which files it will create or
-change, and writes the code once the user approves.
+change, and writes the code once the user approves. If you can't reload or restart in this
+session, don't stop here: read the `SKILL.md` files the installer just wrote (it prints the
+folder) and follow the `cometchat` skill from there; if you can't read them either, carry on
+with step 2.
 
 | The user's project | Install | Then ask |
 | --- | --- | --- |
-| React (Vite, Next.js, React Router, Astro, Create React App) | `npx @cometchat/skills add` | `add chat to my app` |
-| Angular | `npx @cometchat/skills add` | `add chat to my app` |
-| React Native (bare or Expo) | `npx @cometchat/skills add` | `add chat to my app` |
-| iOS (Swift) | `npx @cometchat/skills add` | `add chat to my app` |
-| Android (Jetpack Compose or Kotlin Views) | `npx @cometchat/skills add` | `add chat to my app` |
-| Flutter | `npx @cometchat/skills add` | `add chat to my app` |
-| Calling only, no UI Kit | `npx @cometchat/skills add --family <js-calls, react-native-calls, ios-calls, android-calls or flutter-calls>` | `add voice and video calling to my app` |
-| Android chat with its own UI (Chat SDK v5) | `npx @cometchat/skills add --family android-sdk` | `build chat with my own UI using the CometChat Android SDK` |
+| React, Angular, React Native, iOS, Android or Flutter (any of their usual setups) | `npx @cometchat/skills add` | `add chat to my app`, or `add voice and video calling to my app` |
+| Calling only, with your own call UI (no UI Kit) | `npx @cometchat/skills add --family <js-calls, react-native-calls, ios-calls, android-calls or flutter-calls>` | `add voice and video calling with my own call UI` |
+| Android chat with your own UI (Chat SDK v5) | `npx @cometchat/skills add --family android-sdk` | `build chat with my own UI using the CometChat Android SDK` |
+
+Calling is part of the UI Kits, so each UI Kit family installs its calling skill too and uses
+the kit's built-in call buttons and incoming-call UI. Pick a `*-calls` family only when the
+app doesn't use a CometChat UI Kit and you're writing the call UI yourself.
 
 The skills build with the current UI Kits: React v7, Angular v5, React Native v5,
 iOS v5, Android v6 and Flutter v6.
 
+- **The installer fails** (no network, no write access to the npm cache or the agent's
+  skills folder, or a sandbox that blocks `npx`): skip to step 2.
 - **No app in the folder yet**, or the installer can't tell the platform (for example
   at a monorepo root): create the app or `cd` into it first, or name the platform with
   `--family react|angular|react-native|ios|android|flutter`.
@@ -91,12 +95,11 @@ The docs tools work without signing in: `search_cometchat_docs`,
 `get_cometchat_implementation_bundle` (ready-made recipes per platform). Read the
 `cometchat://skills/overview` resource first.
 
-The account tools (`cometchat_*`) act on the user's CometChat account after the user
-signs in. The first call opens the sign-in page in their browser. To get credentials:
-`cometchat_whoami`, then `cometchat_list_apps`, ask the user which existing app to use,
-then `cometchat_get_app_credentials`. Write the values into the project's env or config
-file; don't echo them back. If the user can't sign in, ask them to copy the credentials
-from the dashboard instead.
+The account tools (`cometchat_*`) act on the user's account after they sign in; the first
+call opens the sign-in page in their browser. For credentials: `cometchat_whoami`, then
+`cometchat_list_apps`, ask which existing app to use, then `cometchat_get_app_credentials`.
+Write the values into the project's env or config file; don't echo them back. If the user
+can't sign in, ask them to copy the credentials from the dashboard.
 
 Full guide: https://www.cometchat.com/docs/mcp-server
 
@@ -108,14 +111,11 @@ Full guide: https://www.cometchat.com/docs/mcp-server
   https://www.cometchat.com/docs/_llms/chat-and-messaging/ui-kits/react.txt
 - Every page is available as Markdown: add `.md` to its URL, for example
   https://www.cometchat.com/docs/ui-kit/react/overview.md
-- A path that doesn't exist returns HTTP 404 with a "Page not found" page. (The site
-  used to redirect such paths to the docs home with HTTP 200, so a cached response may
-  still show the heading `# Home`.) Either way the path is wrong: look it up in the
-  index rather than guessing.
-- Versions: a path with a version segment (`/v4/`, `/v5/`, `/v6/`) is that older or
-  specific version, and the start-here paths below are the current ones. The Android
-  Chat SDK is the exception: its current version (v5) is under `/sdk/android/v5/`, and
-  `/sdk/android/<page>` without it is the previous major version (v4).
+- A path that doesn't exist returns HTTP 404. An older cached response may instead show the
+  docs home (`# Home`) with HTTP 200; either way the path is wrong, so look it up in the index.
+- Versions: a path with a version segment (`/v4/`, `/v5/`, `/v6/`) is that specific version;
+  the start-here paths below are current. The Android Chat SDK is the exception — current
+  (v5) is `/sdk/android/v5/`, and `/sdk/android/<page>` is the previous major (v4).
 - Plans and prices: https://www.cometchat.com/pricing.md (Markdown, written for agents).
   Read it instead of quoting prices or plan limits from memory.
 
@@ -123,22 +123,26 @@ Start from the overview for the user's platform:
 
 | Building | Start here |
 | --- | --- |
-| A chat UI with prebuilt components | `/ui-kit/react/overview`, `/ui-kit/angular/overview`, `/ui-kit/react-native/overview`, `/ui-kit/ios/overview`, `/ui-kit/android/overview`, `/ui-kit/flutter/overview` |
-| Chat with your own UI | `/sdk/javascript/overview`, `/sdk/react-native/overview`, `/sdk/ios/overview`, `/sdk/android/v5/overview`, `/sdk/flutter/overview` |
-| Voice and video calling | `/calls/javascript/overview`, `/calls/react-native/overview`, `/calls/ios/overview`, `/calls/android/overview`, `/calls/flutter/overview` |
+| A chat UI with prebuilt components | `/ui-kit/<react, angular, react-native, ios, android or flutter>/overview` |
+| Chat with your own UI | `/sdk/<javascript, react-native, ios or flutter>/overview`, and `/sdk/android/v5/overview` |
+| Voice and video calling | `/calls/<javascript, react-native, ios, android or flutter>/overview` |
 | Server-side operations | `/rest-api/chat-apis` |
 
 All paths are under https://www.cometchat.com/docs.
 
 ## Facts to get right
 
-| Item | Where it comes from | Used for |
-| --- | --- | --- |
-| App ID | CometChat dashboard → your app → API & Auth Keys | Every SDK and UI Kit init, REST API URLs |
-| Region | Same place: `us`, `eu` or `in` | SDK init, REST API URLs |
-| Auth Key | Same place | Client login during development only |
-| REST API key | Same place (`fullAccess` or `authOnly` scope) | Server-side REST calls, in the `apikey` header. Never in client code |
-| Auth token | Your server: `POST /users/{uid}/auth_tokens` | Production client login |
+These four come from the CometChat dashboard → your app → API & Auth Keys:
+
+| Item | Used for |
+| --- | --- |
+| App ID | Every SDK and UI Kit init, REST API URLs |
+| Region (`us`, `eu` or `in`) | SDK init, REST API URLs |
+| Auth Key | Client login during development only |
+| REST API key (`fullAccess` or `authOnly`) | Server-side REST calls, in the `apikey` header. Never in client code |
+
+An auth token, for production client login, comes from the user's server:
+`POST /users/{uid}/auth_tokens`.
 
 - REST API base URL: `https://<appId>.api-<region>.cometchat.io/v3`
 - Initialize, then log in, then render. A UI Kit component rendered before `init` and
