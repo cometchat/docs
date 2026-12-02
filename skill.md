@@ -54,7 +54,7 @@ with step 2.
 | The user's project | Install | Then ask |
 | --- | --- | --- |
 | React, Angular, React Native, iOS, Android or Flutter (any of their usual setups) | `npx @cometchat/skills add` | `add chat to my app`, or `add voice and video calling to my app` |
-| Calling only, with your own call UI (no UI Kit) | `npx @cometchat/skills add --family <js-calls, react-native-calls, ios-calls, android-calls or flutter-calls>` | `add voice and video calling with my own call UI` |
+| Calling only, with your own call UI (no UI Kit) | `npx @cometchat/skills add --family <js-calls, react-native-calls, ios-calls, android-calls or flutter-calls>` | `add voice and video calling with my own call UI`, or `add voice and video calling to my app` — with only a `*-calls` family installed there is no UI Kit calling skill for the shorter phrase to reach, so either works |
 | Android chat with your own UI (Chat SDK v5) | `npx @cometchat/skills add --family android-sdk` | `build chat with my own UI using the CometChat Android SDK` |
 
 Calling is part of the UI Kits, so each UI Kit family installs its calling skill too and uses
