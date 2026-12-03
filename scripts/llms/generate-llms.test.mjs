@@ -153,3 +153,31 @@ test('nav entries are listed as the page they serve: url frontmatter and redirec
   assert.ok(warnings.some((w) => /\/api\/moved is in the navigation but docs\.json redirects it/.test(w)));
   assert.ok(warnings.some((w) => /\/api\/broken resolves to \/api\/nowhere, which has no page/.test(w)));
 });
+
+test('summary, start-here notes, section overrides, platform topics and the older-versions line', () => {
+  const { root, config } = fixture();
+  const { llms, full, errors } = build(root, {
+    ...config,
+    summary: 'Docs for every X product.',
+    startHereNotes: { agents: 'Run `npx x add`.' },
+    sectionAbout: { 'Chat > Kits > React': 'The React kit.' },
+    platformTopics: ['kit/a', { page: 'old', label: 'Kit A again' }],
+    llmsDescriptionMax: 12,
+    olderVersions: 'Older versions are at the end of llms-full.txt.',
+  });
+  assert.deepEqual(errors, []);
+  assert.match(llms, /^# X Docs\n\n> Docs for every X product\.\n/, 'the summary replaces docs.json description');
+  assert.match(full, /^# X Docs: every page\n\n> Docs for every X product\.\n/);
+  assert.match(llms, /\[Agent skills\]\(https:\/\/x\.test\/docs\/agents\.md\): Run `npx x…\n/, 'the note replaces the page description');
+  assert.doesNotMatch(llms, /Install skills/);
+  assert.match(llms, /React v2 index\]\(https:\/\/x\.test\/docs\/kit\/llms-react-v2\.md\): The React…/);
+  const essentials = llms.split('## Platform essentials')[1]?.split('\n## ')[0] ?? '';
+  assert.match(essentials, /\[Kit A\]\(https:\/\/x\.test\/docs\/kit\/a\.md\)/);
+  assert.equal(essentials.match(/kit\/a\.md/g).length, 2, 'a redirected topic is listed as the page it serves');
+  assert.match(essentials, /- \[Kit A again\]\(https:\/\/x\.test\/docs\/kit\/a\.md\)/, 'a topic label replaces the page title');
+  assert.match(llms, /\[APIs\]\(https:\/\/x\.test\/docs\/api\/create-user\.md\): Creates a…/, 'llms.txt descriptions are capped');
+  assert.match(full, /\[Create user\]\(https:\/\/x\.test\/docs\/api\/create-user\.md\): Creates a user\./, 'llms-full keeps full descriptions');
+  assert.match(essentials, /OpenAPI spec: api\.json\]\(https:\/\/x\.test\/docs\/api\.json\)/, 'specs move into the essentials, with full URLs');
+  assert.doesNotMatch(llms.split('## Optional')[1], /OpenAPI spec/);
+  assert.match(llms, /## Older versions \(legacy\)\n\n- \[Older and beta versions\]\(https:\/\/x\.test\/docs\/llms-full\.txt\): Older versi…/);
+});

@@ -222,16 +222,26 @@ export function build(root, config) {
   };
 
   // ---- llms.txt ----
-  const L = [`# ${config.title}`, '', `> ${oneLine(docs.description)}`, '', ...config.intro.flatMap((p) => [p, '']), '## Start here', ''];
+  // Descriptions in llms.txt are cut to llmsDescriptionMax characters to keep the entry point small.
+  const short = (d) => (config.llmsDescriptionMax ? oneLine(d, config.llmsDescriptionMax) : d);
+  const entry = (label, url, desc) => item(label, url, short(desc));
+  // The summary names every product; docs.json's description (also the home page's) only names chat and calling.
+  const summary = oneLine(config.summary || docs.description);
+  const L = [`# ${config.title}`, '', `> ${summary}`, '', ...config.intro.flatMap((p) => [p, '']), '## Start here', ''];
   for (const s of sections.filter((x) => startsWith(x.trail, startHere))) {
-    for (const p of s.pages.filter(isPage)) { const t = served(p.page); L.push(item(meta(t).title, link(t), meta(t).description)); }
+    for (const p of s.pages.filter(isPage)) {
+      const t = served(p.page);
+      // A note from the config replaces the page's own description (e.g. to give the install command).
+      L.push(entry(meta(t).title, link(t), config.startHereNotes?.[t] ?? meta(t).description));
+    }
   }
   for (const top of tops) {
     const lines = [];
     const topIndex = indexFor(top.trail);
     const firstOf = (s) => served((s.pages.find(isPage) ?? s.pages[0]).page) ?? s.pages[0].page;
-    const about = (s) => meta(firstOf(s)).description;
-    if (topIndex) lines.push(item(`${top.name} index (all pages, current version)`, link(topIndex), about(top.sections[0])));
+    // What a section is about: a config override, else its first page's description.
+    const about = (s) => config.sectionAbout?.[key(s.trail)] ?? meta(firstOf(s)).description;
+    if (topIndex) lines.push(entry(`${top.name} index (all pages, current version)`, link(topIndex), about(top.sections[0])));
     const covered = []; // trails below the top level that have a tab-level index
     for (const s of top.sections) {
       if (startsWith(s.trail, startHere) || s.pages.every((p) => p.page === 'index')) continue;
@@ -240,28 +250,47 @@ export function build(root, config) {
       const label = sectionLabel(s, top) + (s.version ? ` ${s.version}` : '');
       if (own && own !== topIndex) {
         covered.push(s.trail);
-        lines.push(item(`${label} index`, link(own), about(s)));
+        lines.push(entry(`${label} index`, link(own), about(s)));
       } else {
         const first = firstOf(s);
-        lines.push(item(label, link(first), meta(first).description));
+        lines.push(entry(label, link(first), meta(first).description));
       }
       for (const extra of config.extraIndexes?.[key(s.trail)] ?? []) {
         const v = s.older.find((o) => o.version === extra.version);
         const d = v?.pages[0] ? meta(v.pages[0].page).description : '';
-        lines.push(item(`${sectionLabel(s, top)} ${extra.version} (${extra.label}) index`, link(extra.page), d));
+        lines.push(entry(`${sectionLabel(s, top)} ${extra.version} (${extra.label}) index`, link(extra.page), d));
       }
     }
     if (lines.length) L.push('', `## ${top.name}`, '', ...lines);
   }
+  // Platform topics every integration needs, then the OpenAPI specs (full URLs, so an agent has a host).
+  if (config.platformTopics?.length) {
+    L.push('', `## ${config.platformTopicsHeading ?? 'Platform essentials'}`, '');
+    // An entry is a page path, or { page, label } when the page's own title is too generic ("Overview").
+    for (const topic of config.platformTopics) {
+      const p = typeof topic === 'string' ? topic : topic.page;
+      const t = served(p) ?? p;
+      L.push(entry((typeof topic === 'object' && topic.label) || meta(t).title, link(t), meta(t).description));
+    }
+    for (const spec of [].concat(docs.openapi ?? [])) {
+      if (typeof spec === 'string' && !/^https?:/.test(spec)) L.push(entry(`OpenAPI spec: ${spec}`, `${base}/${spec.replace(/^\//, '')}`, ''));
+    }
+  }
+  if (config.olderVersions) {
+    L.push('', '## Older versions (legacy)', '');
+    L.push(entry('Older and beta versions', `${base}/llms-full.txt`, config.olderVersions));
+  }
   L.push('', '## Optional', '');
-  L.push(item('Every page, current versions (llms-full.txt)', `${base}/llms-full.txt`, 'Every current-version docs page with its description, grouped like the docs navigation, plus links to older versions.'));
-  for (const p of config.optional) L.push(item(meta(p).title, link(p), meta(p).description));
-  for (const spec of [].concat(docs.openapi ?? [])) {
-    if (typeof spec === 'string' && !/^https?:/.test(spec)) L.push(item(`OpenAPI spec: ${spec}`, `${base}/${spec.replace(/^\//, '')}`, ''));
+  L.push(entry('Every page, current versions (llms-full.txt)', `${base}/llms-full.txt`, 'Every current-version docs page with its description, grouped like the docs navigation, plus links to older versions.'));
+  for (const p of config.optional) L.push(entry(meta(p).title, link(p), meta(p).description));
+  if (!config.platformTopics?.length) {
+    for (const spec of [].concat(docs.openapi ?? [])) {
+      if (typeof spec === 'string' && !/^https?:/.test(spec)) L.push(entry(`OpenAPI spec: ${spec}`, `${base}/${spec.replace(/^\//, '')}`, ''));
+    }
   }
 
   // ---- llms-full.txt ----
-  const F = [`# ${config.title}: every page`, '', `> ${oneLine(docs.description)}`, '',
+  const F = [`# ${config.title}: every page`, '', `> ${summary}`, '',
     'Every page of the current version of each CometChat product, grouped like the docs navigation. Every link is the Markdown version of the page. For a shorter entry point use llms.txt; older versions are listed at the end.', ''];
   const seen = new Set();
   for (const top of tops) {
