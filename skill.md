@@ -51,6 +51,14 @@ session, don't stop here: read the `SKILL.md` files the installer just wrote (it
 folder) and follow the `cometchat` skill from there; if you can't read them either, carry on
 with step 2.
 
+Most agents load new skills in the same session (in Claude Code the user can run
+`/reload-skills` if they don't appear; in Gemini CLI, `/skills reload`). The MCP server
+the installer adds usually connects only after the agent restarts. Don't wait for it: the
+skills read the docs from the website until it connects. When you finish, tell the user to
+restart the agent once (Claude Code then asks them to approve `cometchat`) so the skills can
+use the server and fetch their credentials. Per-agent steps:
+https://www.cometchat.com/docs/agent-skills#after-installing
+
 | The user's project | Install | Then ask |
 | --- | --- | --- |
 | React, Angular, React Native, iOS, Android or Flutter (any of their usual setups) | `npx @cometchat/skills add` | `add chat to my app`, or `add voice and video calling to my app` |
@@ -83,6 +91,8 @@ Full guide: https://www.cometchat.com/docs/agent-skills
 ## 2. Connect the CometChat MCP server
 
 Use this if the installer didn't connect it, or if you can't run `npx` at all.
+A server added to the agent's config usually connects only after the agent restarts. If it
+isn't available yet, carry on with step 3 now and tell the user to restart once at the end.
 
 - URL: `https://mcp.cometchat.com/mcp` (remote, HTTP)
 - Claude Code: `claude mcp add --transport http cometchat https://mcp.cometchat.com/mcp`
@@ -114,8 +124,7 @@ Full guide: https://www.cometchat.com/docs/mcp-server
 - A path that doesn't exist returns HTTP 404. An older cached response may instead show the
   docs home (`# Home`) with HTTP 200; either way the path is wrong, so look it up in the index.
 - Versions: a path with a version segment (`/v4/`, `/v5/`, `/v6/`) is that specific version;
-  the start-here paths below are current. The Android Chat SDK is the exception — current
-  (v5) is `/sdk/android/v5/`, and `/sdk/android/<page>` is the previous major (v4).
+  the start-here paths below are current.
 - Plans and prices: https://www.cometchat.com/pricing.md (Markdown, written for agents).
   Read it instead of quoting prices or plan limits from memory.
 
@@ -124,7 +133,7 @@ Start from the overview for the user's platform:
 | Building | Start here |
 | --- | --- |
 | A chat UI with prebuilt components | `/ui-kit/<react, angular, react-native, ios, android or flutter>/overview` |
-| Chat with your own UI | `/sdk/<javascript, react-native, ios or flutter>/overview`, and `/sdk/android/v5/overview` |
+| Chat with your own UI | `/sdk/<javascript, react-native, ios or flutter>/overview`, and `/sdk/android/overview` |
 | Voice and video calling | `/calls/<javascript, react-native, ios, android or flutter>/overview` |
 | Server-side operations | `/rest-api/chat-apis` |
 
