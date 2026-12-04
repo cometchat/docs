@@ -147,12 +147,17 @@ test('nav entries are listed as the page they serve: url frontmatter and redirec
   page('api/auth-link.mdx', 'title: Auth\nurl : "/kit/a"');
   page('api/moved.mdx', 'title: Moved');
   page('api/broken.mdx', 'title: Broken');
-  const { full, errors, warnings } = build(root, config);
+  const { full, errors, warnings } = build(root, { ...config, redirectedNavAllowed: ['/api/moved', '/api/broken'] });
   assert.deepEqual(errors, []);
   assert.doesNotMatch(full, /github|auth-link|api\/moved|api\/broken/, 'link-only, redirected and dead entries are not listed as pages');
   assert.equal(full.match(/docs\/kit\/a\.md\)/g).length, 1, 'a page reached twice is listed once');
-  assert.ok(warnings.some((w) => /\/api\/moved is in the navigation but docs\.json redirects it/.test(w)));
+  assert.ok(warnings.some((w) => /\/api\/moved is in the navigation but docs\.json redirects it/.test(w)), 'an allowed redirected nav page only warns');
   assert.ok(warnings.some((w) => /\/api\/broken resolves to \/api\/nowhere, which has no page/.test(w)));
+
+  const strict = build(root, config).errors;
+  assert.equal(strict.filter((e) => /\/api\/moved is in the navigation but docs\.json redirects it to \/kit\/a#anchor, so readers never see it/.test(e)).length, 1, 'a redirected nav page is an error, reported once');
+  const stale = build(root, { ...config, redirectedNavAllowed: ['/api/moved', '/api/broken', 'kit/a'] }).errors;
+  assert.ok(stale.some((e) => /redirectedNavAllowed: \/kit\/a is not redirected in docs\.json: remove it/.test(e)), stale.join('\n'));
 });
 
 test('summary, start-here notes, section overrides, platform topics and the older-versions line', () => {

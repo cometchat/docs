@@ -203,6 +203,13 @@ export function build(root, config) {
   const linked = new Set(); // every page either file links to
   const strip = (u) => u.replace(/^\//, '').split('#')[0].replace(/\/$/, '');
   const redirects = new Map((docs.redirects ?? []).map((r) => [strip(r.source), r.destination]));
+  // A nav page that docs.json also redirects is never shown: the reader who clicks it lands elsewhere.
+  // That is an error unless llms.config.json redirectedNavAllowed lists the page on purpose.
+  const redirectedNavAllowed = new Set((config.redirectedNavAllowed ?? []).map(strip));
+  for (const p of redirectedNavAllowed) {
+    if (!redirects.has(p)) errors.push(`llms.config.json redirectedNavAllowed: /${p} is not redirected in docs.json: remove it`);
+  }
+  const fail = (m) => { if (!errors.includes(m)) errors.push(m); };
 
   // The page a nav entry actually serves: follows `url:` frontmatter and docs.json redirects
   // (Mintlify applies a redirect even when the source is also a page). null = leaves the docs site.
@@ -216,7 +223,11 @@ export function build(root, config) {
         return null;
       }
       if (/^https?:/.test(next)) return null;
-      if (redirects.has(p) && pageFile(root, p) && !meta(p).url) warnings.push(`/${p} is in the navigation but docs.json redirects it to ${next}`);
+      if (redirects.has(p) && pageFile(root, p) && !meta(p).url) {
+        const m = `/${p} is in the navigation but docs.json redirects it to ${next}`;
+        if (redirectedNavAllowed.has(p)) warnings.push(m);
+        else fail(`${m}, so readers never see it: remove the redirect or the nav entry, or list it in llms.config.json redirectedNavAllowed`);
+      }
       p = strip(next);
     }
     return p;
@@ -353,7 +364,7 @@ export function build(root, config) {
       for (const o of s.older) {
         const first = o.pages.find(isPage) && { page: served(o.pages.find(isPage).page) };
         const tag = (config.extraIndexes?.[key(s.trail)] ?? []).find((e) => e.version === o.version)?.label;
-        if (first) F.push(item(`${top.name} › ${sectionLabel(s, top)} ${o.version}${tag ? ` (${tag})` : ''}`, link(first.page), `${o.pages.length} pages.`));
+        if (first) F.push(item(`${top.name} › ${sectionLabel(s, top)} ${o.version}${tag ? ` (${tag})` : ''}`, link(first.page), `${o.pages.filter(isPage).length} pages.`));
       }
     }
   }
