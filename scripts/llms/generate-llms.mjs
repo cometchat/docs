@@ -1,10 +1,15 @@
 #!/usr/bin/env node
-// Builds llms.txt and llms-full.txt at the repo root from docs.json and page frontmatter.
-// Mintlify serves a root llms.txt / llms-full.txt instead of the ones it generates
-// (https://www.mintlify.com/docs/ai/llmstxt#custom-files), so these files are what agents get.
+// Builds llms.txt and llms-pages.txt at the repo root from docs.json and page frontmatter.
+// Mintlify serves a root llms.txt instead of the one it generates
+// (https://www.mintlify.com/docs/ai/llmstxt#custom-files), so that file is what agents get.
+// llms-full.txt is deliberately NOT committed: Mintlify keeps generating it with the full text and
+// code of every page, and agents rely on that corpus. --check fails if a root llms-full.txt appears,
+// and scripts/llms/check-full-corpus.mjs checks the deployed corpus still holds page bodies.
+// llms-pages.txt is our expanded index: every current-version page with its description.
 //
 //   node scripts/llms/generate-llms.mjs           write both files
-//   node scripts/llms/generate-llms.mjs --check   exit 1 if either file is out of date or a link is broken
+//   node scripts/llms/generate-llms.mjs --check   exit 1 if a file is out of date, a link is broken,
+//                                                 or something would override Mintlify's llms-full.txt
 //   --root <dir> / --config <file>                 run against another checkout (used by the tests)
 //
 // Wiring (which product index page belongs to which nav section) lives in llms.config.json.
@@ -172,6 +177,7 @@ const key = (trail) => trail.join(' > ');
 export function build(root, config) {
   const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
   const base = config.baseUrl.replace(/\/$/, '');
+  const pagesFile = config.pagesFile ?? 'llms-pages.txt';
   const meta = makeMeta(root, loadOpenApi(root, docs.openapi));
   const sections = collectSections(docs.navigation);
   const errors = [];
@@ -278,10 +284,11 @@ export function build(root, config) {
   }
   if (config.olderVersions) {
     L.push('', '## Older versions (legacy)', '');
-    L.push(entry('Older and beta versions', `${base}/llms-full.txt`, config.olderVersions));
+    L.push(entry('Older and beta versions', `${base}/${pagesFile}`, config.olderVersions));
   }
   L.push('', '## Optional', '');
-  L.push(entry('Every page, current versions (llms-full.txt)', `${base}/llms-full.txt`, 'Every current-version docs page with its description, grouped like the docs navigation, plus links to older versions.'));
+  L.push(entry(`Every page, current versions (${pagesFile})`, `${base}/${pagesFile}`, 'Every current-version docs page with its description, grouped like the docs navigation, plus links to older versions.'));
+  L.push(entry('Full text of every page (llms-full.txt)', `${base}/llms-full.txt`, config.fullCorpus?.description ?? 'The full text and code of every docs page in one file.'));
   for (const p of config.optional) L.push(entry(meta(p).title, link(p), meta(p).description));
   if (!config.platformTopics?.length) {
     for (const spec of [].concat(docs.openapi ?? [])) {
@@ -291,7 +298,7 @@ export function build(root, config) {
 
   // ---- llms-full.txt ----
   const F = [`# ${config.title}: every page`, '', `> ${summary}`, '',
-    'Every page of the current version of each CometChat product, grouped like the docs navigation. Every link is the Markdown version of the page. For a shorter entry point use llms.txt; older versions are listed at the end.', ''];
+    'Every page of the current version of each CometChat product, grouped like the docs navigation. Every link is the Markdown version of the page. For a shorter entry point use llms.txt; for the full text of every page use llms-full.txt; older versions are listed at the end.', ''];
   const seen = new Set();
   for (const top of tops) {
     F.push(`## ${top.name}`, '');
@@ -328,6 +335,16 @@ export function build(root, config) {
   for (const p of indexFiles) F.push(item(meta(p).title, link(p), meta(p).description));
 
   // ---- validation ----
+  // A committed llms-full.txt would replace Mintlify's generated full-text corpus with our file.
+  for (const f of ['llms-full.txt', 'llms-full.md']) {
+    if (fs.existsSync(path.join(root, f))) errors.push(`${f} at the repo root overrides Mintlify's full-text corpus (page bodies and code that agents fetch in one request): delete it; the page index is ${pagesFile}`);
+  }
+  // The deployed-corpus check (check-full-corpus.mjs) looks for these lines; keep them true to the pages.
+  for (const smp of config.fullCorpus?.samples ?? []) {
+    const f = pageFile(root, smp.page);
+    if (!f) errors.push(`fullCorpus sample page /${smp.page} has no page: pick another sample in llms.config.json`);
+    else if (!fs.readFileSync(f, 'utf8').includes(smp.text)) errors.push(`fullCorpus sample text is no longer on /${smp.page}: update it in llms.config.json ("${smp.text}")`);
+  }
   const allTrails = new Set();
   for (const s of sections) for (let i = 1; i <= s.trail.length; i++) allTrails.add(key(s.trail.slice(0, i)));
   if (![...allTrails].includes(config.startHere)) errors.push(`startHere "${config.startHere}" is not a section in docs.json`);
@@ -373,7 +390,7 @@ export function build(root, config) {
     }
   }
 
-  return { warnings: [...new Set(warnings)], llms: L.join('\n').replace(/\n{3,}/g, '\n\n') + '\n', full: F.join('\n').replace(/\n{3,}/g, '\n\n') + '\n', errors };
+  return { pagesFile, warnings: [...new Set(warnings)], llms: L.join('\n').replace(/\n{3,}/g, '\n\n') + '\n', full: F.join('\n').replace(/\n{3,}/g, '\n\n') + '\n', errors };
 }
 
 export function findIndexPages(root) {
@@ -398,8 +415,8 @@ function main() {
   const root = path.resolve(arg('--root') ?? path.join(here, '..', '..'));
   const config = JSON.parse(fs.readFileSync(arg('--config') ?? path.join(root, 'scripts', 'llms', 'llms.config.json'), 'utf8'));
   const check = process.argv.includes('--check');
-  const { llms, full, errors, warnings } = build(root, config);
-  const targets = [['llms.txt', llms], ['llms-full.txt', full]];
+  const { llms, full, errors, warnings, pagesFile } = build(root, config);
+  const targets = [['llms.txt', llms], [pagesFile, full]];
   if (check) {
     for (const [name, content] of targets) {
       const p = path.join(root, name);
@@ -412,7 +429,7 @@ function main() {
   for (const w of warnings) console.error(`warning: ${w}`);
   for (const e of errors) console.error(`error: ${e}`);
   const pages = (full.match(/^- \[/gm) ?? []).length;
-  console.log(`${check ? 'checked' : 'wrote'} llms.txt (${llms.length} chars) and llms-full.txt (${full.length} chars, ${pages} links); ${errors.length} error(s)`);
+  console.log(`${check ? 'checked' : 'wrote'} llms.txt (${llms.length} chars) and ${pagesFile} (${full.length} chars, ${pages} links); ${errors.length} error(s)`);
   process.exit(errors.length ? 1 : 0);
 }
 

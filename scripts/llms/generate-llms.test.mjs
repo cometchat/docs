@@ -7,6 +7,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseFrontmatter, collectSections, oneLine, build } from './generate-llms.mjs';
+import { checkCorpus } from './check-full-corpus.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./generate-llms.mjs', import.meta.url));
 
@@ -179,5 +180,60 @@ test('summary, start-here notes, section overrides, platform topics and the olde
   assert.match(full, /\[Create user\]\(https:\/\/x\.test\/docs\/api\/create-user\.md\): Creates a user\./, 'llms-full keeps full descriptions');
   assert.match(essentials, /OpenAPI spec: api\.json\]\(https:\/\/x\.test\/docs\/api\.json\)/, 'specs move into the essentials, with full URLs');
   assert.doesNotMatch(llms.split('## Optional')[1], /OpenAPI spec/);
-  assert.match(llms, /## Older versions \(legacy\)\n\n- \[Older and beta versions\]\(https:\/\/x\.test\/docs\/llms-full\.txt\): Older versi…/);
+  assert.match(llms, /## Older versions \(legacy\)\n\n- \[Older and beta versions\]\(https:\/\/x\.test\/docs\/llms-pages\.txt\): Older versi…/);
+});
+
+test('llms-full.txt is left to Mintlify: a committed one fails the check, and llms.txt links both files', () => {
+  const { root, config } = fixture();
+  let r = build(root, config);
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.pagesFile, 'llms-pages.txt');
+  assert.match(r.llms, /\[Every page, current versions \(llms-pages\.txt\)\]\(https:\/\/x\.test\/docs\/llms-pages\.txt\)/);
+  assert.match(r.llms, /\[Full text of every page \(llms-full\.txt\)\]\(https:\/\/x\.test\/docs\/llms-full\.txt\)/);
+  fs.writeFileSync(path.join(root, 'llms-full.txt'), 'an index');
+  r = build(root, config);
+  assert.ok(r.errors.some((e) => /llms-full\.txt at the repo root overrides Mintlify's full-text corpus/.test(e)), r.errors.join('\n'));
+});
+
+test('the main script writes llms-pages.txt and never llms-full.txt', () => {
+  const { root, config } = fixture();
+  const cfg = path.join(root, 'cfg.json');
+  fs.writeFileSync(cfg, JSON.stringify(config));
+  execFileSync('node', [SCRIPT, '--root', root, '--config', cfg], { stdio: 'pipe' });
+  assert.ok(fs.existsSync(path.join(root, 'llms-pages.txt')));
+  assert.ok(!fs.existsSync(path.join(root, 'llms-full.txt')));
+});
+
+test('fullCorpus samples must stay true to their pages', () => {
+  const { root, config } = fixture();
+  const ok = { ...config, fullCorpus: { samples: [{ page: 'kit/a', text: 'kit body line' }] } };
+  fs.writeFileSync(path.join(root, 'kit/a.mdx'), '---\ntitle: Kit A\n---\nkit body line\n');
+  assert.deepEqual(build(root, ok).errors, []);
+  fs.writeFileSync(path.join(root, 'kit/a.mdx'), '---\ntitle: Kit A\n---\nrewritten\n');
+  assert.ok(build(root, ok).errors.some((e) => /sample text is no longer on \/kit\/a/.test(e)));
+  const gone = { ...config, fullCorpus: { samples: [{ page: 'kit/gone', text: 'x' }] } };
+  assert.ok(build(root, gone).errors.some((e) => /sample page \/kit\/gone has no page/.test(e)));
+});
+
+test('checkCorpus accepts the full text and rejects a page index', () => {
+  const fc = { minBytes: 100, samples: [{ page: 'a', text: 'const x = sendMessage(msg);' }, { page: 'b', text: 'Select App Router.' }] };
+  const full = 'x'.repeat(200) + '\nconst x = sendMessage(msg);\nSelect App Router.\n';
+  assert.deepEqual(checkCorpus(full, fc), []);
+  const index = '- [A](https://x/a.md): A page.\n';
+  const problems = checkCorpus(index, fc);
+  assert.equal(problems.length, 3, problems.join('\n'));
+  assert.match(problems[0], /below 100/);
+  assert.match(problems[1], /lacks the body of \/a/);
+});
+
+test('check-full-corpus.mjs exits 1 on an index and 0 on a full corpus', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'corpus-'));
+  const cfg = path.join(dir, 'cfg.json');
+  fs.writeFileSync(cfg, JSON.stringify({ baseUrl: 'https://x.test', fullCorpus: { minBytes: 50, samples: [{ page: 'a', text: 'body line A' }] } }));
+  const CHECK = fileURLToPath(new URL('./check-full-corpus.mjs', import.meta.url));
+  const run = (file) => { try { execFileSync('node', [CHECK, '--config', cfg, '--file', file], { stdio: 'pipe' }); return 0; } catch (e) { return e.status; } };
+  fs.writeFileSync(path.join(dir, 'full.txt'), 'y'.repeat(60) + '\nbody line A\n');
+  fs.writeFileSync(path.join(dir, 'index.txt'), '- [A](https://x/a.md)\n');
+  assert.equal(run(path.join(dir, 'full.txt')), 0);
+  assert.equal(run(path.join(dir, 'index.txt')), 1);
 });
