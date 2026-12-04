@@ -143,7 +143,7 @@ All paths are under https://www.cometchat.com/docs.
 
 ## Facts to get right
 
-These four come from the CometChat dashboard → your app → API & Auth Keys:
+These four come from the CometChat dashboard → your app → Credentials:
 
 | Item | Used for |
 | --- | --- |
