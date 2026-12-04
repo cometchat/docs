@@ -192,13 +192,14 @@ test('summary, start-here notes, section overrides, platform topics and the olde
   assert.match(llms, /## Older versions \(legacy\)\n\n- \[Older and beta versions\]\(https:\/\/x\.test\/docs\/llms-pages\.md\): Older versi…/);
 });
 
-test('llms-full.txt is left to Mintlify: a committed one fails the check, and llms.txt links both files', () => {
+test('llms-full.txt is left to Mintlify and never linked: a committed one fails the check', () => {
   const { root, config } = fixture();
   let r = build(root, config);
   assert.deepEqual(r.errors, []);
   assert.equal(r.pagesFile, 'llms-pages.mdx');
   assert.match(r.llms, /\[Every page, current versions \(llms-pages\.md\)\]\(https:\/\/x\.test\/docs\/llms-pages\.md\)/);
-  assert.match(r.llms, /\[Full text of every page \(llms-full\.txt\)\]\(https:\/\/x\.test\/docs\/llms-full\.txt\)/);
+  assert.doesNotMatch(r.llms, /llms-full/, 'llms.txt does not point agents at the 10 MB+ corpus');
+  assert.doesNotMatch(r.full, /llms-full/, 'llms-pages does not mention it either');
   fs.writeFileSync(path.join(root, 'llms-full.txt'), 'an index');
   r = build(root, config);
   assert.ok(r.errors.some((e) => /llms-full\.txt at the repo root overrides Mintlify's full-text corpus/.test(e)), r.errors.join('\n'));
