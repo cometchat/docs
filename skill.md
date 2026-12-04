@@ -53,8 +53,10 @@ with step 2.
 
 Most agents load new skills in the same session (in Claude Code the user can run
 `/reload-skills` if they don't appear; in Gemini CLI, `/skills reload`). The MCP server
-the installer adds usually connects only after the agent restarts. Don't wait for it: the
-skills read the docs from the website until it connects. When you finish, tell the user to
+the installer adds usually connects only after the agent restarts. Until it connects, the
+skills can read the docs from the website: the `cometchat` skill says the server isn't
+connected and asks the user whether to wait for it or continue on the web docs (a migration
+doesn't ask; it continues). When you finish, tell the user to
 restart the agent once (Claude Code then asks them to approve `cometchat`) so the skills can
 use the server and fetch their credentials. Per-agent steps:
 https://www.cometchat.com/docs/agent-skills#after-installing
