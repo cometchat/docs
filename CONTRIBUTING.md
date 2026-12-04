@@ -44,6 +44,17 @@ Please [submit an issue](https://github.com/cometchat/docs/issues/new) with the 
 5. **Push your changes** to your fork.
 6. **Submit a pull request** to the main repository.
 
+#### If the `llms` check fails
+
+`llms.txt` and `llms-pages.mdx` (the page index for AI agents) are generated from `docs.json` and each page's frontmatter. Adding, moving or renaming a page, or changing a title or description, changes them. The `llms` check fails when the committed copies are out of date. Regenerate them (Node 18 or later, no install needed) and commit both files:
+
+```bash
+node scripts/llms/generate-llms.mjs
+git add llms.txt llms-pages.mdx
+```
+
+`node scripts/llms/generate-llms.mjs --check` runs the same check locally. If it reports a problem in `scripts/llms/llms.config.json` (for example a section that was hidden, renamed or removed in `docs.json`), update that file as the message says. Don't edit `llms.txt` or `llms-pages.mdx` by hand, and don't add an `llms-full.txt`: Mintlify generates that one.
+
 ### Pull Request Process
 
 1. Ensure your PR has a clear title and description explaining the changes you've made.

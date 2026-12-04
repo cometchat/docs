@@ -20,9 +20,12 @@ on:
 
 permissions:
   contents: read
+  deployments: read
 
 jobs:
   corpus:
+    # Mintlify builds previews only for branches of this repository, so a PR from a fork has none to check.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -30,16 +33,41 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - name: Find this commit's Mintlify preview
+        id: preview
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Mintlify records each preview as a GitHub deployment of the commit, with the preview URL.
+          # No deployment, or one that failed, means there is no preview to check: skip, don't fail.
+          # (A failed build is reported by the Mintlify Deployment check; the nightly run checks production.)
+          for i in $(seq 1 45); do
+            id=$(gh api "repos/$REPO/deployments?sha=$SHA" --jq '[.[] | select(.creator.login == "mintlify[bot]")][0].id // empty')
+            if [ -n "$id" ]; then
+              state=$(gh api "repos/$REPO/deployments/$id/statuses" --jq '.[0].state // ""')
+              case "$state" in
+                success)
+                  url=$(gh api "repos/$REPO/deployments/$id/statuses" --jq '.[0].environment_url // ""')
+                  if [ -n "$url" ]; then echo "url=$url" >> "$GITHUB_OUTPUT"; exit 0; fi ;;
+                failure|error|inactive)
+                  echo "::warning::Mintlify's preview of $SHA ended '$state': skipping the corpus check"; exit 0 ;;
+              esac
+            fi
+            sleep 20
+          done
+          echo "::warning::No Mintlify preview of $SHA after 15 minutes: skipping the corpus check"
       - name: Served llms-full.txt is Mintlify's full corpus
+        if: github.event_name != 'pull_request' || steps.preview.outputs.url != ''
         env:
           EVENT: ${{ github.event_name }}
-          HEAD_REF: ${{ github.head_ref }}
+          PREVIEW: ${{ steps.preview.outputs.url }}
         run: |
           if [ "$EVENT" = "pull_request" ]; then
-            # Mintlify preview host: cometchat-22654f5b-<branch, lowercased, "/" -> "-">.mintlify.site
-            slug=$(printf '%s' "$HEAD_REF" | tr '[:upper:]' '[:lower:]' | tr '/' '-')
-            base="https://cometchat-22654f5b-${slug}.mintlify.site"
-            node scripts/llms/check-full-corpus.mjs --base "$base" --wait-for llms.txt --timeout 1200
+            # The preview is deployed; wait briefly for it to serve this commit's llms.txt, then check.
+            node scripts/llms/check-full-corpus.mjs --base "$PREVIEW" --wait-for llms.txt --timeout 300
           else
             node scripts/llms/check-full-corpus.mjs
           fi

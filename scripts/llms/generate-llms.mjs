@@ -185,9 +185,21 @@ export function build(root, config) {
   const pagesName = `${pagesPage}.md`;
   const pagesUrl = `${base}/${pagesName}`;
   const meta = makeMeta(root, loadOpenApi(root, docs.openapi));
-  const sections = collectSections(docs.navigation);
   const errors = [];
   const warnings = [];
+  // A hidden section (hidden in docs.json, or inside a hidden product) is out of the navigation but its
+  // pages are still served. llms.config.json hiddenSections says for each one whether it is indexed
+  // ("include") or left out ("exclude"), so a newly hidden section is decided, not silently indexed.
+  const hiddenSections = config.hiddenSections ?? {};
+  const navSections = collectSections(docs.navigation);
+  for (const s of navSections.filter((x) => x.hidden)) {
+    const k = key(s.trail);
+    if (!['include', 'exclude'].includes(hiddenSections[k])) errors.push(`"${k}" is hidden in docs.json: add it to hiddenSections in llms.config.json as "include" or "exclude"`);
+  }
+  for (const k of Object.keys(hiddenSections)) {
+    if (!navSections.some((s) => s.hidden && key(s.trail) === k)) errors.push(`llms.config.json hiddenSections: "${k}" is not a hidden section in docs.json: remove it`);
+  }
+  const sections = navSections.filter((s) => !s.hidden || hiddenSections[key(s.trail)] === 'include');
   const linked = new Set(); // every page either file links to
   const strip = (u) => u.replace(/^\//, '').split('#')[0].replace(/\/$/, '');
   const redirects = new Map((docs.redirects ?? []).map((r) => [strip(r.source), r.destination]));
@@ -324,7 +336,12 @@ export function build(root, config) {
       let group = '';
       for (const p of pages) {
         seen.add(p.page);
-        if (p.group !== group) { F.push(''); if (p.group) F.push(`#### ${p.group}`, ''); group = p.group; }
+        if (p.group !== group) {
+          // A page outside any group that follows a group gets its own heading; under no heading it
+          // would read as part of the group above it.
+          F.push('', `#### ${p.group || 'Other pages'}`, '');
+          group = p.group;
+        }
         F.push(item(meta(p.page).title, link(p.page), meta(p.page).description));
       }
       F.push('');

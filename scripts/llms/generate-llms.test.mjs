@@ -83,7 +83,7 @@ function fixture() {
   page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/kit/llms-react-v2.md)');
   const config = {
     baseUrl: 'https://x.test/docs', title: 'X Docs', intro: ['Intro.'],
-    startHere: 'Home > AI', splitProducts: ['Home'],
+    startHere: 'Home > AI', splitProducts: ['Home'], hiddenSections: { 'Home > AI': 'include' },
     indexes: { 'Chat > Kits > React': 'kit/llms-react-v2' }, optional: ['llms-index'],
   };
   return { root, page, config };
@@ -247,4 +247,30 @@ test('a brace or angle bracket in a description fails the check (it would break 
   const { root, config } = fixture();
   fs.writeFileSync(path.join(root, 'kit/a.mdx'), '---\ntitle: Kit A\ndescription: "Use <Chat/> with {props}"\n---\nbody\n');
   assert.ok(build(root, config).errors.some((e) => /breaks MDX/.test(e)));
+});
+
+test('every hidden section is listed in hiddenSections: include keeps it, exclude drops it, unlisted or stale fails', () => {
+  const { root, config } = fixture();
+  const { errors: unlisted } = build(root, { ...config, hiddenSections: {} });
+  assert.ok(unlisted.some((e) => /"Home > AI" is hidden in docs\.json: add it to hiddenSections/.test(e)));
+  const { errors: stale } = build(root, { ...config, hiddenSections: { 'Home > AI': 'include', 'Chat > APIs': 'include' } });
+  assert.ok(stale.some((e) => /hiddenSections: "Chat > APIs" is not a hidden section/.test(e)));
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  docs.navigation.products[1].tabs[1].hidden = true;
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  const { full, errors } = build(root, { ...config, hiddenSections: { 'Home > AI': 'include', 'Chat > APIs': 'exclude' } });
+  assert.deepEqual(errors, []);
+  assert.doesNotMatch(full, /api\/create-user\.md/, 'an excluded hidden section is left out');
+  assert.match(full, /agents\.md/, 'an included hidden section is kept');
+});
+
+test('a page outside any group after a group gets its own heading, not the group above it', () => {
+  const { root, page, config } = fixture();
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  docs.navigation.products[1].tabs[1].groups.push('api/faq');
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  page('api/faq.mdx', 'title: FAQ\ndescription: Answers.');
+  const { full, errors } = build(root, config);
+  assert.deepEqual(errors, []);
+  assert.match(full, /#### Users\n\n- \[Create user\][^\n]*\n\n#### Other pages\n\n- \[FAQ\]/);
 });
