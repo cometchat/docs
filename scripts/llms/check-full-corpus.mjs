@@ -44,9 +44,9 @@ async function main() {
   } else {
     const base = (arg('--base') ?? config.baseUrl).replace(/\/$/, '');
     const waitFor = arg('--wait-for');
+    const deadline = Date.now() + Number(arg('--timeout') ?? 900) * 1000;
     if (waitFor) {
       const want = fs.readFileSync(path.resolve(root, waitFor), 'utf8');
-      const deadline = Date.now() + Number(arg('--timeout') ?? 900) * 1000;
       for (;;) {
         const r = await get(`${base}/llms.txt`).catch((e) => ({ status: 0, text: String(e) }));
         if (r.status === 200 && r.text === want) break;
@@ -58,7 +58,16 @@ async function main() {
       }
       console.log(`${base} serves this commit's llms.txt`);
     }
-    const r = await get(`${base}/llms-full.txt`);
+    // A fresh preview can serve the new llms.txt a little before Mintlify has generated
+    // llms-full.txt (seen on f6cf824e: 404, then 200 a minute later). When waiting for a
+    // deployment, keep retrying until the same deadline; a production run fails at once.
+    let r;
+    for (;;) {
+      r = await get(`${base}/llms-full.txt`).catch((e) => ({ status: 0, text: String(e) }));
+      if (r.status === 200 || !waitFor || Date.now() > deadline) break;
+      console.log(`${base}/llms-full.txt returned ${r.status}; retrying`);
+      await new Promise((ok) => setTimeout(ok, 20000));
+    }
     if (r.status !== 200) { console.error(`error: ${base}/llms-full.txt returned ${r.status}`); process.exit(1); }
     text = r.text;
   }
