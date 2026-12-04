@@ -128,13 +128,17 @@ test('--check fails when the committed files are stale and passes once regenerat
   const cfg = path.join(root, 'cfg.json');
   fs.writeFileSync(cfg, JSON.stringify(config));
   const run = (...a) => { try { execFileSync('node', [SCRIPT, '--root', root, '--config', cfg, ...a], { stdio: 'pipe' }); return 0; } catch (e) { return e.status; } };
-  assert.equal(run('--check'), 1, 'missing files fail the check');
+  assert.equal(run('--check'), 2, 'missing files are reported as stale (exit 2)');
   assert.equal(run(), 0);
   assert.equal(run('--check'), 0);
   fs.writeFileSync(path.join(root, 'kit/a.mdx'), '---\ntitle: Kit A renamed\n---\n');
-  assert.equal(run('--check'), 1, 'a title change makes the files stale');
+  assert.equal(run('--check'), 2, 'a title change makes the files stale (exit 2), not broken');
   assert.equal(run(), 0);
   assert.equal(run('--check'), 0);
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  docs.redirects = [...(docs.redirects ?? []), { source: '/api/create-user', destination: '/kit/a' }];
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  assert.equal(run('--check'), 1, 'a structural error exits 1, even when the files are also stale');
 });
 
 test('nav entries are listed as the page they serve: url frontmatter and redirects are followed', () => {

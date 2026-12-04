@@ -44,16 +44,20 @@ Please [submit an issue](https://github.com/cometchat/docs/issues/new) with the 
 5. **Push your changes** to your fork.
 6. **Submit a pull request** to the main repository.
 
-#### If the `llms` check fails
+#### The `llms` check
 
-`llms.txt` and `llms-pages.mdx` (the page index for AI agents) are generated from `docs.json` and each page's frontmatter. Adding, moving or renaming a page, or changing a title or description, changes them. The `llms` check fails when the committed copies are out of date. Regenerate them (Node 18 or later, no install needed) and commit both files:
+`llms.txt` and `llms-pages.mdx` (the page index for AI agents) are generated from `docs.json` and each page's frontmatter. Adding, moving or renaming a page, or changing a title or description, changes them.
 
-```bash
-node scripts/llms/generate-llms.mjs
-git add llms.txt llms-pages.mdx
-```
+- **Out of date: a warning, nothing to do.** After your PR merges, the `llms.txt regenerate` workflow regenerates both files on `main` and opens (or updates) one pull request from `docs/llms-regenerate`. If you'd rather include them in your PR, run the generator (Node 18 or later, no install needed) and commit both files:
 
-`node scripts/llms/generate-llms.mjs --check` runs the same check locally. If it reports a problem in `scripts/llms/llms.config.json` (for example a section that was hidden, renamed or removed in `docs.json`), update that file as the message says. Don't edit `llms.txt` or `llms-pages.mdx` by hand, and don't add an `llms-full.txt`: Mintlify generates that one.
+  ```bash
+  node scripts/llms/generate-llms.mjs
+  git add llms.txt llms-pages.mdx
+  ```
+
+- **An error: fix it before merge.** The check fails on a structural problem: the index linking a page that has no file or is redirected, a navigation page that a `docs.json` redirect hides (remove the redirect or the nav entry, or list the page in `redirectedNavAllowed` in `scripts/llms/llms.config.json`), or a section that was hidden, renamed or removed in `docs.json` (update `hiddenSections` as the message says).
+
+`node scripts/llms/generate-llms.mjs --check` runs the same check locally: exit 1 is an error, exit 2 means the files are only out of date. Don't edit `llms.txt` or `llms-pages.mdx` by hand, and don't add an `llms-full.txt`: Mintlify generates that one.
 
 ### Pull Request Process
 

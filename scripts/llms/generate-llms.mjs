@@ -11,7 +11,7 @@
 // (https://www.mintlify.com/docs/create/files#supported-file-types), so llms-pages.txt was a 404.
 //
 //   node scripts/llms/generate-llms.mjs           write both files
-//   node scripts/llms/generate-llms.mjs --check   exit 1 if a file is out of date, a link is broken,
+//   node scripts/llms/generate-llms.mjs --check   exit 2 if a file is only out of date; exit 1 if a link is broken,
 //                                                 or something would override Mintlify's llms-full.txt
 //   --root <dir> / --config <file>                 run against another checkout (used by the tests)
 //
@@ -460,20 +460,24 @@ function main() {
   const check = process.argv.includes('--check');
   const { llms, full, errors, warnings, pagesFile } = build(root, config);
   const targets = [['llms.txt', llms], [pagesFile, full]];
+  const stale = [];
   if (check) {
     for (const [name, content] of targets) {
       const p = path.join(root, name);
       const disk = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null;
-      if (disk !== content) errors.push(`${name} is out of date: run node scripts/llms/generate-llms.mjs and commit the result`);
+      if (disk !== content) stale.push(`${name} is out of date: run node scripts/llms/generate-llms.mjs and commit the result`);
     }
   } else {
     for (const [name, content] of targets) fs.writeFileSync(path.join(root, name), content);
   }
   for (const w of warnings) console.error(`warning: ${w}`);
   for (const e of errors) console.error(`error: ${e}`);
+  for (const s of stale) console.error(`stale: ${s}`);
   const pages = (full.match(/^- \[/gm) ?? []).length;
-  console.log(`${check ? 'checked' : 'wrote'} llms.txt (${llms.length} chars) and ${pagesFile} (${full.length} chars, ${pages} links); ${errors.length} error(s)`);
-  process.exit(errors.length ? 1 : 0);
+  console.log(`${check ? 'checked' : 'wrote'} llms.txt (${llms.length} chars) and ${pagesFile} (${full.length} chars, ${pages} links); ${errors.length} error(s), ${stale.length} stale file(s)`);
+  // 1: a structural error (broken link, redirected nav page, undecided hidden section, ...).
+  // 2: only out of date. The PR check warns on 2; the push-to-main job regenerates and opens a PR.
+  process.exit(errors.length ? 1 : stale.length ? 2 : 0);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
