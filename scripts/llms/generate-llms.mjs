@@ -344,12 +344,27 @@ export function build(root, config) {
       F.push(`### ${label}`, '');
       const own = indexFor(s.trail);
       if (own && own !== topIndex) F.push(item('Index for this section', link(own), ''), '');
+      // One heading per group. The nav interleaves a group's own pages with its subgroups, and
+      // standalone pages with groups, so following it page by page repeated headings (up to four
+      // "Other pages", three "Features › Extensions"). Each group's pages are gathered, in nav
+      // order, under its first appearance. Pages outside any group that come before the first
+      // group stay first, under no heading; the ones after a group go under one "Other pages"
+      // heading at the end, since under no heading they would read as part of the group above.
+      const firstGrouped = pages.findIndex((p) => p.group);
+      const byGroup = new Map();
+      for (const p of firstGrouped < 0 ? [] : pages.slice(firstGrouped).filter((x) => x.group)) {
+        if (!byGroup.has(p.group)) byGroup.set(p.group, []);
+        byGroup.get(p.group).push(p);
+      }
+      const ordered = firstGrouped < 0 ? pages : [
+        ...pages.slice(0, firstGrouped),
+        ...[...byGroup.values()].flat(),
+        ...pages.slice(firstGrouped).filter((p) => !p.group),
+      ];
       let group = '';
-      for (const p of pages) {
+      for (const p of ordered) {
         seen.add(p.page);
         if (p.group !== group) {
-          // A page outside any group that follows a group gets its own heading; under no heading it
-          // would read as part of the group above it.
           F.push('', `#### ${p.group || 'Other pages'}`, '');
           group = p.group;
         }

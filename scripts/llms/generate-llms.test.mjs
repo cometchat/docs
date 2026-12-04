@@ -283,3 +283,36 @@ test('a page outside any group after a group gets its own heading, not the group
   assert.deepEqual(errors, []);
   assert.match(full, /#### Users\n\n- \[Create user\][^\n]*\n\n#### Other pages\n\n- \[FAQ\]/);
 });
+
+test('pages outside any group after a group share one "Other pages" heading, in nav order', () => {
+  const { root, page, config } = fixture();
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  const groups = docs.navigation.products[1].tabs[1].groups;
+  groups.unshift('api/intro');
+  groups.push('api/faq', { group: 'Groups', pages: ['api/create-group'] }, 'api/limits');
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  page('api/intro.mdx', 'title: Intro');
+  page('api/faq.mdx', 'title: FAQ');
+  page('api/create-group.mdx', 'title: Create group');
+  page('api/limits.mdx', 'title: Limits');
+  const { full, errors } = build(root, config);
+  assert.deepEqual(errors, []);
+  const section = full.split('### APIs')[1].split('\n## ')[0];
+  assert.equal(section.match(/#### Other pages/g).length, 1, section);
+  assert.match(section, /^\n\n- \[Intro\][^\n]*\n\n#### Users\n/, 'a page before the first group stays first, under no heading');
+  assert.match(section, /#### Users\n[\s\S]*#### Groups\n\n- \[Create group\][^\n]*\n\n#### Other pages\n\n- \[FAQ\][^\n]*\n- \[Limits\]/);
+});
+
+test('a group split by its subgroups gets one heading, with its pages in nav order', () => {
+  const { root, page, config } = fixture();
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  docs.navigation.products[1].tabs[1].groups.push({ group: 'Features', pages: ['api/f1', { group: 'Extensions', pages: ['api/e1'] }, 'api/f2', { group: 'Extensions', pages: ['api/e2'] }] });
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  for (const p of ['f1', 'f2', 'e1', 'e2']) page(`api/${p}.mdx`, `title: ${p.toUpperCase()}`);
+  const { full, errors } = build(root, config);
+  assert.deepEqual(errors, []);
+  const section = full.split('### APIs')[1].split('\n## ')[0];
+  assert.equal(section.match(/#### Features\n/g).length, 1, section);
+  assert.equal(section.match(/#### Features › Extensions\n/g).length, 1, section);
+  assert.match(section, /#### Features\n\n- \[F1\][^\n]*\n- \[F2\][^\n]*\n\n#### Features › Extensions\n\n- \[E1\][^\n]*\n- \[E2\]/);
+});
