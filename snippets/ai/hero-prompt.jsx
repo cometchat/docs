@@ -1,4 +1,4 @@
-// Homepage hero: one copyable prompt that points a coding agent at cometchat.com/skills.
+// Homepage hero: one copyable prompt that points a coding agent at cometchat.com/docs/skill.md.
 // Options are limited to what @cometchat/skills can actually build.
 // index.mdx wraps this in <Visibility for="humans"> and gives agents the same instruction as text.
 export const HeroPrompt = () => {
@@ -10,7 +10,7 @@ export const HeroPrompt = () => {
   const [choice, setChoice] = useState(options[0].value);
   const [status, setStatus] = useState("idle"); // idle | copied | failed
   const timer = useRef(null);
-  const prompt = `Add ${choice} to my app: cometchat.com/skills`;
+  const prompt = `Add ${choice} to my app: cometchat.com/docs/skill.md`;
   const label = options.find((o) => o.value === choice).label;
 
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -53,7 +53,7 @@ export const HeroPrompt = () => {
           <svg className="pointer-events-none absolute right-1.5 text-gray-500 dark:text-gray-400" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
         </span>
         <span className="text-gray-500 dark:text-gray-400 whitespace-nowrap">to my app:</span>
-        <span className="break-all text-gray-900 dark:text-white">cometchat.com/skills</span>
+        <span className="break-all text-gray-900 dark:text-white">cometchat.com/docs/skill.md</span>
         <button
           type="button"
           onClick={copy}
