@@ -168,7 +168,7 @@ test('summary, start-here notes, section overrides, platform topics and the olde
   });
   assert.deepEqual(errors, []);
   assert.match(llms, /^# X Docs\n\n> Docs for every X product\.\n/, 'the summary replaces docs.json description');
-  assert.match(full, /^# X Docs: every page\n\n> Docs for every X product\.\n/);
+  assert.match(full, /^---\ntitle: "X Docs: every page"\ndescription: "Docs for every X product\."\n---\n/);
   assert.match(llms, /\[Agent skills\]\(https:\/\/x\.test\/docs\/agents\.md\): Run `npx x…\n/, 'the note replaces the page description');
   assert.doesNotMatch(llms, /Install skills/);
   assert.match(llms, /React v2 index\]\(https:\/\/x\.test\/docs\/kit\/llms-react-v2\.md\): The React…/);
@@ -180,28 +180,33 @@ test('summary, start-here notes, section overrides, platform topics and the olde
   assert.match(full, /\[Create user\]\(https:\/\/x\.test\/docs\/api\/create-user\.md\): Creates a user\./, 'llms-full keeps full descriptions');
   assert.match(essentials, /OpenAPI spec: api\.json\]\(https:\/\/x\.test\/docs\/api\.json\)/, 'specs move into the essentials, with full URLs');
   assert.doesNotMatch(llms.split('## Optional')[1], /OpenAPI spec/);
-  assert.match(llms, /## Older versions \(legacy\)\n\n- \[Older and beta versions\]\(https:\/\/x\.test\/docs\/llms-pages\.txt\): Older versi…/);
+  assert.match(llms, /## Older versions \(legacy\)\n\n- \[Older and beta versions\]\(https:\/\/x\.test\/docs\/llms-pages\.md\): Older versi…/);
 });
 
 test('llms-full.txt is left to Mintlify: a committed one fails the check, and llms.txt links both files', () => {
   const { root, config } = fixture();
   let r = build(root, config);
   assert.deepEqual(r.errors, []);
-  assert.equal(r.pagesFile, 'llms-pages.txt');
-  assert.match(r.llms, /\[Every page, current versions \(llms-pages\.txt\)\]\(https:\/\/x\.test\/docs\/llms-pages\.txt\)/);
+  assert.equal(r.pagesFile, 'llms-pages.mdx');
+  assert.match(r.llms, /\[Every page, current versions \(llms-pages\.md\)\]\(https:\/\/x\.test\/docs\/llms-pages\.md\)/);
   assert.match(r.llms, /\[Full text of every page \(llms-full\.txt\)\]\(https:\/\/x\.test\/docs\/llms-full\.txt\)/);
   fs.writeFileSync(path.join(root, 'llms-full.txt'), 'an index');
   r = build(root, config);
   assert.ok(r.errors.some((e) => /llms-full\.txt at the repo root overrides Mintlify's full-text corpus/.test(e)), r.errors.join('\n'));
 });
 
-test('the main script writes llms-pages.txt and never llms-full.txt', () => {
+test('the main script writes llms-pages.mdx (an MDX page) and never llms-full.txt', () => {
   const { root, config } = fixture();
   const cfg = path.join(root, 'cfg.json');
   fs.writeFileSync(cfg, JSON.stringify(config));
   execFileSync('node', [SCRIPT, '--root', root, '--config', cfg], { stdio: 'pipe' });
-  assert.ok(fs.existsSync(path.join(root, 'llms-pages.txt')));
+  const page = fs.readFileSync(path.join(root, 'llms-pages.mdx'), 'utf8');
+  assert.match(page, /^---\ntitle: ".+: every page"\ndescription: ".+"\n---\n/);
+  assert.doesNotMatch(page, /^# /m, 'Mintlify adds the H1 itself');
   assert.ok(!fs.existsSync(path.join(root, 'llms-full.txt')));
+  assert.ok(!fs.existsSync(path.join(root, 'llms-pages.txt')));
+  // the page is not mistaken for a product index on the next run
+  execFileSync('node', [SCRIPT, '--root', root, '--config', cfg, '--check'], { stdio: 'pipe' });
 });
 
 test('fullCorpus samples must stay true to their pages', () => {
@@ -236,4 +241,10 @@ test('check-full-corpus.mjs exits 1 on an index and 0 on a full corpus', () => {
   fs.writeFileSync(path.join(dir, 'index.txt'), '- [A](https://x/a.md)\n');
   assert.equal(run(path.join(dir, 'full.txt')), 0);
   assert.equal(run(path.join(dir, 'index.txt')), 1);
+});
+
+test('a brace or angle bracket in a description fails the check (it would break the MDX page)', () => {
+  const { root, config } = fixture();
+  fs.writeFileSync(path.join(root, 'kit/a.mdx'), '---\ntitle: Kit A\ndescription: "Use <Chat/> with {props}"\n---\nbody\n');
+  assert.ok(build(root, config).errors.some((e) => /breaks MDX/.test(e)));
 });
