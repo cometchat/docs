@@ -267,7 +267,9 @@ export function build(root, config) {
     for (const p of s.pages.filter(isPage)) {
       const t = served(p.page);
       // A note from the config replaces the page's own description (e.g. to give the install command).
-      L.push(entry(meta(t).title, link(t), config.startHereNotes?.[t] ?? meta(t).description));
+      // The config is author-controlled, so a note is kept whole; only page descriptions are capped.
+      const note = config.startHereNotes?.[t];
+      L.push(note != null ? item(meta(t).title, link(t), oneLine(note, Infinity)) : entry(meta(t).title, link(t), meta(t).description));
     }
   }
   for (const top of tops) {

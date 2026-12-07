@@ -178,7 +178,7 @@ test('summary, start-here notes, section overrides, platform topics and the olde
   assert.deepEqual(errors, []);
   assert.match(llms, /^# X Docs\n\n> Docs for every X product\.\n/, 'the summary replaces docs.json description');
   assert.match(full, /^---\ntitle: "X Docs: every page"\ndescription: "Docs for every X product\."\n---\n/);
-  assert.match(llms, /\[Agent skills\]\(https:\/\/x\.test\/docs\/agents\.md\): Run `npx x…\n/, 'the note replaces the page description');
+  assert.match(llms, /\[Agent skills\]\(https:\/\/x\.test\/docs\/agents\.md\): Run `npx x add`\.\n/, 'the note replaces the page description and is not capped');
   assert.doesNotMatch(llms, /Install skills/);
   assert.match(llms, /React v2 index\]\(https:\/\/x\.test\/docs\/kit\/llms-react-v2\.md\): The React…/);
   const essentials = llms.split('## Platform essentials')[1]?.split('\n## ')[0] ?? '';
