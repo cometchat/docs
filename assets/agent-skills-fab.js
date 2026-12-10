@@ -7,7 +7,9 @@
 /*     https://www.cometchat.com/skill.md (installs the skills and    */
 /*     connects the CometChat MCP server);                            */
 /*   - the installer command, npx @cometchat/skills add;              */
-/*   - example /cometchat prompts (the skills pack's dispatcher);     */
+/*   - example prompts that name the CometChat skill, so any agent   */
+/*     (not only Claude Code's /cometchat) picks it over other chat   */
+/*     providers' skills;                                             */
 /*   - a link to the Agent Skills page for every install option.      */
 /* Copy text comes from agent-skills.mdx and skill.md; keep in step.  */
 /*                                                                    */
@@ -27,10 +29,14 @@
     // Same prompt as the homepage hero (snippets/ai/hero-prompt.jsx).
     var SKILL_URL = 'cometchat.com/skill.md';
     var INSTALL_CMD = 'npx @cometchat/skills add';
+    // Plain text, no slash command: works in every agent. Naming the
+    // CometChat skill keeps the agent on CometChat when other chat
+    // providers' skills are installed too.
+    var PROMPT_PREFIX = 'Use the CometChat skill to';
     var PROMPTS = [
-        'Add chat to my app.',
-        'Add voice and video calling with a click-to-call button.',
-        'Add an AI assistant to the chat.'
+        'add chat to my app.',
+        'add voice and video calling with a click-to-call button.',
+        'add an AI assistant to the chat.'
     ];
 
     var CSS = [
@@ -192,8 +198,8 @@
         PROMPTS.forEach(function (text) {
             var item = el('div', 'cc-as-item');
             item.appendChild(el('div', 'cc-as-mono',
-                '<span class="cc-as-muted">/cometchat</span> ' + escapeHtml(text)));
-            item.appendChild(copyButton(function () { return '/cometchat ' + text; }, 'Copy prompt: ' + text));
+                '<span class="cc-as-muted">' + escapeHtml(PROMPT_PREFIX) + '</span> ' + escapeHtml(text)));
+            item.appendChild(copyButton(function () { return PROMPT_PREFIX + ' ' + text; }, 'Copy prompt: ' + text));
             ask.appendChild(item);
         });
         var more = el('a', 'cc-as-more', 'All install options &rarr;');
