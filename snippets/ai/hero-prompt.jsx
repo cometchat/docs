@@ -12,6 +12,30 @@ export const HeroPrompt = () => {
   const timer = useRef(null);
   const prompt = `Add ${choice} to my app: cometchat.com/skill.md`;
   const label = options.find((o) => o.value === choice).label;
+  // Focus ring for keyboard users only. Chrome treats a clicked <select> as :focus-visible, so CSS
+  // cannot tell a click from a Tab; the component tracks the last input (key or pointer) instead and
+  // sets data-kbd="true" only when the select gets focus from the keyboard. A mouse click shows no ring;
+  // the select keeps its grey border and background. The copy button uses :focus-visible, which
+  // buttons do not get on a mouse click.
+  const lastInput = useRef("pointer");
+  const [kbdFocus, setKbdFocus] = useState(false);
+  const focusCss = [
+    ".cc-hero-focus:focus, .cc-hero-focus:focus-visible { outline: none; box-shadow: none; }",
+    ".cc-hero-focus { outline: none; box-shadow: none; }",
+    '.cc-hero-focus[data-kbd="true"], button.cc-hero-focus:focus-visible { outline: 2px solid #111827 !important; outline-offset: 2px; }',
+    'html.dark .cc-hero-focus[data-kbd="true"], html.dark button.cc-hero-focus:focus-visible { outline-color: #f9fafb !important; }',
+  ].join(" ");
+
+  useEffect(() => {
+    const onKey = () => { lastInput.current = "key"; };
+    const onPointer = () => { lastInput.current = "pointer"; };
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("pointerdown", onPointer, true);
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("pointerdown", onPointer, true);
+    };
+  }, []);
 
   useEffect(() => () => clearTimeout(timer.current), []);
 
@@ -34,7 +58,7 @@ export const HeroPrompt = () => {
 
   return (
     <div>
-      <style>{".cc-hero-focus:focus-visible{outline:2px solid #6851D6;outline-offset:2px}"}</style>
+      <style>{focusCss}</style>
       <div className="inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-4 py-2.5 font-mono text-sm text-gray-700 dark:text-gray-200">
         <span className="text-gray-400 select-none" aria-hidden="true">{">_"}</span>
         <span className="text-gray-500 dark:text-gray-400">Add</span>
@@ -43,7 +67,12 @@ export const HeroPrompt = () => {
             aria-label="What to add"
             value={choice}
             onChange={(e) => setChoice(e.target.value)}
-            style={{ width: `${label.length + 5}ch`, appearance: "none", WebkitAppearance: "none" }}
+            onFocus={() => setKbdFocus(lastInput.current === "key")}
+            onBlur={() => setKbdFocus(false)}
+            onMouseDown={() => setKbdFocus(false)}
+            onKeyDown={(e) => { if (e.key === "Tab" || e.key.startsWith("Arrow")) setKbdFocus(true); }}
+            style={{ width: `${label.length + 5}ch`, appearance: "none", WebkitAppearance: "none", outline: "none", boxShadow: "none" }}
+            data-kbd={kbdFocus ? "true" : "false"}
             className="cc-hero-focus cursor-pointer rounded-md border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800 py-0.5 pl-1.5 pr-6 font-mono text-sm text-gray-900 dark:text-white"
           >
             {options.map((o) => (
