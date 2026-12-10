@@ -13,7 +13,7 @@ export const HeroPrompt = () => {
   const prompt = `Add ${choice} to my app: cometchat.com/skill.md`;
   const label = options.find((o) => o.value === choice).label;
   // No purple focus ring on click (Chrome treats a clicked <select> as :focus-visible).
-  // The select is plain text with a chevron: no border, background or focus highlight. The copy
+  // The select keeps its grey border and background; only the focus highlight is removed. The copy
   // button keeps a light tint on keyboard focus (buttons are not :focus-visible on mouse click).
   const focusCss = [
     ".cc-hero-focus:focus, .cc-hero-focus:focus-visible { outline: none; box-shadow: none; }",
@@ -51,14 +51,14 @@ export const HeroPrompt = () => {
             aria-label="What to add"
             value={choice}
             onChange={(e) => setChoice(e.target.value)}
-            style={{ width: `${label.length + 3}ch`, appearance: "none", WebkitAppearance: "none", border: "none", background: "transparent", outline: "none", boxShadow: "none" }}
-            className="cc-hero-focus cursor-pointer border-0 bg-transparent py-0.5 pl-0 pr-5 font-mono text-sm text-gray-900 dark:text-white"
+            style={{ width: `${label.length + 5}ch`, appearance: "none", WebkitAppearance: "none", outline: "none", boxShadow: "none" }}
+            className="cc-hero-focus cursor-pointer rounded-md border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800 py-0.5 pl-1.5 pr-6 font-mono text-sm text-gray-900 dark:text-white"
           >
             {options.map((o) => (
               <option key={o.value} value={o.value}>{o.label}</option>
             ))}
           </select>
-          <svg className="pointer-events-none absolute right-0.5 text-gray-500 dark:text-gray-400" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+          <svg className="pointer-events-none absolute right-1.5 text-gray-500 dark:text-gray-400" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
         </span>
         <span className="text-gray-500 dark:text-gray-400 whitespace-nowrap">to my app:</span>
         <span className="break-all text-gray-900 dark:text-white">cometchat.com/skill.md</span>
