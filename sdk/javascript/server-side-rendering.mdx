@@ -7,7 +7,7 @@ description: "Load the CometChat JavaScript SDK only in the browser in Next.js, 
 {/* TL;DR for Agents and Quick Reference */}
 <Accordion title="AI Integration Quick Reference">
 
-- Importing the SDK on the server throws `ReferenceError: window is not defined`, at build time or on the first request.
+- Importing the SDK on the server fails, at build time or on the first request: `ReferenceError: window is not defined`, or in Vite-based frameworks `SyntaxError: Named export 'CometChat' not found`.
 - Import it only from code that runs in the browser: a dynamic `import()` inside a mount hook, or the framework's client-only switch.
 - Never call `CometChat.init()` or `CometChat.login()` on the server.
 - `import type` lines are erased at build time and are safe anywhere.
@@ -20,13 +20,13 @@ description: "Load the CometChat JavaScript SDK only in the browser in Next.js, 
 | SvelteKit | `onMount` | `export const ssr = false` in the route's `+page.ts` |
 | Angular SSR | `afterNextRender` | an `isPlatformBrowser` check in services |
 | Astro | the island's own mount hook | `client:only` |
-| React Router (framework mode), Remix | `useEffect` | `clientLoader` with `ssr: false` in the config |
+| React Router (framework mode), Remix | `useEffect` | a `.client.ts` module, or `ssr: false` in `react-router.config.ts` |
 
 </Accordion>
 
 The SDK uses browser APIs (`window`, `WebSocket`, `localStorage`) as soon as its module loads, so it can't be imported on a server. In a framework that renders on the server, two things go wrong if it is:
 
-- **The build or the request fails.** Prerendering, static export and server rendering all evaluate your imports, and the import throws `ReferenceError: window is not defined`.
+- **The build or the request fails.** Prerendering, static export and server rendering all evaluate your imports, and the import throws `ReferenceError: window is not defined` (or, where Vite loads the SDK as an external CommonJS module, `SyntaxError: Named export 'CometChat' not found`).
 - **Sessions leak between users.** A server process is long-lived and shared by every request. If it ran `init()` and `login()`, every visitor would share one SDK instance and one logged-in user.
 
 So load the SDK only in code that runs in the browser. Each recipe below does that.
@@ -137,7 +137,7 @@ Use the same `useEffect`, or `dynamic(() => import("../components/chat"), { ssr:
 
 Load the SDK in `onMounted`, which never runs on the server:
 
-```vue components/ChatPane.vue
+```vue app/components/ChatPane.vue
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 
@@ -162,7 +162,7 @@ onMounted(async () => {
 </template>
 ```
 
-Declare the two public values in `nuxt.config.ts` and set them with `NUXT_PUBLIC_COMETCHAT_APP_ID` and `NUXT_PUBLIC_COMETCHAT_REGION`:
+In Nuxt 4 the source folder is `app/`, so `~/lib/chat` is `app/lib/chat.ts`; in Nuxt 3, `~` is the project root. Declare the two public values in `nuxt.config.ts` and set them with `NUXT_PUBLIC_COMETCHAT_APP_ID` and `NUXT_PUBLIC_COMETCHAT_REGION`:
 
 ```typescript nuxt.config.ts
 export default defineNuxtConfig({
@@ -175,22 +175,24 @@ export default defineNuxtConfig({
 Other ways to keep the SDK out of the server:
 
 - Name the component `ChatPane.client.vue`, or wrap it in `<ClientOnly>`. Nuxt then renders it only in the browser.
-- Put app-wide setup in `plugins/cometchat.client.ts`. The `.client` suffix keeps the plugin out of the server build.
+- Put app-wide setup in a plugin named `cometchat.client.ts` (`app/plugins/` in Nuxt 4). The `.client` suffix keeps it out of the server build.
 
 ## SvelteKit
 
-Load the SDK in `onMount`, which runs only in the browser:
+Load the SDK in `onMount`, which runs only in the browser. SvelteKit 3 reads public environment variables from `$app/env/public`, and only the ones you declare in `src/env.ts`:
 
+<Tabs>
+<Tab title="SvelteKit 3">
 ```svelte src/routes/chat/+page.svelte
 <script lang="ts">
   import { onMount } from "svelte";
-  import { PUBLIC_COMETCHAT_APP_ID, PUBLIC_COMETCHAT_REGION } from "$env/static/public";
+  import { PUBLIC_COMETCHAT_APP_ID, PUBLIC_COMETCHAT_REGION } from "$app/env/public";
 
   let userName = $state<string | null>(null);
 
   onMount(async () => {
-    const { startChat } = await import("$lib/chat");
-    const { getAuthToken } = await import("$lib/token");
+    const { startChat } = await import("../../lib/chat");
+    const { getAuthToken } = await import("../../lib/token");
     const user = await startChat({
       appId: PUBLIC_COMETCHAT_APP_ID,
       region: PUBLIC_COMETCHAT_REGION,
@@ -202,6 +204,44 @@ Load the SDK in `onMount`, which runs only in the browser:
 
 {#if userName}<p>Chat ready for {userName}</p>{:else}<p>Loading chat...</p>{/if}
 ```
+
+```typescript src/env.ts
+import { defineEnvVars } from "@sveltejs/kit/env";
+
+export const variables = defineEnvVars({
+  PUBLIC_COMETCHAT_APP_ID: { public: true, static: true },
+  PUBLIC_COMETCHAT_REGION: { public: true, static: true },
+});
+```
+</Tab>
+<Tab title="SvelteKit 2">
+The same component, with the environment variables from `$env/static/public` (no `src/env.ts` needed):
+
+```svelte src/routes/chat/+page.svelte
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { PUBLIC_COMETCHAT_APP_ID, PUBLIC_COMETCHAT_REGION } from "$env/static/public";
+
+  let userName = $state<string | null>(null);
+
+  onMount(async () => {
+    const { startChat } = await import("../../lib/chat");
+    const { getAuthToken } = await import("../../lib/token");
+    const user = await startChat({
+      appId: PUBLIC_COMETCHAT_APP_ID,
+      region: PUBLIC_COMETCHAT_REGION,
+      getAuthToken,
+    });
+    userName = user.getName();
+  });
+</script>
+
+{#if userName}<p>Chat ready for {userName}</p>{:else}<p>Loading chat...</p>{/if}
+```
+</Tab>
+</Tabs>
+
+Put `chat.ts` and `token.ts` in `src/lib/`. The relative imports work in both versions (SvelteKit 3 removed the `$lib` alias).
 
 Or render the chat route only in the browser:
 
@@ -239,7 +279,7 @@ export class ChatComponent {
 }
 ```
 
-In a service, check `isPlatformBrowser(inject(PLATFORM_ID))` before the dynamic import.
+In a service, check `isPlatformBrowser(inject(PLATFORM_ID))` before the dynamic import. If your app has no `src/environments/` folder, create it with `ng generate environments`. The build warns that the SDK isn't an ES module; add `"@cometchat/chat-sdk-javascript"` to `allowedCommonJsDependencies` in `angular.json` to silence it.
 
 ## Astro
 
@@ -257,10 +297,10 @@ Use the value for your component's framework: `"react"`, `"vue"`, `"svelte"`, `"
 
 ## React Router (framework mode) and Remix
 
-Load the SDK in `useEffect`, exactly as in the [Next.js](#app-router) example. Two more options:
+Load the SDK in `useEffect`, as in the [Next.js](#app-router) example, with two changes: read the values from `import.meta.env.VITE_COMETCHAT_APP_ID` and `import.meta.env.VITE_COMETCHAT_REGION` (Vite doesn't provide `process.env` in the browser), and import `lib/chat` through your own path, since `@/` isn't defined by default. Two more options:
 
 - A module named `*.client.ts` is left out of the server build. Its exports are `undefined` on the server, so still call it only from effects or a `clientLoader`.
-- In React Router, `ssr: false` in `react-router.config.ts` turns off server rendering for the whole app.
+- In React Router, `ssr: false` in `react-router.config.ts` turns off server rendering at runtime. The root route is still rendered at build time into `index.html`, so keep SDK imports out of `root.tsx`.
 
 ## Check it
 
