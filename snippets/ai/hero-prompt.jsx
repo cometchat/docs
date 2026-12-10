@@ -12,6 +12,13 @@ export const HeroPrompt = () => {
   const timer = useRef(null);
   const prompt = `Add ${choice} to my app: cometchat.com/skill.md`;
   const label = options.find((o) => o.value === choice).label;
+  // No purple focus ring on click (Chrome treats a clicked <select> as :focus-visible).
+  // Keyboard focus still shows: a darker border on the select, a tint on the copy button.
+  const focusCss = [
+    ".cc-hero-focus:focus, .cc-hero-focus:focus-visible { outline: none; box-shadow: none; }",
+    "select.cc-hero-focus:focus-visible { border-color: #9ca3af; }",
+    "button.cc-hero-focus:focus-visible { background-color: rgba(156, 163, 175, 0.2); }",
+  ].join(" ");
 
   useEffect(() => () => clearTimeout(timer.current), []);
 
@@ -34,7 +41,7 @@ export const HeroPrompt = () => {
 
   return (
     <div>
-      <style>{".cc-hero-focus:focus-visible{outline:2px solid #6851D6;outline-offset:2px}"}</style>
+      <style>{focusCss}</style>
       <div className="inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-4 py-2.5 font-mono text-sm text-gray-700 dark:text-gray-200">
         <span className="text-gray-400 select-none" aria-hidden="true">{">_"}</span>
         <span className="text-gray-500 dark:text-gray-400">Add</span>
