@@ -1,0 +1,1116 @@
+---
+title: "Migrating from PubNub"
+sidebarTitle: "From PubNub"
+description: "Move a chat app built on PubNub to CometChat: map PubNub concepts to CometChat, replace PubNub Chat Components with CometChat UI Kit components, replace the access-token endpoint and SDK calls, and import your users, channels and messages."
+canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-pubnub"
+---
+
+This guide covers moving an in-app chat built on PubNub to CometChat:
+
+- how PubNub concepts map to CometChat
+- how to replace PubNub's UI components, the access-token endpoint and the SDK calls
+- how to bring your users, channels and messages across
+
+It covers apps built on PubNub's JavaScript SDK (`pubnub`), with or without the PubNub Chat SDK (`@pubnub/chat`) and
+PubNub Chat Components for React (`@pubnub/react-chat-components`). The examples use React and JavaScript, with the
+[React UI Kit](/ui-kit/react/overview) and [JavaScript SDK](/sdk/javascript/overview) on the CometChat side. The same
+steps apply on every platform.
+
+## How PubNub maps to CometChat
+
+| PubNub | CometChat |
+| --- | --- |
+| Publish and subscribe keys (in the app), secret key (on your server) | App ID and Region (in the app), REST API key (on your server) |
+| `new PubNub({ publishKey, subscribeKey, userId })` or `Chat.init()` | `CometChat.init()`, then `CometChat.login(authToken)` |
+| Access Manager token (`grantToken()` on your server, `setToken()` in the app) | [Auth token](/rest-api/auth-tokens/create) (`POST /v3/users/{uid}/auth_tokens`) and group membership |
+| App Context user (`id`, `name`, `profileUrl`, `custom`) | User (`uid`, `name`, `avatar`, `metadata`, with `custom` in `metadata.pubnubCustom`) |
+| Chat SDK direct channel (`type: 'direct'`) | A one-to-one conversation between two users (no group) |
+| Chat SDK group channel, or another channel your app uses | Private group |
+| Chat SDK public channel (`type: 'public'`) | Private group, or a public group if anyone may read the channel (see [the import](#import-into-cometchat)) |
+| Channel member (App Context membership) | Group member |
+| `publish()` or `channel.sendText()` | `CometChat.sendMessage()` |
+| `sendFile()` or `sendText()` with `files` | Media messages (image, video, audio or file) |
+| A message object your app defined | [Custom message](/sdk/javascript/send-message#custom-message) |
+| Chat SDK thread (`PUBNUB_INTERNAL_THREAD_` channel) | [Threaded messages](/sdk/javascript/threaded-messages) |
+| `fetchMessages()` or `channel.getHistory()` | `MessagesRequestBuilder` |
+| Subscription `onMessage` or `channel.onMessageReceived()` | `MessageListener` |
+| Signals for typing, Presence | [Typing indicators](/sdk/javascript/typing-indicators), [user presence](/sdk/javascript/user-presence) |
+| Functions or Events & Actions on new messages | [CometChat webhooks](/fundamentals/webhooks) |
+| PubNub Chat Components for React (`@pubnub/react-chat-components`) | [CometChat UI Kit](/ui-kit/react/overview) components: see [Step 1](#step-1-replace-the-ui-components) |
+
+### Convert IDs first
+
+A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
+[lowercased automatically](/articles/properties-and-constraints). PubNub user IDs and channel names can contain almost
+any character, such as `.`, `@` and `:`. Convert every PubNub ID with one function, and use that same function in the
+app, on the server and in the import, so the same PubNub ID always becomes the same CometChat ID:
+
+```js title="chat-ids.js"
+export function toCometChatId(id) {
+  const raw = String(id);
+  let out = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
+  // app_system is CometChat's own user, so it is treated as changed.
+  if (out !== raw || out.length > 100 || out === 'app_system') {
+    let h = 0;
+    for (const c of raw) h = (Math.imul(31, h) + c.codePointAt(0)) >>> 0;
+    out = `${out.slice(0, 90)}_${h.toString(36)}`;
+  }
+  return out;
+}
+
+// CometChat names are up to 100 characters. Cuts a longer one by character, so an emoji isn't cut in half.
+export const fitName = (name) => Array.from(name).slice(0, 100).join('');
+
+// The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
+// \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.2233720368547758e+18).
+// PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
+export const serverBytes = (value) => {
+  let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
+  const json = JSON.stringify(value, (k, v) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const keys = Object.keys(v); // an object keyed "0", "1", ... in order reaches the server as a list: [...]
+      return keys.every((key, i) => key === String(i)) ? Object.values(v) : v;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) || (Number.isInteger(v) && Math.abs(v) < 2 ** 63)) return v;
+    const [digits, exponent] = v.toExponential().split('e');
+    if (Number(exponent) >= -4 && Number(exponent) <= 16) return v; // PHP writes these as JavaScript does
+    quoted += 1;
+    return `${digits.includes('.') ? digits : `${digits}.0`}e${exponent}`; // as PHP writes it
+  });
+  return json.replace(/[\u0080-\uffff]/g, '\\uXXXX').replace(/\//g, '\\/').length - 2 * quoted;
+};
+
+// Metadata that CometChat accepts (it refuses 5,120 bytes or more). `own` is what the import adds and is always kept.
+// `copied` comes from PubNub and goes under `pubnubCustom`, so neither can overwrite the other. `name` is a user's or
+// group's full name: a cut name's full name is kept in `fullName`. If the full name, description, email and external
+// ID don't all fit even without the PubNub fields, the largest of them is left out first, and so on until the rest
+// fit, each flagged with `fullNameOmitted`, `descriptionOmitted`, `emailOmitted` or `externalIdOmitted`. If the
+// metadata is still too big, the largest PubNub fields are left out. Their names are listed in `pubnubCustomOmitted`, as many as fit, and
+// `omittedCustomCount` gives their number when the list is cut.
+export function fitMetadata(own, copied, name = '') {
+  const extra = JSON.parse(JSON.stringify(own)); // without undefined fields
+  const kept = JSON.parse(JSON.stringify(copied));
+  const omitted = [];
+  let listed = 0; // how many left-out names are listed
+  const metadata = () => ({
+    ...extra,
+    pubnubCustom: Object.keys(kept).length ? kept : undefined,
+    pubnubCustomOmitted: listed ? omitted.slice(0, listed) : undefined,
+    omittedCustomCount: omitted.length > listed ? omitted.length : undefined,
+  });
+  const n = Object.keys(kept).length; // if every PubNub field had to go, only their number would be left
+  const fitsWithoutCopied = () => serverBytes({ ...extra, omittedCustomCount: n || undefined }) < 5120;
+  if (fitName(name) !== name) extra.fullName = name;
+  if (serverBytes(metadata()) < 5120) return metadata(); // it all fits: nothing to work out
+  // If these don't all fit, the largest is left out first and flagged, e.g. descriptionOmitted: true.
+  const optional = ['fullName', 'description', 'email', 'externalId'].filter((f) => extra[f] !== undefined)
+    .sort((a, b) => serverBytes(extra[b]) - serverBytes(extra[a]));
+  while (!fitsWithoutCopied() && optional.length) {
+    const field = optional.shift();
+    delete extra[field];
+    extra[`${field}Omitted`] = true;
+  }
+  // The size each field adds, measured as [key, value]: {"0": …} alone would be measured as a list
+  const size = Object.fromEntries(Object.keys(kept).map((key) => [key, serverBytes([key, kept[key]])]));
+  const largestFirst = Object.keys(kept).sort((a, b) => size[b] - size[a]); // worked out once
+  while (serverBytes(metadata()) >= 5120 && largestFirst.length) {
+    const largest = largestFirst.shift();
+    omitted.push(largest);
+    delete kept[largest];
+  }
+  listed = omitted.length; // the whole list, which needs no count, if it fits
+  if (serverBytes(metadata()) >= 5120) {
+    listed = 0;
+    while (listed < omitted.length - 1) {
+      listed += 1;
+      if (serverBytes(metadata()) >= 5120) { listed -= 1; break; }
+    }
+  }
+  if (serverBytes(metadata()) >= 5120) throw new Error(`metadata too big: ${JSON.stringify(own)}`);
+  return metadata();
+}
+```
+
+An ID that is already valid comes back unchanged, except `app_system`, which CometChat keeps for itself. Keep these functions exactly the same on every platform you port
+them to. Where a name is cut, the code below keeps the full name in `metadata.fullName` if the metadata stays small
+enough for CometChat. Fields copied from PubNub, such as App Context `custom` fields, are in `metadata.pubnubCustom`.
+
+## Before you start
+
+Create a CometChat app and note its **App ID**, **Region** and a **REST API key** (Dashboard → Credentials). The REST
+API key has full access to your app: keep it on your server and never ship it in an app.
+
+### Replace the access-token endpoint
+
+If your server granted Access Manager tokens with your secret key, replace that endpoint with one that creates the
+CometChat user on first login and returns a CometChat auth token. If your app had no Access Manager and set its own
+`userId`, add this endpoint behind your sign-in: CometChat only lets a user in with an auth token from your server. It
+uses the CometChat REST API key, which must stay on your server.
+
+```js
+const COMETCHAT_API = `https://${COMETCHAT_APP_ID}.api-${COMETCHAT_REGION}.cometchat.io/v3`;
+
+async function cometchat(method, path, body) {
+  const res = await fetch(`${COMETCHAT_API}${path}`, {
+    method,
+    headers: { apikey: COMETCHAT_REST_API_KEY, 'content-type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status}`), { code: json.error?.code });
+  return json.data;
+}
+
+// Replaces the endpoint that returned a PubNub Access Manager token
+app.post('/chat-token', requireSession, async (req, res) => {
+  const pubnubUserId = req.user.id;              // the userId your app gave PubNub
+  const uid = toCometChatId(pubnubUserId);
+  // Your table: CometChat uid -> the PubNub user it was made from. Only your server writes it.
+  const owner = await db.chatIds.claim(uid, pubnubUserId); // saves the pair if uid is new, returns the saved user
+  if (owner !== pubnubUserId) return res.status(409).json({ error: 'chat account conflict' });
+  // The app says which CometChat user its SDK is still logged in as. Make a token only if it needs one: each user keeps
+  // only their 100 newest tokens, and older ones stop working, so a token made at every start would end that login.
+  if (req.query.loggedInAs === uid) return res.json({ uid });
+  const name = req.user.name || pubnubUserId;
+  try {
+    await cometchat('POST', '/users', { uid, name: fitName(name), metadata: fitMetadata({ pubnubUserId }, {}, name) });
+  } catch (err) {
+    if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
+  }
+  const { authToken } = await cometchat('POST', `/users/${uid}/auth_tokens`, {});
+  res.json({ authToken, uid }); // the app checks uid against the login the SDK kept
+});
+```
+
+`db.chatIds` stands for a table in your own database. `claim()` must be atomic: insert the pair only if the uid is new
+(for example with `INSERT … ON CONFLICT DO NOTHING`), then return the PubNub user saved for that uid. The route only
+hands out a token for the CometChat user that was made from this PubNub user. Don't keep this in the CometChat user's
+metadata: users can edit their own metadata from the app, so it can't prove who an account belongs to.
+
+The import below claims every user it imports. If your CometChat app already has users that didn't come from PubNub,
+save their uids in the table first with an empty PubNub user ID (no PubNub user has one), so the route refuses them.
+
+Access Manager grants don't move to CometChat. There, a user can read and post in a private group only while they're a
+member, and the import below adds the members. A CometChat auth token stays valid until you revoke it or the user has 100 newer ones (CometChat keeps only the 100 most recent active), so the app no
+longer needs to renew tokens.
+
+## Step 1: Replace the UI components
+
+If your app uses PubNub Chat Components for React (`@pubnub/react-chat-components`), replace them with these
+[React UI Kit](/ui-kit/react/overview) components. PubNub has deprecated Chat Components: its repository is archived,
+PubNub stopped supporting them on January 1, 2025, and the last version (0.34.0) was built against `pubnub` 7 and
+`pubnub-react` 3.
+
+| PubNub Chat Components | CometChat UI Kit |
+| --- | --- |
+| `PubNubProvider` (from `pubnub-react`) and `Chat` | `CometChatProvider`, after `CometChatUIKit.init()` and login |
+| `Chat`'s `currentChannel`, switched in `onChannelSwitched` | The `user` or `group` you pass to the message components, switched in `onItemClick` |
+| `Chat`'s `users` and `getUser` (names and avatars) | The CometChat users from [the import](#import-into-cometchat), which the components show |
+| `ChannelList` of the channels the user is in | `CometChatConversations` |
+| `ChannelList` of channels to join | `CometChatGroups` |
+| `MessageList` | `CometChatMessageList`, with reactions |
+| `MessageInput` | `CometChatMessageComposer` |
+| `TypingIndicator` | Shown in `CometChatMessageHeader` and `CometChatConversations` |
+| `MemberList` | `CometChatGroupMembers` |
+| `theme` and the components' CSS variables | [UI Kit theming](/ui-kit/react/theming) |
+
+The UI Kit needs the CometChat SDK to be initialised and logged in before it renders. Do that once, at startup, with
+the auth token from your `/chat-token` route:
+
+```tsx title="src/main.tsx"
+import { createRoot } from 'react-dom/client';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatUIKit, UIKitSettingsBuilder } from '@cometchat/chat-uikit-react';
+import App from './App';
+
+const settings = new UIKitSettingsBuilder()
+  .setAppId(COMETCHAT_APP_ID)
+  .setRegion(COMETCHAT_REGION)
+  .subscribePresenceForAllUsers()
+  .build();
+
+CometChatUIKit.init(settings)
+  .then(async () => {
+    // The SDK keeps its login in the browser, so it can belong to someone who used this browser before. Your server
+    // says which CometChat user goes with the person signed in now: if it's someone else, log in again.
+    const user = await CometChat.getLoggedinUser();
+    const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(user?.getUid() ?? '')}`, { method: 'POST' });
+    const { authToken, uid } = res.ok ? await res.json() : {};
+    if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+    if (user?.getUid() !== uid) {
+      if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+      if (user) await CometChatUIKit.logout();
+      await CometChatUIKit.loginWithAuthToken(authToken);
+    }
+    createRoot(document.getElementById('root')!).render(<App />);
+  });
+```
+
+When someone signs out of your app, call `CometChatUIKit.logout()` too.
+
+Then replace the PubNub providers and components with the conversation list and the message view. To show the members
+of a group beside it, import `CometChatGroupMembers` too and add
+`{group && <CometChatGroupMembers group={group} />}`: it needs a group, so render it only when one is open.
+
+<CodeGroup>
+```tsx PubNub Chat Components
+import { useMemo, useState } from 'react';
+import PubNub from 'pubnub';
+import { PubNubProvider } from 'pubnub-react';
+import {
+  Chat,
+  ChannelList,
+  MessageList,
+  MessageInput,
+  MemberList,
+  TypingIndicator,
+  useChannelMembers,
+} from '@pubnub/react-chat-components';
+
+function Members({ channel }: { channel: string }) {
+  const [members] = useChannelMembers({ channel });
+  return <MemberList members={members} />;
+}
+
+export function ChatScreen({ userId, channels }: { userId: string; channels: string[] }) {
+  const pubnub = useMemo(
+    () => new PubNub({ publishKey: PUBNUB_PUBLISH_KEY, subscribeKey: PUBNUB_SUBSCRIBE_KEY, userId }),
+    [userId],
+  );
+  const [currentChannel, setCurrentChannel] = useState(channels[0]);
+  return (
+    <PubNubProvider client={pubnub}>
+      <Chat currentChannel={currentChannel} channels={channels} theme="light">
+        <div style={{ display: 'flex', height: '600px' }}>
+          <ChannelList channels={channels} onChannelSwitched={(channel) => setCurrentChannel(channel.id)} />
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+            <MessageList>
+              <TypingIndicator showAsMessage />
+            </MessageList>
+            <MessageInput typingIndicator />
+          </div>
+          <Members channel={currentChannel} />
+        </div>
+      </Chat>
+    </PubNubProvider>
+  );
+}
+```
+
+```tsx CometChat
+import { useState } from 'react';
+import type { User, Group, Conversation } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatProvider,
+  CometChatConversations,
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+} from '@cometchat/chat-uikit-react';
+
+export function ChatScreen() {
+  const [user, setUser] = useState<User>();
+  const [group, setGroup] = useState<Group>();
+  const open = (conversation: Conversation) => {
+    const withWhom = conversation.getConversationWith();
+    if (conversation.getConversationType() === 'user') { setUser(withWhom as User); setGroup(undefined); }
+    else { setGroup(withWhom as Group); setUser(undefined); }
+  };
+  return (
+    <CometChatProvider>
+      <div style={{ display: 'flex', height: '600px' }}>
+        <div style={{ width: 360 }}>
+          <CometChatConversations onItemClick={open} />
+        </div>
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+          {(user || group) && (
+            <>
+              <CometChatMessageHeader user={user} group={group} />
+              <CometChatMessageList user={user} group={group} />
+              <CometChatMessageComposer user={user} group={group} />
+            </>
+          )}
+        </div>
+      </div>
+    </CometChatProvider>
+  );
+}
+```
+</CodeGroup>
+
+Keep your routes. A route like `/channels/:id` can stay as it is: convert the channel ID with `toCometChatId()` and
+existing links keep working after the import. A direct channel has no group, so keep the list of those channels from
+the import on your server and open the conversation with the other member instead. Move the colours and fonts you set
+with PubNub's theme and CSS variables to the UI Kit's [theming](/ui-kit/react/theming).
+
+PubNub's `ChannelList` could show channels the user belongs to that have no messages yet. `CometChatConversations` lists a
+conversation only once it has a message, so a group with imported members and no messages isn't there until someone
+writes in it. To reach those groups, add a list of the groups the user is in, for example in a second tab beside the
+conversations, and open a group from it the same way: `onOpen={(g) => { setGroup(g); setUser(undefined); }}`.
+
+```tsx title="src/RoomList.tsx"
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatGroups } from '@cometchat/chat-uikit-react';
+
+// Every group the user is in, including groups with no messages yet.
+const joinedGroups = new CometChat.GroupsRequestBuilder().joinedOnly(true).setLimit(30);
+
+export function RoomList({ onOpen }: { onOpen: (group: CometChat.Group) => void }) {
+  return <CometChatGroups groupsRequestBuilder={joinedGroups} onItemClick={onOpen} />;
+}
+```
+
+On other platforms, use the matching UI Kit: [React Native](/ui-kit/react-native/overview),
+[Flutter](/ui-kit/flutter/overview), [iOS](/ui-kit/ios/overview), [Android](/ui-kit/android/overview),
+[Angular](/ui-kit/angular/overview) or [Vue](/ui-kit/vue/overview). Each has its own set of
+components, so the names and how they fit together differ: look up the equivalent of each React component above in
+that UI Kit's docs.
+
+## Step 2: Replace the SDK calls
+
+If your app draws its own screens on `pubnub` or `@pubnub/chat`, keep them and replace the SDK calls. Install
+`@cometchat/chat-sdk-javascript` (see the [JavaScript SDK](/sdk/javascript/overview)) and remove `pubnub` and
+`@pubnub/chat`.
+
+<CodeGroup>
+```js PubNub
+import PubNub from 'pubnub';
+
+const pubnub = new PubNub({ publishKey: PUBNUB_PUBLISH_KEY, subscribeKey: PUBNUB_SUBSCRIBE_KEY, userId });
+pubnub.setToken(accessToken); // from your Access Manager endpoint
+
+const subscription = pubnub.channel(channelId).subscription();
+subscription.onMessage = (event) => showMessage(event.message);
+subscription.subscribe();
+
+await pubnub.publish({ channel: channelId, message: { type: 'text', text } });
+
+const { channels } = await pubnub.fetchMessages({ channels: [channelId], count: 50 });
+
+subscription.unsubscribe();
+pubnub.destroy();
+```
+
+```js PubNub Chat SDK
+import { Chat } from '@pubnub/chat';
+
+const chat = await Chat.init({ publishKey: PUBNUB_PUBLISH_KEY, subscribeKey: PUBNUB_SUBSCRIBE_KEY, userId, authKey: accessToken });
+
+const channel = await chat.getChannel(channelId);
+const stopListening = channel.onMessageReceived((message) => showMessage(message));
+
+await channel.sendText(text);
+
+const { messages } = await channel.getHistory({ count: 50 });
+
+stopListening();
+```
+
+```js CometChat
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { toCometChatId } from './chat-ids';
+
+const settings = new CometChat.AppSettingsBuilder()
+  .setRegion(COMETCHAT_REGION)
+  .autoEstablishSocketConnection(true)
+  .build();
+await CometChat.init(COMETCHAT_APP_ID, settings);
+const current = await CometChat.getLoggedinUser(); // kept in the browser: it may be the previous user's
+const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(current?.getUid() ?? '')}`, { method: 'POST' });
+const { authToken, uid } = res.ok ? await res.json() : {};
+if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+if (current?.getUid() !== uid) {
+  if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+  if (current) await CometChat.logout();
+  await CometChat.login(authToken);
+}
+
+const guid = toCometChatId(channelId);
+// The listener gets the messages of every conversation the user is in: show only this channel's.
+const inChannel = (message) => message.getReceiverType() === CometChat.RECEIVER_TYPE.GROUP && message.getReceiverId() === guid;
+CometChat.addMessageListener('chat', new CometChat.MessageListener({
+  onTextMessageReceived: (message) => { if (inChannel(message)) showMessage(message); },
+  onMediaMessageReceived: (message) => { if (inChannel(message)) showMessage(message); },
+}));
+
+const sent = await CometChat.sendMessage(new CometChat.TextMessage(guid, text, CometChat.RECEIVER_TYPE.GROUP));
+showMessage(sent);
+
+const request = new CometChat.MessagesRequestBuilder().setGUID(guid).setLimit(50).build();
+const messages = await request.fetchPrevious();
+
+CometChat.removeMessageListener('chat');
+await CometChat.logout();
+```
+</CodeGroup>
+
+For a one-to-one conversation (a Chat SDK direct channel), use the other user's ID:
+`new CometChat.TextMessage(otherUid, text, CometChat.RECEIVER_TYPE.USER)` and
+`new CometChat.MessagesRequestBuilder().setUID(otherUid)`. Those channels have no group, so open the conversation with
+the other member instead. Keep the list of them from the import on your server if your app links to channels by name.
+
+The two SDKs behave differently in a few places:
+
+- **Sending.** A PubNub subscriber also receives the messages it publishes. CometChat's listener isn't called for your
+  own messages, so show the message from the promise that `CometChat.sendMessage()` returns. To make messages appear
+  instantly, show a placeholder when the user sends and replace it when the promise resolves. See
+  [Send a message](/sdk/javascript/send-message).
+- **Subscriptions.** You don't subscribe to channels in CometChat. Once logged in, a user receives the messages of every
+  conversation and group they belong to, so filter by receiver in your listener.
+- **Paging.** Keep one `MessagesRequestBuilder` request per conversation and call `fetchPrevious()` on it for each older
+  page, where PubNub used `fetchMessages()` with `start`. See
+  [Message history](/sdk/javascript/receive-message#message-history).
+- **Listeners.** Add each listener with a unique ID and remove it when the screen closes, or messages show up twice.
+- **Typing, presence and read state.** Typing signals, Presence and the Chat SDK's last-read timetokens become typing
+  indicators, user presence and read receipts. See [Typing indicators](/sdk/javascript/typing-indicators),
+  [User presence](/sdk/javascript/user-presence) and [Delivery and read receipts](/sdk/javascript/delivery-read-receipts).
+- **Channel list.** Instead of reading the user's memberships, fetch their recent conversations with
+  [`ConversationsRequestBuilder`](/sdk/javascript/retrieve-conversations).
+
+## Step 3: Import your users, channels and messages
+
+Export your data with PubNub's JavaScript SDK and import it with the CometChat [Data Import API](/rest-api/data-import).
+Run the import before you release the CometChat version of the app. The export needs:
+
+- **App Context.** Users, channels and members are read from App Context, where the Chat SDK keeps them. If your app
+  keeps its users, channels or members in your own database instead, build the same lists from there (`id` and `name`
+  for users and channels, and for each channel the user IDs of its members) and leave out the App Context calls.
+- **Message Persistence.** Messages are read from history, so only messages within your keyset's retention period are
+  there. Messages published with `storeInHistory: false`, signals and presence events aren't stored.
+
+### Export from PubNub
+
+The export runs with your secret key, so Access Manager doesn't limit what it can read. If your app encrypted its
+messages, give the client the same `cryptoModule` your app used, or the export stops at the first message it can't
+decrypt. Lists come in pages of 100. Messages are read from the newest back to the oldest. Those older than CometChat
+accepts (see [Import into CometChat](#import-into-cometchat)) are only counted; the rest are kept, along with the
+actions on them (edits, deletions and threads). Thread replies are in a separate channel for each thread, so they're
+read for each message that has a thread. When you go over the rate limit, PubNub answers with HTTP 429, and the `pn()`
+helper waits and tries again.
+
+```js
+import PubNub from 'pubnub';
+
+const pubnub = new PubNub({
+  publishKey: PUBNUB_PUBLISH_KEY,
+  subscribeKey: PUBNUB_SUBSCRIBE_KEY,
+  secretKey: PUBNUB_SECRET_KEY,
+  userId: 'cometchat-import',
+  // cryptoModule: the same one your app used, if your messages are encrypted
+});
+
+async function pn(call) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await call();
+    } catch (err) {
+      if (err.status?.statusCode !== 429 || attempt >= 5) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt)); // rate limited: wait, then try again
+    }
+  }
+}
+
+// A timetoken counts 1/10,000ths of a millisecond. It's too big for a JavaScript number, so compare it as a BigInt.
+const toTimetoken = (ms) => BigInt(ms) * 10000n;
+const oldest = (timetokens) => timetokens.reduce((a, b) => (BigInt(b) < BigInt(a) ? b : a));
+const byTimetoken = (key) => (a, b) => {
+  const x = BigInt(a[key]), y = BigInt(b[key]);
+  return x < y ? -1 : x > y ? 1 : 0;
+};
+
+const INTERNAL = 'PUBNUB_INTERNAL_'; // the Chat SDK's own channels for threads and moderation
+
+async function listAll(fetchPage) {
+  const items = [];
+  let next;
+  for (;;) {
+    const page = await pn(() => fetchPage(next));
+    items.push(...page.data);
+    if (!page.data.length || !page.next) return items;
+    next = page.next;
+  }
+}
+
+const listUsers = () => listAll((next) => pubnub.objects.getAllUUIDMetadata({
+  include: { customFields: true }, limit: 100, page: { next },
+}));
+
+const listChannels = async () => (await listAll((next) => pubnub.objects.getAllChannelMetadata({
+  include: { customFields: true }, limit: 100, page: { next },
+}))).filter((c) => !c.id.startsWith(INTERNAL));
+
+const listMembers = (channel) => listAll((next) => pubnub.objects.getChannelMembers({
+  channel, include: { customFields: true, statusField: true }, limit: 100, page: { next },
+}));
+
+// The Chat SDK keeps each channel's bans as members of a moderation channel, with `ban: true`.
+const listBanned = async (channel) => (await listMembers(`${INTERNAL}MODERATION_${channel}`))
+  .filter((m) => m.custom?.ban === true).map((m) => m.uuid.id);
+
+// A channel's messages from `since` (a timetoken) onwards, and the number of older ones.
+async function listHistory(channel, since) {
+  const messages = [];
+  let older = 0;
+  let before;
+  for (;;) {
+    const result = await pn(() => pubnub.fetchMessages({
+      channels: [channel], count: 100, start: before,
+      includeMeta: true, includeCustomMessageType: true, stringifiedTimeToken: true,
+    }));
+    const page = result.channels[channel] ?? [];
+    if (!page.length) break;
+    for (const m of page) {
+      if (m.error) throw new Error(`${channel} ${m.timetoken}: ${m.error}`); // the cryptoModule doesn't match
+      if (BigInt(m.timetoken) < since) older++; // too old to import: only counted
+      else messages.push(m);
+    }
+    before = oldest(page.map((m) => m.timetoken));
+  }
+  return { messages, older };
+}
+
+// The actions (edits, deletions, threads, reactions) on a channel's messages since `since`.
+async function listActions(channel, since) {
+  const actions = [];
+  let before;
+  for (;;) {
+    const { data } = await pn(() => pubnub.getMessageActions({ channel, start: before, limit: 100 }));
+    if (!data.length) return actions;
+    actions.push(...data);
+    before = oldest(data.map((a) => a.actionTimetoken));
+    if (BigInt(before) < since) return actions; // an action is never older than its message
+  }
+}
+
+// A channel's messages and thread replies from `since` onwards, oldest first, each with its actions.
+async function listMessages(channel, since) {
+  const { messages, older } = await listHistory(channel, since);
+  const addActions = async (list, from) => {
+    const actions = await listActions(from, since);
+    for (const m of list) m.actions = actions.filter((a) => a.messageTimetoken === m.timetoken);
+  };
+  await addActions(messages, channel);
+  for (const parent of messages.filter((m) => m.actions.some((a) => a.type === 'threadRootId'))) {
+    const thread = `${INTERNAL}THREAD_${channel}_${parent.timetoken}`;
+    const { messages: replies } = await listHistory(thread, since); // never older than their parent
+    await addActions(replies, thread);
+    for (const r of replies) messages.push({ ...r, parentTimetoken: parent.timetoken });
+  }
+  return { messages: messages.sort(byTimetoken('timetoken')), older };
+}
+```
+
+Files shared through PubNub are kept in PubNub's storage only for your keyset's file retention period. Download each one
+while you export, store it somewhere you control, and import that URL. Download with `downloadFile()`, not the file's
+URL: if the client has your `cryptoModule`, it decrypts the file. A decrypted file comes back without its MIME type, so
+`keepFile()` takes it from the message or the file name. `storeFile()` stands for your own storage upload, such as S3
+or Google Cloud Storage. It returns the file's permanent URL; store each file under a fixed key, so running the import
+again replaces the file instead of adding a copy.
+
+```js
+const missingFiles = []; // files PubNub no longer has
+
+const MIME_TYPES = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', heic: 'image/heic',
+  mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav',
+  ogg: 'audio/ogg', pdf: 'application/pdf',
+};
+
+// Copies a file from PubNub's storage to yours. Returns undefined if PubNub no longer has it.
+async function keepFile(channel, { id, name, type }, key) {
+  let file;
+  try {
+    file = await pn(() => pubnub.downloadFile({ channel, id, name }));
+  } catch (err) {
+    if (err.status?.statusCode !== 404) throw err;
+    missingFiles.push({ channel, id, name });
+    return undefined;
+  }
+  const buffer = await file.toBuffer();
+  const extension = name.split('.').pop().toLowerCase();
+  const fromName = Object.hasOwn(MIME_TYPES, extension) ? MIME_TYPES[extension] : undefined; // not "constructor" and the like
+  const fromDownload = file.mimeType?.split(';')[0];
+  const known = fromDownload !== 'application/octet-stream' ? fromDownload : undefined;
+  const mimeType = type || known || fromName || 'application/octet-stream';
+  return { url: await storeFile(key, name, mimeType, buffer), mimeType, size: buffer.length };
+}
+```
+
+### Convert messages
+
+Each PubNub message becomes one or more CometChat messages:
+
+- Text becomes a text message: the `text` of a Chat SDK message (`{ type: 'text', text, files }`), or a message that's
+  a plain string. If the message was edited, the latest text is imported.
+- Each file becomes its own media message, depending on its MIME type: the file of a `sendFile()` message, and each of
+  the `files` of a Chat SDK message.
+- A message object your app defined becomes a [custom message](/sdk/javascript/send-message#custom-message) with the
+  object in `customData`, and its `customMessageType` (or `pubnub`) as the type.
+- Messages deleted with the Chat SDK's soft delete are left out. Messages deleted from history are already gone. If your
+  app gave the Chat SDK its own names for the edit and delete actions (`customPayloads.editMessageActionName` and
+  `deleteMessageActionName`), set `EDIT_ACTION` and `DELETE_ACTION` to those names.
+- A Chat SDK direct channel with two members, neither of them banned, becomes a one-to-one conversation, and its
+  messages go to the other user. It stays a group if its history has messages from anyone else, so those messages
+  aren't lost, or if the same two users have more than one direct channel, so their histories don't merge.
+- The message's channel and timetoken are kept in the message `metadata`, with the timetoken of the parent message of a
+  thread reply and of a quoted message. Other fields of a Chat SDK message are kept in `metadata.pubnubCustom`.
+
+```js
+import { createHash } from 'node:crypto';
+// A MUID is up to 100 characters. The channel's SHA-256 (32 hex characters) and the timetoken keep it short and unique.
+const muidOf = (channelId, timetoken, suffix = '') =>
+  `pn-${createHash('sha256').update(channelId).digest('hex').slice(0, 32)}-${timetoken}${suffix}`;
+
+const DATA_LIMIT = 66560; // CometChat refuses message data of this many bytes or more, as its server measures them
+// With advanced moderation on, it also refuses text of 5,120 bytes or more. If your app doesn't use advanced
+// moderation, set this to false so long messages are kept.
+const ADVANCED_MODERATION = true;
+const TEXT_LIMIT = ADVANCED_MODERATION ? 5120 : Infinity;
+
+const SYSTEM_UID = 'pubnub-system'; // owns the groups: PubNub doesn't record who created a channel
+
+// The action types the Chat SDK uses for edits and deletions. If your app set its own names in the Chat SDK's
+// customPayloads (editMessageActionName, deleteMessageActionName), use those instead.
+const EDIT_ACTION = 'edited';
+const DELETE_ACTION = 'deleted';
+
+const isJoined = (m, c) => c.type === 'direct' || m.status !== 'pending'; // not a pending Chat SDK invitation
+
+// The channels that become one-to-one conversations. Needs each channel's members, bans and messages.
+function findDirectChannels(channels) {
+  const pairOf = (c) => c.members.map((m) => m.uuid.id).sort().join(' ');
+  const candidates = channels.filter((c) => c.type === 'direct'
+    && c.members.length === 2 && !c.members.some((m) => c.banned.includes(m.uuid.id)));
+  const count = new Map();
+  for (const c of candidates) count.set(pairOf(c), (count.get(pairOf(c)) ?? 0) + 1);
+  const direct = new Set();
+  for (const c of candidates.filter((c) => count.get(pairOf(c)) === 1)) {
+    // A channel whose history has someone else in it stays a group, so no message is lost.
+    const pair = c.members.map((m) => m.uuid.id);
+    if (c.messages.every((m) => pair.includes(m.uuid))) direct.add(c.id);
+  }
+  return direct;
+}
+
+// The text, files and custom object of a message.
+function contentOf(m) {
+  const file = m.messageType === 4 ? m.message.file : undefined; // sent with sendFile()
+  const payload = m.messageType === 4 ? m.message.message : m.message;
+  const files = file ? [file] : [];
+  if (payload == null || typeof payload === 'string') return { text: payload ?? '', files };
+  if (typeof payload.text === 'string') {
+    const { type, text, files: attached = [], ...rest } = payload;
+    return { text, files: [...files, ...attached], rest };
+  }
+  return { text: '', files, custom: payload };
+}
+
+// The IDs of files attached to Chat SDK messages, so a stored upload of the same file isn't imported twice.
+const attachedFileIds = (messages) => new Set(messages.filter((m) => m.messageType !== 4)
+  .flatMap((m) => (Array.isArray(m.message?.files) ? m.message.files.map((f) => f.id) : [])));
+
+async function toCometChatMessages(m, c, direct, attached) {
+  if (m.actions.some((a) => a.type === DELETE_ACTION)) return [];
+  const content = contentOf(m);
+  if (m.messageType === 4 && attached.has(m.message.file.id) && !content.text) return [];
+  const sender = toCometChatId(m.uuid);
+  let receiver = toCometChatId(c.id);
+  if (direct) {
+    const pair = c.members.map((member) => toCometChatId(member.uuid.id));
+    if (!pair.includes(sender)) throw new Error(`${c.id}: ${sender} sent a message after the check`);
+    receiver = pair.find((uid) => uid !== sender);
+  }
+  const base = {
+    sender,
+    receiverType: direct ? 'user' : 'group',
+    receiver,
+    sentAt: Number(BigInt(m.timetoken) / 10000000n), // seconds
+  };
+  const muid = muidOf(c.id, m.timetoken);
+  const metadata = fitMetadata({
+    pubnubChannelId: c.id,
+    pubnubTimetoken: m.timetoken,
+    parentTimetoken: m.parentTimetoken,                   // set on thread replies
+    quotedTimetoken: m.meta?.quotedMessage?.timetoken,
+  }, content.rest ?? {});
+  const text = m.actions.filter((a) => a.type === EDIT_ACTION).sort(byTimetoken('actionTimetoken')).at(-1)?.value
+    ?? content.text;
+  const messages = [];
+  if (content.custom === undefined && text.trim()) messages.push({ ...base, muid, category: 'message', type: 'text', data: { text, metadata } });
+  if (content.custom !== undefined) {
+    const isObject = typeof content.custom === 'object' && !Array.isArray(content.custom);
+    messages.push({ ...base, muid, category: 'custom', type: m.customMessageType || 'pubnub',
+      data: { customData: isObject ? content.custom : { value: content.custom }, metadata } });
+  }
+  for (const [i, f] of content.files.entries()) {
+    const fileMuid = muidOf(c.id, m.timetoken, `-file-${i}`);
+    const file = await keepFile(m.channel, f, fileMuid);
+    if (!file) continue;
+    const attachment = {
+      url: file.url,
+      name: f.name,
+      mimeType: file.mimeType,
+      extension: f.name.includes('.') ? f.name.split('.').pop() : (file.mimeType.split('/')[1] ?? 'bin'),
+      size: String(file.size),
+    };
+    const type = ['image', 'video', 'audio'].find((t) => file.mimeType.startsWith(`${t}/`)) ?? 'file';
+    messages.push({ ...base, muid: fileMuid, category: 'message', type, data: { attachments: [attachment], metadata } });
+  }
+  return messages;
+}
+```
+
+### Import into CometChat
+
+Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
+60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
+failed, so you can fix them and run the import again safely. Copy it from
+[Migrating from Socket.IO or Firebase](/fundamentals/migrating-from-socketio-firebase#step-1-import-users-rooms-and-members),
+along with the `cometchat()` helper from [Replace the access-token endpoint](#replace-the-access-token-endpoint).
+
+Use a separate working folder for each source and destination app. Run one importer at a time in that folder.
+If an older `not-removed.json` contains pending removals, back it up and verify the original provider, CometChat App ID,
+region and source room IDs. Wrap the verified entries as
+`{ "provider": "pubnub", "appId": "...", "region": "...", "entries": [...] }`. Preserve each saved `guid` and `uid`
+and set its `source` to the original provider room ID.
+
+```js
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+// CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
+// app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
+const ARCHIVAL_MONTHS = 6;
+const MARGIN_MS = 60 * 60 * 1000; // an hour, because the boundary moves while a request is on its way
+// The oldest message time CometChat accepts right now, plus the margin. CometChat works it out in UTC.
+function oldestAccepted() {
+  if (ARCHIVAL_MONTHS === null) return 0;
+  const d = new Date();
+  d.setUTCMonth(d.getUTCMonth() - ARCHIVAL_MONTHS);
+  return d.getTime() + MARGIN_MS;
+}
+
+// Removals that fail are saved in not-removed.json. Read it before changing the destination.
+const journalScope = { provider: 'pubnub', appId: COMETCHAT_APP_ID, region: COMETCHAT_REGION };
+function loadRemovalJournal() {
+  if (!existsSync('not-removed.json')) return { entries: [] };
+  const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
+  if (Array.isArray(journal) && journal.length === 0) return { entries: [] }; // empty legacy file
+  if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
+      journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
+    throw new Error('Check the original provider, CometChat App ID and region for not-removed.json. Use a separate folder for each import.');
+  }
+  return journal;
+}
+const savedJournal = loadRemovalJournal();
+const toRetry = new Map(); // guid -> { source, uids } whose removal failed on an earlier run
+for (const { guid, source, uid } of savedJournal.entries) {
+  if (typeof guid !== 'string' || !guid || typeof uid !== 'string' || !uid) {
+    throw new Error('Check the saved guid and uid in not-removed.json before retrying');
+  }
+  if (typeof source !== 'string' || !source || (toRetry.has(guid) && toRetry.get(guid).source !== source)) {
+    throw new Error(`Check the original provider ID for ${guid} in your export and correct its source in not-removed.json before retrying`);
+  }
+  if (!toRetry.has(guid)) toRetry.set(guid, { source, uids: [] });
+  toRetry.get(guid).uids.push(uid);
+}
+
+// A public CometChat group can be found, read and joined by every user of your app. Set this to true only if
+// Access Manager lets anyone read your public PubNub channels; otherwise they become private groups.
+const PUBLIC_CHANNELS_ARE_OPEN = false;
+const isPublic = (c) => c.type === 'public' && PUBLIC_CHANNELS_ARE_OPEN;
+
+// Stops before anything is imported if two PubNub IDs would become the same CometChat ID.
+function assertNoClashes(ids, reserved = []) {
+  const seen = new Map(reserved.map((id) => [id, '(reserved)']));
+  for (const id of ids) {
+    const converted = toCometChatId(id);
+    if (seen.has(converted)) throw new Error(`${id} and ${seen.get(converted)} both become ${converted}`);
+    seen.set(converted, id);
+  }
+}
+
+// Stops before anything is imported if a GUID this import uses already belongs to a CometChat group it didn't make.
+// A group from an earlier run of the import is fine: its metadata has the same `key`. `made`: [guid, source ID] pairs.
+async function assertGroupsAreOurs(made, key) {
+  const source = new Map(made);
+  // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
+  // each of those goes in a different request.
+  const requests = [];
+  const seen = new Map(); // a number -> how many GUIDs so far read as it
+  for (const guid of source.keys()) {
+    const number = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/.test(guid) ? String(Number(guid)) : null;
+    const round = number === null ? 0 : (seen.get(number) ?? 0);
+    if (number !== null) seen.set(number, round + 1);
+    (requests[round] ??= []).push(guid);
+  }
+  for (const guids of requests) {
+    for (let i = 0; i < guids.length; i += 100) {
+      const batch = guids.slice(i, i + 100);
+      // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
+      const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
+      const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      const foreign = found.filter((g) => g.metadata?.[key] !== source.get(g.guid)).map((g) => g.guid);
+      if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
+    }
+  }
+}
+
+const pubnubUsers = await listUsers();
+const channels = await listChannels();
+const since = toTimetoken(oldestAccepted() - MARGIN_MS); // an hour further back, to count messages near the limit
+for (const c of channels) {
+  c.members = await listMembers(c.id);
+  c.banned = await listBanned(c.id);
+  Object.assign(c, await listMessages(c.id, since));
+}
+
+// Every member and sender needs a user, including users who aren't in App Context.
+const users = new Map(pubnubUsers.map((u) => [u.id, u]));
+for (const c of channels) {
+  for (const id of [...c.members.map((m) => m.uuid.id), ...c.banned, ...c.messages.map((m) => m.uuid)]) {
+    if (!users.has(id)) users.set(id, { id });
+  }
+}
+const direct = findDirectChannels(channels);
+const groupChannels = channels.filter((c) => !direct.has(c.id));
+assertNoClashes([...users.keys()], [SYSTEM_UID]);
+assertNoClashes(groupChannels.map((c) => c.id));
+await assertGroupsAreOurs(groupChannels.map((c) => [toCometChatId(c.id), c.id]), 'pubnubChannelId');
+
+// Claim every uid in your table (see Before you start), and the system user's so no one can sign in as it.
+for (const [uid, id] of [[SYSTEM_UID, '(system user)'], ...[...users.keys()].map((id) => [toCometChatId(id), id])]) {
+  const owner = await db.chatIds.claim(uid, id);
+  if (owner !== id) throw new Error(`${uid} belongs to ${owner || 'an existing CometChat user'}, not ${id}`);
+}
+
+const userEntries = [{ uid: SYSTEM_UID, name: 'System' }];
+for (const u of users.values()) {
+  const name = u.name || u.id;
+  userEntries.push({
+    uid: toCometChatId(u.id),
+    name: fitName(name),
+    avatar: u.profileUrl || undefined,
+    metadata: fitMetadata({ pubnubUserId: u.id, email: u.email || undefined, externalId: u.externalId || undefined },
+      u.custom ?? {}, name),
+  });
+}
+await importAll('users', userEntries, (u) => u.uid);
+
+const groupEntries = groupChannels.map((c) => {
+  const name = c.name || c.id;
+  return {
+    guid: toCometChatId(c.id),
+    name: fitName(name),
+    type: isPublic(c) ? 'public' : 'private',
+    owner: SYSTEM_UID,
+    metadata: fitMetadata({ pubnubChannelId: c.id, description: c.description || undefined }, c.custom ?? {}, name),
+  };
+});
+await importAll('groups', groupEntries, (g) => g.guid);
+// Users and groups whose PubNub fields didn't all fit in CometChat's metadata.
+const trimmed = [...userEntries, ...groupEntries].filter((e) => ['pubnubCustomOmitted', 'omittedCustomCount', 'descriptionOmitted', 'emailOmitted', 'externalIdOmitted']
+  .some((k) => e.metadata?.[k]))
+  .map((e) => e.uid ?? e.guid);
+
+for (const c of groupChannels) {
+  const guid = toCometChatId(c.id);
+  const ids = new Set([...c.members.filter((m) => isJoined(m, c)).map((m) => m.uuid.id), ...c.banned]);
+  await importAll('members', [...ids].map((id) => {
+    const uid = toCometChatId(id);
+    return { memberId: `${guid}_member_${uid}`, guid, uid, scope: 'participant', isBanned: c.banned.includes(id) || undefined };
+  }), (e) => e.memberId);
+}
+
+// Importing a message from someone who isn't in the group adds them to it. This removes them again: every sender
+// who isn't in `keep`. It tries every one and returns the removals that failed.
+async function removeFormerMembers(guid, keep, senders) {
+  const failed = [];
+  for (const uid of new Set(senders)) {
+    if (keep.has(uid)) continue;
+    try {
+      await cometchat('DELETE', `/groups/${guid}/members/${uid}`);
+    } catch (err) {
+      // Already removed, or deactivated, on an earlier run.
+      if (err.code !== 'ERR_NOT_A_MEMBER' && err.code !== 'ERR_UID_NOT_FOUND' && err.code !== 'ERR_GUID_NOT_FOUND') failed.push({ guid, uid, error: err.message });
+    }
+  }
+  return failed;
+}
+const directMembers = new Map(); // original room ID -> current participants who keep access to its earlier group history
+const notRemoved = []; // former members whose removal failed on this run: the import stops with an error at the end
+// Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
+const saveNotRemoved = () => {
+  const entries = [...notRemoved,
+    ...[...toRetry].flatMap(([guid, { source, uids }]) => uids.map((uid) => ({ guid, source, uid })))];
+  writeFileSync('not-removed.json.tmp', JSON.stringify({ ...journalScope, entries }, null, 2));
+  renameSync('not-removed.json.tmp', 'not-removed.json');
+};
+// Removes a group's former members, with those whose removal failed last time, and saves the ones that failed.
+async function removeAndSave(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) {
+    console.log(`Not retried in ${guid}: the saved entries belong to another source group`, saved.uids);
+    toRetry.delete(guid);
+  }
+  const failed = await removeFormerMembers(guid, keep, [...senders, ...(toRetry.get(guid)?.uids ?? [])]);
+  toRetry.delete(guid);
+  if (failed.length) console.log(`${failed.length} former members could not be removed from ${guid}`, failed);
+  for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
+  saveNotRemoved();
+}
+
+const leftOut = []; // messages older than CometChat accepts, per channel, not counting those near the limit
+let nearCutoff = 0; // messages left out because they were within the margin of the limit
+const tooBig = []; // messages CometChat would refuse
+const trimmedMessages = []; // messages imported without some of their PubNub fields
+const muids = new Map(); // MUID -> the PubNub message it was made from
+for (const c of channels) {
+  const isDirect = direct.has(c.id);
+  if (isDirect) directMembers.set(c.id, new Set(c.members.map((member) => toCometChatId(member.uuid.id))));
+  // The oldest accepted time moves on while the import runs, so check again just before importing.
+  const from = toTimetoken(oldestAccepted());
+  const near = from - toTimetoken(MARGIN_MS); // from here up to `from`: near the limit, left out to be safe
+  const recent = c.messages.filter((m) => BigInt(m.timetoken) >= from);
+  const nearHere = c.messages.filter((m) => BigInt(m.timetoken) < from && BigInt(m.timetoken) >= near).length;
+  const tooOld = c.older + c.messages.length - recent.length - nearHere; // each left-out message is counted once
+  if (tooOld) leftOut.push({ channel: c.id, messages: tooOld });
+  nearCutoff += nearHere;
+  const attached = attachedFileIds(c.messages);
+  const rows = [];
+  for (const m of recent) rows.push(...await toCometChatMessages(m, c, isDirect, attached));
+  const messages = []; // the rows CometChat accepts
+  for (const row of rows) {
+    const { data } = row;
+    if (serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata ?? {}) < 5120 && serverBytes(data.text ?? '') < TEXT_LIMIT) {
+      messages.push(row);
+    } else {
+      tooBig.push({ channel: c.id, timetoken: data.metadata.pubnubTimetoken, muid: row.muid, reason: "over CometChat's size limits" });
+    }
+  }
+  const trimmedHere = new Map(messages.filter((r) => r.data.metadata.pubnubCustomOmitted || r.data.metadata.omittedCustomCount)
+    .map((r) => [r.data.metadata.pubnubTimetoken, r.data.metadata]));
+  for (const [timetoken, { pubnubCustomOmitted: fields, omittedCustomCount: count }] of trimmedHere) {
+    trimmedMessages.push({ channel: c.id, timetoken, fields, count });
+  }
+  for (const m of messages) { // two PubNub messages with one MUID would import as one: stop instead
+    const source = `${c.id} ${m.data.metadata.pubnubTimetoken}`;
+    const other = muids.get(m.muid.toLowerCase());
+    if (other) throw new Error(`${other} and ${source} both get the MUID ${m.muid}`);
+    muids.set(m.muid.toLowerCase(), source);
+  }
+  try {
+    await importAll('messages', messages, (m) => m.muid);
+  } finally {
+    // Also when some messages failed, so nobody stays in a group they had left while you fix the import. Anyone could
+    // post in an open public channel, so there posters stay members.
+    if (!isDirect && !isPublic(c)) {
+      const keep = new Set([SYSTEM_UID, ...c.members.filter((m) => isJoined(m, c)).map((m) => toCometChatId(m.uuid.id)),
+        ...c.banned.map(toCometChatId)]);
+      await removeAndSave(toCometChatId(c.id), c.id, keep, messages.map((m) => m.sender));
+    } else if (isPublic(c) && toRetry.delete(toCometChatId(c.id))) saveNotRemoved(); // posters stay members of a public group
+  }
+}
+
+// Saved removals for groups this run didn't import as groups. Only in a group this import made: one deleted since, or
+// that is no longer the group made for that ID, is left alone and dropped from the file.
+for (const [guid, { source }] of [...toRetry]) {
+  const group = await cometchat('GET', `/groups/${encodeURIComponent(guid)}`).catch((err) => {
+    if (err.code === 'ERR_GUID_NOT_FOUND') return null;
+    throw err;
+  });
+  if (group?.metadata?.pubnubChannelId === source) await removeAndSave(guid, source, directMembers.get(source) ?? new Set(), []);
+  else {
+    console.log(`Not retried in ${guid}: the group was deleted, or isn't the one this import made`, toRetry.get(guid).uids);
+    toRetry.delete(guid);
+    saveNotRemoved();
+  }
+}
+
+// Users deleted with the Chat SDK's soft delete are deactivated in CometChat.
+const inactive = [...users.values()].filter((u) => u.status === 'deleted').map((u) => toCometChatId(u.id));
+if (inactive.length) await cometchat('DELETE', '/users', { uidsToDeactivate: inactive });
+
+const tooOldTotal = leftOut.reduce((sum, c) => sum + c.messages, 0);
+console.log(`${tooOldTotal} messages older than your app's archival period were left out`, leftOut);
+if (nearCutoff) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
+if (tooBig.length) console.log(`${tooBig.length} messages were over CometChat's size limits and were left out`, tooBig);
+if (trimmedMessages.length) console.log(`${trimmedMessages.length} messages were imported without some of their fields, which were too big`, trimmedMessages);
+if (trimmed.length) console.log(`${trimmed.length} users and groups had PubNub fields left out of their metadata (too big)`, trimmed);
+if (missingFiles.length) console.log(`${missingFiles.length} files were no longer in PubNub and were left out`, missingFiles);
+if (notRemoved.length) {
+  console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
+  throw new Error('Some former members are still in their groups: run the import again to remove them');
+}
+```
+
+Things to know about the import:
+
+- **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
+  once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
+  Every sender needs a user, including users no longer in App Context, and deactivating users in CometChat doesn't free
+  room.
+- **Messages older than your app's archival period are rejected.** The period is 6 months by default, and CometChat can
+  change it for your app: set `ARCHIVAL_MONTHS` to match, or to `null` if your app keeps all history. The import counts
+  the messages it leaves out for that reason, in each channel and in total. Those within an hour of the limit are left
+  out to be safe, and counted separately, not in that total. Replies to an older message are left out
+  with it and aren't read, so they aren't in the count. To bring older history, contact CometChat.
+- **Only channels in App Context are found.** PubNub can't list the channels that have history. If your app published
+  to channels without App Context metadata, add their names to `channels` yourself (`{ id, name }`).
+- **Public channels become private groups** unless you set `PUBLIC_CHANNELS_ARE_OPEN` to `true`. A public CometChat
+  group can be found, read and joined by every user of your app, so set it only if Access Manager lets anyone read your
+  public channels.
+- **Groups are owned by a system user.** PubNub doesn't record who created a channel, so every group is owned by
+  `pubnub-system` and everyone else is a participant. To give someone admin rights, import them with the `admin` or
+  `moderator` scope, or change their scope after the import.
+- **Former members stay out.** Importing a message from someone who isn't a member adds them to the group, so the
+  import removes them again afterwards. If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry the entries
+  in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its current
+  participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. In public groups, everyone who posted stays a
+  member, because anyone could post in an open public channel. Pending Chat SDK invitations to group and public
+  channels aren't imported; invite those users again in CometChat if you still want them. Both users of a direct
+  channel are imported, invited or not.
+- **Bans and mutes.** Chat SDK bans are imported as group bans. Mutes have no import field; mute those users again in
+  CometChat. CometChat bans last until someone lifts them.
+- **Threads, reactions, read state and mentions** have no import fields. Replies come in as ordinary messages, with the
+  parent message's timetoken in `metadata.parentTimetoken`. Chat SDK mentions are in each message's
+  `meta.mentionedUsers`; to show mentions in CometChat, rewrite them in the text as `<@uid:UID>` and fill
+  `mentionedUserDetails`. See [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
+- **Custom messages** keep your object, so your app needs to read `customData` to show them. If your app sent its own
+  objects with text in them, such as `{ body: 'hi' }`, change `contentOf()` to turn them into text messages instead.
+- **Messages too big for CometChat are left out.** CometChat refuses message data of 66,560 bytes or more, as its
+  server measures them (PHP's `json_encode`). With advanced moderation on, it also refuses text of 5,120 bytes or more,
+  measured the same way; set `ADVANCED_MODERATION` to `false` if your app doesn't use it. The import leaves those
+  messages out and lists them. A message whose metadata would be 5,120 bytes or more is imported without its largest
+  PubNub fields, which are named in `metadata.pubnubCustomOmitted`, and the import lists it.
+- **Long names and large metadata.** User and group names are cut to 100 characters. The full name is kept in
+  `metadata.fullName`, and a group's description, a user's email and external ID in `metadata` too. CometChat's
+  metadata must be under 5,120 bytes as its server measures them. If these fields don't all fit even without the PubNub
+  fields, the largest is left out first, until the rest fit, and `metadata.fullNameOmitted`,
+  `metadata.descriptionOmitted`, `metadata.emailOmitted` or `metadata.externalIdOmitted` is `true` for each one left
+  out. PubNub `custom` fields are kept in `metadata.pubnubCustom`. If they're too big, the largest are left out and
+  named in `metadata.pubnubCustomOmitted`, as many names as fit, with their number in `metadata.omittedCustomCount`
+  when the list is cut. The import lists the users and groups that lost a description, email, external ID or PubNub
+  field.
+- **Large apps.** The export keeps every channel's messages in memory, and reads older history to count it. For a very
+  large app, import each channel's messages as soon as you've read them.
+
+## Step 4: Switch over
+
+The simplest switch is a short maintenance window: stop publishing to PubNub, run the import, release the CometChat
+version of your app, and require users to update. Rehearse the whole import first in a separate CometChat test app.
+Then run the real import once, in the window, into your production app: a second run into the same app doesn't pick up
+edits, deletions, members who left, or changes to which channels become one-to-one since the first run.
+
+If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new
+PubNub message to CometChat (with an After Publish Function or Events & Actions), and each CometChat message back to
+PubNub. The [Socket.IO and Firebase guide](/fundamentals/migrating-from-socketio-firebase#step-2-mirror-new-messages-both-ways)
+shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
+
+Once everyone has moved, remove the PubNub Functions, the access-token endpoint and the PubNub keys.
+
+## Related
+
+- [Data Import and Migration](/fundamentals/data-import-and-migration)
+- [Webhooks](/fundamentals/webhooks)
+- [Properties and constraints](/articles/properties-and-constraints)
