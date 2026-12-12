@@ -1,0 +1,967 @@
+---
+title: "Migrating from Sendbird"
+sidebarTitle: "From Sendbird"
+description: "Move a Sendbird chat app to CometChat: map Sendbird concepts to CometChat, replace Sendbird UIKit screens with CometChat UI Kit components, replace the session-token endpoint and SDK calls, and import your users, channels and messages."
+canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-sendbird"
+---
+
+This guide covers moving an app from Sendbird Chat to CometChat:
+
+- how Sendbird concepts map to CometChat
+- how to replace the Sendbird UIKit screens, the session-token endpoint and the SDK calls
+- how to bring your users, channels and messages across
+
+The examples use React and JavaScript, with `@sendbird/uikit-react` and `@sendbird/chat` on the Sendbird side and the
+[React UI Kit](/ui-kit/react/overview) and [JavaScript SDK](/sdk/javascript/overview) on the CometChat side. The same
+steps apply on every platform.
+
+<Tip>
+**Let your coding agent do it.** With [CometChat Agent Skills](/agent-skills) installed, open your project and say
+*"Migrate my app to CometChat."* The agent detects Sendbird, replaces it in your code, checks the build and runs the
+data import. See [Migrate with Agent Skills](/migrate-with-agent-skills). The rest of this page explains what that
+migration does, so you can do it by hand or review the agent's changes.
+</Tip>
+
+## How Sendbird maps to CometChat
+
+| Sendbird | CometChat |
+| --- | --- |
+| Application ID | App ID and Region |
+| `SendbirdChat.init()` | `CometChat.init()` |
+| `sb.connect(userId, sessionToken)` | `CometChat.login(authToken)`, with an auth token from your server |
+| Session token (`POST /v3/users/{user_id}/token`) | [Auth token](/rest-api/auth-tokens/create) (`POST /v3/users/{uid}/auth_tokens`) |
+| User (`user_id`, `nickname`, `profile_url`, `metadata`) | User (`uid`, `name`, `avatar`, `metadata.sendbirdMetadata`) |
+| Group channel that is distinct and has exactly 2 members | A one-to-one conversation between two users (no group), unless the same two users have more than one |
+| Other group channels, supergroups | Group: `private`, or `public` if the channel is public |
+| Open channel | Public group, if everyone in the channel sees the same messages. A dynamic partitioned open channel needs a group per subchannel: see the open-channel note in [Import into CometChat](#import-into-cometchat) |
+| Channel URL | Group ID (`guid`) |
+| Operator | Group member with the `admin` scope (or `moderator`) |
+| User message / file message | Text message / media message |
+| Admin message | No equivalent: import as text from a system user |
+| `custom_type`, `data`, sorted meta array | Message `metadata.customType`, and `data` and the sorted meta array in `metadata.sendbirdMetadata` |
+| `GroupChannelHandler` | `MessageListener` and `GroupListener` |
+| `PreviousMessageListQuery` / `MessageCollection` | `MessagesRequestBuilder` |
+| Sendbird UIKit screens | [CometChat UI Kit](/ui-kit/react/overview) components: see [Step 1](#step-1-replace-the-ui-components) |
+| Webhooks | [CometChat webhooks](/fundamentals/webhooks) |
+
+### Convert IDs first
+
+A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
+[lowercased automatically](/articles/properties-and-constraints). Sendbird user IDs can contain other characters, such
+as `.` or `@`, and both user IDs and channel URLs can contain capital letters. Convert every Sendbird ID with one
+function, and use that same function in the app, on the server and in the import, so the same Sendbird ID always
+becomes the same CometChat ID:
+
+```js title="chat-ids.js"
+export function toCometChatId(id) {
+  const raw = String(id);
+  let out = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
+  // app_system is CometChat's own user, so it is treated as changed.
+  if (out !== raw || out.length > 100 || out === 'app_system') {
+    let h = 0;
+    for (const c of raw) h = (Math.imul(31, h) + c.codePointAt(0)) >>> 0;
+    out = `${out.slice(0, 90)}_${h.toString(36)}`;
+  }
+  return out;
+}
+```
+
+An ID that is already valid comes back unchanged, except `app_system`, which CometChat keeps for itself. Keep this function exactly the same on every platform you port it to.
+The import below checks that no two Sendbird IDs become the same CometChat ID, and that none takes the ID of the system
+user it creates, before it imports anything.
+
+## Before you start
+
+Create a CometChat app and note its **App ID**, **Region** and a **REST API key** (Dashboard → Credentials). The REST
+API key has full access to your app: keep it on your server and never ship it in an app.
+
+### Replace the session-token endpoint
+
+Your server issued Sendbird session tokens. Replace that endpoint with one that creates the CometChat user on first
+login and returns a CometChat auth token. It uses the CometChat REST API key, which must stay on your server.
+
+```js
+const COMETCHAT_API = `https://${COMETCHAT_APP_ID}.api-${COMETCHAT_REGION}.cometchat.io/v3`;
+
+async function cometchat(method, path, body) {
+  const res = await fetch(`${COMETCHAT_API}${path}`, {
+    method,
+    headers: { apikey: COMETCHAT_REST_API_KEY, 'content-type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status}`), { code: json.error?.code });
+  return json.data;
+}
+
+// Replaces POST /v3/users/{user_id}/token on Sendbird
+app.post('/chat-token', requireSession, async (req, res) => {
+  const uid = toCometChatId(req.user.id);
+  // Your table: CometChat uid -> the Sendbird user it was made from. Only your server writes it.
+  const owner = await db.chatIds.claim(uid, req.user.id); // saves the pair if uid is new, returns the saved user
+  if (owner !== req.user.id) return res.status(409).json({ error: 'chat account conflict' });
+  // The app says which CometChat user its SDK is still logged in as. Make a token only if it needs one: each user keeps
+  // only their 100 newest tokens, and older ones stop working, so a token made at every start would end that login.
+  if (req.query.loggedInAs === uid) return res.json({ uid });
+  try {
+    await cometchat('POST', '/users', { uid, name: req.user.name, metadata: { sendbirdUserId: req.user.id } });
+  } catch (err) {
+    if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
+  }
+  const { authToken } = await cometchat('POST', `/users/${uid}/auth_tokens`, {});
+  res.json({ authToken, uid }); // the app checks uid against the login the SDK kept
+});
+```
+
+The route only hands out a token for the CometChat user that was made from this Sendbird user. It checks that in a
+table on your server, not in the CometChat user's metadata: users can edit their own metadata from the app, so it
+can't prove anything. `db.chatIds` stands for a table in your own database. `claim()` must be atomic: insert the pair
+only if the uid is new (for example with `INSERT … ON CONFLICT DO NOTHING`), then return the Sendbird user saved for
+that uid. The import below claims every user it imports in the same table. If your CometChat app already has users
+that didn't come from Sendbird, save their uids in the table first with an empty Sendbird user ID (no Sendbird user has
+one), so the route refuses them.
+
+## Step 1: Replace the UI components
+
+If your app uses Sendbird UIKit for React (`@sendbird/uikit-react`), replace each screen with the matching
+[React UI Kit](/ui-kit/react/overview) component. The UI Kits for other platforms have their own equivalents.
+
+| Sendbird UIKit | CometChat UI Kit |
+| --- | --- |
+| `App` (all-in-one chat) | `CometChatConversations` next to the message view, plus the panels below that `App` also opened: thread, channel settings and message search |
+| `GroupChannelList` / `ChannelList` | `CometChatConversations` |
+| `GroupChannel` / `Channel` | `CometChatMessageHeader`, `CometChatMessageList` and `CometChatMessageComposer` |
+| Channel settings and members | `CometChatGroupMembers` |
+| Create channel | `CometChatUsers` to pick members, then create the group |
+| Thread | `CometChatThreadHeader`, with a `CometChatMessageList` and a `CometChatMessageComposer` set to the parent message |
+| Message search | `CometChatSearch` |
+| Open channel | The message view on a public group, or on one group per subchannel for a dynamic partitioned open channel |
+
+The UI Kit needs the CometChat SDK to be initialised and logged in before it renders. Do that once, at startup, with
+the auth token from your `/chat-token` route:
+
+```tsx title="src/main.tsx"
+import { createRoot } from 'react-dom/client';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatUIKit, UIKitSettingsBuilder } from '@cometchat/chat-uikit-react';
+import App from './App';
+
+const settings = new UIKitSettingsBuilder()
+  .setAppId(COMETCHAT_APP_ID)
+  .setRegion(COMETCHAT_REGION)
+  .subscribePresenceForAllUsers()
+  .build();
+
+CometChatUIKit.init(settings)
+  .then(async () => {
+    // The SDK keeps its login in the browser, so it can belong to someone who used this browser before. Your server
+    // says which CometChat user goes with the person signed in now: if it's someone else, log in again.
+    const user = await CometChat.getLoggedinUser();
+    const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(user?.getUid() ?? '')}`, { method: 'POST' });
+    const { authToken, uid } = res.ok ? await res.json() : {};
+    if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+    if (user?.getUid() !== uid) {
+      if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+      if (user) await CometChatUIKit.logout();
+      await CometChatUIKit.loginWithAuthToken(authToken);
+    }
+    createRoot(document.getElementById('root')!).render(<App />);
+  });
+```
+
+When someone signs out of your app, call `CometChatUIKit.logout()` too.
+
+Then replace `SendbirdProvider`, `GroupChannelList` and `GroupChannel` with the conversation list and the message
+view. Replies in a thread open in a panel beside it:
+
+<CodeGroup>
+```tsx Sendbird
+import { useState } from 'react';
+import SendbirdProvider from '@sendbird/uikit-react/SendbirdProvider';
+import GroupChannelList from '@sendbird/uikit-react/GroupChannelList';
+import GroupChannel from '@sendbird/uikit-react/GroupChannel';
+import '@sendbird/uikit-react/dist/index.css';
+
+export function ChatScreen({ userId, sessionToken }: { userId: string; sessionToken: string }) {
+  const [channelUrl, setChannelUrl] = useState<string>();
+  return (
+    <SendbirdProvider appId={SENDBIRD_APP_ID} userId={userId} accessToken={sessionToken}>
+      <div style={{ display: 'flex', height: '600px' }}>
+        <GroupChannelList
+          selectedChannelUrl={channelUrl}
+          onChannelSelect={(channel) => setChannelUrl(channel?.url)}
+          onChannelCreated={(channel) => setChannelUrl(channel.url)}
+        />
+        {channelUrl && <GroupChannel channelUrl={channelUrl} />}
+      </div>
+    </SendbirdProvider>
+  );
+}
+```
+
+```tsx CometChat
+import { useState } from 'react';
+import type { BaseMessage, Conversation, Group, User } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatProvider,
+  CometChatConversations,
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+  CometChatThreadHeader,
+} from '@cometchat/chat-uikit-react';
+
+export function ChatScreen() {
+  const [user, setUser] = useState<User>();
+  const [group, setGroup] = useState<Group>();
+  const [thread, setThread] = useState<BaseMessage>(); // the parent message of the open thread
+  const open = (conversation: Conversation) => {
+    const withWhom = conversation.getConversationWith();
+    if (conversation.getConversationType() === 'user') { setUser(withWhom as User); setGroup(undefined); }
+    else { setGroup(withWhom as Group); setUser(undefined); }
+    setThread(undefined);
+  };
+  return (
+    <CometChatProvider>
+      <div style={{ display: 'flex', height: '600px' }}>
+        <div style={{ width: 360 }}>
+          <CometChatConversations onItemClick={open} />
+        </div>
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+          {(user || group) && (
+            <>
+              <CometChatMessageHeader user={user} group={group} />
+              <CometChatMessageList user={user} group={group} onThreadRepliesClick={setThread} />
+              <CometChatMessageComposer user={user} group={group} />
+            </>
+          )}
+        </div>
+        {thread && (
+          <div style={{ width: 400, display: 'flex', flexDirection: 'column' }}>
+            <CometChatThreadHeader parentMessage={thread} onClose={() => setThread(undefined)} />
+            <CometChatMessageList user={user} group={group} parentMessage={thread} />
+            <CometChatMessageComposer user={user} group={group} parentMessageId={thread.getId()} />
+          </div>
+        )}
+      </div>
+    </CometChatProvider>
+  );
+}
+```
+</CodeGroup>
+
+If you used the all-in-one `App`, replace it the same way: it was a channel list next to a channel, and it opened a
+thread, the channel settings or message search in a panel beside the channel. Add the components for the panels you
+used, from the table above: the thread components, `CometChatGroupMembers` for settings and members, and
+`CometChatSearch`.
+
+Keep your routes. A route like `/chat/:channelUrl` can stay as it is: convert the parameter with `toCometChatId()` and
+existing links keep working after the import. A channel that became a one-to-one conversation has no group, so keep the
+list of those channels from the import on your server and open the conversation with the other member instead.
+Remove the Sendbird stylesheet and theme (`theme` and `colorSet` on `SendbirdProvider`), and apply your colours and
+fonts with the UI Kit's [theming](/ui-kit/react/theming).
+
+Sendbird's channel list could show channels the user belongs to that have no messages yet. `CometChatConversations` lists a
+conversation only once it has a message, so a group with imported members and no messages isn't there until someone
+writes in it. To reach those groups, add a list of the groups the user is in, for example in a second tab beside the
+conversations, and open a group from it the same way, closing any open thread:
+`onOpen={(g) => { setGroup(g); setUser(undefined); setThread(undefined); }}`.
+
+```tsx title="src/RoomList.tsx"
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatGroups } from '@cometchat/chat-uikit-react';
+
+// Every group the user is in, including groups with no messages yet.
+const joinedGroups = new CometChat.GroupsRequestBuilder().joinedOnly(true).setLimit(30);
+
+export function RoomList({ onOpen }: { onOpen: (group: CometChat.Group) => void }) {
+  return <CometChatGroups groupsRequestBuilder={joinedGroups} onItemClick={onOpen} />;
+}
+```
+
+On other platforms, use the matching UI Kit: [React Native](/ui-kit/react-native/overview),
+[Flutter](/ui-kit/flutter/overview), [iOS](/ui-kit/ios/overview), [Android](/ui-kit/android/overview),
+[Angular](/ui-kit/angular/overview) or [Vue](/ui-kit/vue/overview). Each has its own set of
+components, so the names and how they fit together differ: look up the equivalent of each React component above in
+that UI Kit's docs.
+
+## Step 2: Replace the SDK calls
+
+If your app draws its own UI on the Sendbird Chat SDK, replace the SDK calls and keep your screens. Install
+`@cometchat/chat-sdk-javascript` (see the [JavaScript SDK](/sdk/javascript/overview)) and remove `@sendbird/chat`.
+
+<CodeGroup>
+```js Sendbird
+import SendbirdChat from '@sendbird/chat';
+import { GroupChannelModule, GroupChannelHandler } from '@sendbird/chat/groupChannel';
+
+const sb = SendbirdChat.init({ appId: SENDBIRD_APP_ID, modules: [new GroupChannelModule()] });
+await sb.connect(userId, sessionToken);
+
+sb.groupChannel.addGroupChannelHandler('chat', new GroupChannelHandler({
+  onMessageReceived: (channel, message) => showMessage(message),
+}));
+
+const channel = await sb.groupChannel.getChannel(channelUrl);
+channel.sendUserMessage({ message: text }).onSucceeded((message) => showMessage(message));
+
+const query = channel.createPreviousMessageListQuery({ limit: 50 });
+const messages = await query.load();
+
+sb.groupChannel.removeGroupChannelHandler('chat');
+```
+
+```js CometChat
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { toCometChatId } from './chat-ids';
+
+const settings = new CometChat.AppSettingsBuilder()
+  .setRegion(COMETCHAT_REGION)
+  .autoEstablishSocketConnection(true)
+  .build();
+await CometChat.init(COMETCHAT_APP_ID, settings);
+const current = await CometChat.getLoggedinUser(); // kept in the browser: it may be the previous user's
+const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(current?.getUid() ?? '')}`, { method: 'POST' });
+const { authToken, uid } = res.ok ? await res.json() : {};
+if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+if (current?.getUid() !== uid) {
+  if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+  if (current) await CometChat.logout();
+  await CometChat.login(authToken);
+}
+
+CometChat.addMessageListener('chat', new CometChat.MessageListener({
+  onTextMessageReceived: (message) => showMessage(message),
+  onMediaMessageReceived: (message) => showMessage(message),
+}));
+
+const guid = toCometChatId(channelUrl);
+const sent = await CometChat.sendMessage(new CometChat.TextMessage(guid, text, CometChat.RECEIVER_TYPE.GROUP));
+showMessage(sent);
+
+const request = new CometChat.MessagesRequestBuilder().setGUID(guid).setLimit(50).build();
+const messages = await request.fetchPrevious();
+
+CometChat.removeMessageListener('chat');
+```
+</CodeGroup>
+
+For a one-to-one conversation (a distinct Sendbird channel with two members), use the other user's ID:
+`new CometChat.TextMessage(otherUid, text, CometChat.RECEIVER_TYPE.USER)` and
+`new CometChat.MessagesRequestBuilder().setUID(otherUid)`.
+
+The two SDKs behave differently in a few places:
+
+- **Sending.** Sendbird returns a pending message straight away, then confirms it. `CometChat.sendMessage()` resolves
+  with the sent message or rejects. To keep messages appearing instantly, show a placeholder when the user sends and
+  replace it when the promise resolves (or remove it if it rejects). See [Send a message](/sdk/javascript/send-message).
+- **Paging.** Keep one `MessagesRequestBuilder` request per conversation and call `fetchPrevious()` on it for each older
+  page. A new request starts again from the latest messages. See
+  [Message history](/sdk/javascript/receive-message#message-history).
+- **Listeners.** Add each listener with a unique ID and remove it when the screen closes, or messages show up twice.
+- **Receipts and typing.** Live receipts and typing indicators arrive as listener events, and you mark messages as
+  delivered or read with separate calls. Fetched messages carry the stored state in `deliveredAt` and `readAt`. See
+  [Delivery and read receipts](/sdk/javascript/delivery-read-receipts) and
+  [Typing indicators](/sdk/javascript/typing-indicators).
+- **Large groups.** Typing indicators work in groups of up to 1,000 online members and receipts in groups of up to 300
+  online members. Unread counts aren't updated in groups of more than 300 members. See
+  [Properties and constraints](/articles/properties-and-constraints).
+
+## Step 3: Import your users, channels and messages
+
+Export your data with the Sendbird Platform API and import it with the CometChat [Data Import API](/rest-api/data-import).
+Run the import before you release the CometChat version of the app.
+
+### Export from Sendbird
+
+The Sendbird Platform API is at `https://api-{application_id}.sendbird.com/v3` and takes your API token in the
+`Api-Token` header. Lists return up to 100 items and a `next` token for the next page. Messages come 200 at a time: the
+first page from a timestamp, and each next page from the last message's ID, so messages sent in the same millisecond
+are never skipped. Sendbird leaves thread replies and the sorted meta array out of the message list unless you ask for
+them, so the request below asks for both. When you go over the rate limit, Sendbird answers with HTTP 429, and the
+helper below waits and tries again.
+
+```js
+const SENDBIRD_API = `https://api-${SENDBIRD_APP_ID}.sendbird.com/v3`;
+
+async function sendbird(path) {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`${SENDBIRD_API}${path}`, { headers: { 'Api-Token': SENDBIRD_API_TOKEN } });
+    if (res.status === 429 && attempt < 5) {           // rate limited: wait, then try again
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
+      continue;
+    }
+    if (!res.ok) throw new Error(`Sendbird ${path}: ${res.status} ${await res.text()}`);
+    return res.json();
+  }
+}
+
+// Reads every page of a list: users, group channels, members or bans.
+async function listAll(path, key) {
+  const items = [];
+  let token = '';
+  do {
+    const separator = path.includes('?') ? '&' : '?';
+    const page = await sendbird(`${path}${separator}limit=100${token ? `&token=${encodeURIComponent(token)}` : ''}`);
+    items.push(...page[key]);
+    token = page.next;
+  } while (token);
+  return items;
+}
+
+// Reads a channel's messages from a timestamp onwards, oldest first, one page at a time.
+async function* messagePages(channelUrl, since) {
+  let reference = `message_ts=${since}&include=true`;
+  for (;;) {
+    const page = await sendbird(`/group_channels/${encodeURIComponent(channelUrl)}/messages?${reference}`
+      + '&prev_limit=0&next_limit=200&include_reply_type=ALL&with_sorted_meta_array=true');
+    if (page.messages.length) yield page.messages;
+    if (page.messages.length < 200) return;
+    reference = `message_id=${page.messages.at(-1).message_id}&include=false`;
+  }
+}
+```
+
+### Convert messages
+
+Each Sendbird message becomes one CometChat message:
+
+- A user message (`MESG`) becomes a text message. Empty text is rejected, so it's left out.
+- A file message (`FILE`) becomes a media message with all of its files. It's an image, video or audio message when
+  every file is of that kind, and a file message otherwise. The files stay where they are: CometChat imports their URLs.
+- An admin message (`ADMM`) becomes a text message from a system user in groups. One-to-one conversations have no
+  system user, so it's left out there.
+- A distinct channel with exactly two joined members, and no pending invitation, becomes a one-to-one conversation,
+  and its messages go to the other user. It stays a group if its history has messages from anyone else (a member who
+  left), so those messages aren't lost, or if the same two users have more than one such channel (Sendbird can keep
+  one per custom type), so their histories don't merge.
+
+```js
+// The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
+// \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.2233720368547758e+18).
+// PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
+const serverBytes = (value) => {
+  let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
+  const json = JSON.stringify(value, (k, v) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const keys = Object.keys(v); // an object keyed "0", "1", ... in order reaches the server as a list: [...]
+      return keys.every((key, i) => key === String(i)) ? Object.values(v) : v;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) || (Number.isInteger(v) && Math.abs(v) < 2 ** 63)) return v;
+    const [digits, exponent] = v.toExponential().split('e');
+    if (Number(exponent) >= -4 && Number(exponent) <= 16) return v; // PHP writes these as JavaScript does
+    quoted += 1;
+    return `${digits.includes('.') ? digits : `${digits}.0`}e${exponent}`; // as PHP writes it
+  });
+  return json.replace(/[\u0080-\uffff]/g, '\\uXXXX').replace(/\//g, '\\/').length - 2 * quoted;
+};
+const METADATA_LIMIT = 5120; // CometChat refuses user, group and message metadata of this many bytes or more
+const DATA_LIMIT = 66560; // CometChat refuses message data of this many bytes or more, as its server measures them
+// With advanced moderation on, it also refuses text of 5,120 bytes or more. If your app doesn't use advanced
+// moderation, set this to false so long messages are kept.
+const ADVANCED_MODERATION = true;
+const TEXT_LIMIT = ADVANCED_MODERATION ? 5120 : Infinity;
+
+// A user's, group's or message's metadata: your own fields, and the fields copied from Sendbird under
+// `sendbirdMetadata`, so neither can overwrite the other. If it's too big, the largest copied fields are left out, and
+// the full channel name or the custom type too if they can't both fit even without them (the larger goes first). The
+// left-out names are listed, as many as fit, with a count when the list is cut.
+function fitMetadata(copied, fields) {
+  const extra = { ...fields };
+  const kept = Object.fromEntries(Object.entries(copied ?? {}).filter(([, value]) => value !== undefined));
+  const omitted = [];
+  let listed = 0; // how many omitted names are listed
+  const metadata = () => ({
+    ...extra,
+    sendbirdMetadata: Object.keys(kept).length ? kept : undefined,
+    sendbirdMetadataOmitted: listed ? omitted.slice(0, listed) : undefined,
+    omittedMetadataCount: omitted.length > listed ? omitted.length : undefined,
+  });
+  if (serverBytes(metadata()) < METADATA_LIMIT) return metadata(); // it all fits: nothing to work out
+  const n = Object.keys(kept).length; // if every copied field is left out, only their count is kept
+  // If these don't both fit, the larger is left out first.
+  const optional = [['sendbirdName', 'fullNameOmitted'], ['customType', 'customTypeOmitted']]
+    .sort(([a], [b]) => serverBytes(extra[b] ?? null) - serverBytes(extra[a] ?? null));
+  for (const [key, flag] of optional) {
+    if (extra[key] !== undefined && serverBytes({ ...extra, omittedMetadataCount: n || undefined }) >= METADATA_LIMIT) {
+      delete extra[key];
+      extra[flag] = true;
+    }
+  }
+  // The size each field adds, measured as [key, value]: {"0": …} alone would be measured as a list
+  const size = Object.fromEntries(Object.keys(kept).map((key) => [key, serverBytes([key, kept[key]])]));
+  const largestFirst = Object.keys(kept).sort((a, b) => size[b] - size[a]); // worked out once
+  while (serverBytes(metadata()) >= METADATA_LIMIT && largestFirst.length) {
+    const largest = largestFirst.shift();
+    omitted.push(largest);
+    delete kept[largest];
+  }
+  listed = omitted.length; // the whole list, which needs no count, if it fits
+  if (serverBytes(metadata()) >= METADATA_LIMIT) {
+    listed = 0;
+    while (listed < omitted.length - 1) {
+      listed += 1;
+      if (serverBytes(metadata()) >= METADATA_LIMIT) { listed -= 1; break; }
+    }
+  }
+  if (serverBytes(metadata()) >= METADATA_LIMIT) throw new Error(`Metadata too big for CometChat: ${JSON.stringify(fields)}`);
+  return metadata();
+}
+
+// Whether CometChat accepts a message's data, as its server measures it.
+const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata ?? {}) < METADATA_LIMIT
+  && serverBytes(data.text ?? '') < TEXT_LIMIT;
+
+const SYSTEM_UID = 'sendbird-admin'; // sends the old admin messages and owns groups that have no owner left
+
+// The channels that become one-to-one conversations. Needs each channel's joined members in `c.joined`.
+async function findDirectChannels(channels, since) {
+  const pairOf = (c) => c.joined.map((m) => toCometChatId(m.user_id)).sort().join(' ');
+  // member_count includes pending invitations, so this also leaves out a channel with one member and one invitee.
+  const candidates = channels.filter((c) => c.is_distinct && c.member_count === 2 && c.joined.length === 2);
+  const count = new Map();
+  for (const c of candidates) count.set(pairOf(c), (count.get(pairOf(c)) ?? 0) + 1);
+  const direct = new Set();
+  for (const c of candidates.filter((c) => count.get(pairOf(c)) === 1)) {
+    // A channel whose history has someone else in it (a member who left) stays a group, so no message is lost.
+    const pair = pairOf(c).split(' ');
+    let outsider = false;
+    for await (const page of messagePages(c.channel_url, since)) {
+      outsider ||= page.some((m) => m.type !== 'ADMM' && !pair.includes(toCometChatId(m.user.user_id)));
+      if (outsider) break;
+    }
+    if (!outsider) direct.add(c.channel_url);
+  }
+  return direct;
+}
+
+function toCometChatMessage(m, channel, direct) {
+  if (m.type === 'ADMM' && direct) return null;
+  const sender = m.type === 'ADMM' ? SYSTEM_UID : toCometChatId(m.user.user_id);
+  let receiver = toCometChatId(channel.channel_url);
+  if (direct) {
+    const pair = channel.joined.map((member) => toCometChatId(member.user_id));
+    if (!pair.includes(sender)) throw new Error(`${channel.channel_url}: ${sender} sent a message after the check`);
+    receiver = pair.find((uid) => uid !== sender);
+  }
+  const base = {
+    muid: String(m.message_id),
+    sender,
+    receiverType: direct ? 'user' : 'group',
+    receiver,
+    category: 'message',
+    sentAt: Math.floor(m.created_at / 1000),           // seconds, not milliseconds
+  };
+  const metadata = fitMetadata({
+    data: m.data || undefined,
+    sortedMetaarray: m.sorted_metaarray?.length ? m.sorted_metaarray : undefined,
+  }, {
+    sendbirdMessageId: m.message_id,
+    parentMessageId: m.parent_message_id || undefined, // set on thread replies
+    customType: m.custom_type || undefined,
+  });
+  if (m.type === 'FILE') {
+    // `file` is the first file; `files` lists the others, with different field names.
+    const files = [m.file, ...(m.files ?? []).map((f) => ({ url: f.url, name: f.file_name, type: f.file_type, size: f.file_size }))]
+      .filter((f, i, all) => f?.url && all.findIndex((o) => o?.url === f.url && o?.name === f.name) === i);
+    const attachments = files.map((f) => {
+      const name = f.name || 'file';
+      return {
+        url: f.url,
+        name,
+        mimeType: f.type || 'application/octet-stream',
+        extension: name.includes('.') ? name.split('.').pop() : '',
+        size: String(f.size ?? 0),
+      };
+    });
+    if (!attachments.length) return null;
+    const kinds = new Set(attachments.map((a) => ['image', 'video', 'audio'].find((t) => a.mimeType.startsWith(`${t}/`)) ?? 'file'));
+    const type = kinds.size === 1 ? [...kinds][0] : 'file';
+    return { ...base, type, data: { attachments, metadata } };
+  }
+  if (!m.message?.trim()) return null;
+  return { ...base, type: 'text', data: { text: m.message, metadata } };
+}
+```
+
+### Import into CometChat
+
+Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
+60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
+failed, so you can fix them and run the import again safely. Copy it from
+[Migrating from Socket.IO or Firebase](/fundamentals/migrating-from-socketio-firebase#step-1-import-users-rooms-and-members),
+along with the `cometchat()` helper from [Replace the session-token endpoint](#replace-the-session-token-endpoint).
+
+Use a separate working folder for each source and destination app. Run one importer at a time in that folder.
+If an older `not-removed.json` contains pending removals, back it up and verify the original provider, CometChat App ID,
+region and source room IDs. Wrap the verified entries as
+`{ "provider": "sendbird", "appId": "...", "region": "...", "entries": [...] }`. Preserve each saved `guid` and `uid`
+and set its `source` to the original provider room ID.
+
+```js
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+
+// CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
+// app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
+const ARCHIVAL_MONTHS = 6;
+const MARGIN_MS = 60 * 60 * 1000; // an hour, because the boundary moves while a request is on its way
+// The oldest message time CometChat accepts right now, plus the margin. CometChat works it out in UTC.
+function oldestAccepted() {
+  if (ARCHIVAL_MONTHS === null) return 0;
+  const d = new Date();
+  d.setUTCMonth(d.getUTCMonth() - ARCHIVAL_MONTHS);
+  return d.getTime() + MARGIN_MS;
+}
+
+// Removals that fail are saved in not-removed.json. Read it before changing the destination.
+const journalScope = { provider: 'sendbird', appId: COMETCHAT_APP_ID, region: COMETCHAT_REGION };
+function loadRemovalJournal() {
+  if (!existsSync('not-removed.json')) return { entries: [] };
+  const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
+  if (Array.isArray(journal) && journal.length === 0) return { entries: [] }; // empty legacy file
+  if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
+      journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
+    throw new Error('Check the original provider, CometChat App ID and region for not-removed.json. Use a separate folder for each import.');
+  }
+  return journal;
+}
+const savedJournal = loadRemovalJournal();
+const toRetry = new Map(); // guid -> { source, uids } whose removal failed on an earlier run
+for (const { guid, source, uid } of savedJournal.entries) {
+  if (typeof guid !== 'string' || !guid || typeof uid !== 'string' || !uid) {
+    throw new Error('Check the saved guid and uid in not-removed.json before retrying');
+  }
+  if (typeof source !== 'string' || !source || (toRetry.has(guid) && toRetry.get(guid).source !== source)) {
+    throw new Error(`Check the original provider ID for ${guid} in your export and correct its source in not-removed.json before retrying`);
+  }
+  if (!toRetry.has(guid)) toRetry.set(guid, { source, uids: [] });
+  toRetry.get(guid).uids.push(uid);
+}
+
+// Counts a channel's messages sent before `before`, which the import leaves out: `near` were sent within MARGIN_MS of
+// it, and `count` before that. Reads that older history once.
+async function countOlder(channelUrl, before) {
+  let count = 0, near = 0;
+  for await (const page of messagePages(channelUrl, 0)) {
+    const older = page.filter((m) => m.created_at < before);
+    const inMargin = older.filter((m) => m.created_at >= before - MARGIN_MS).length;
+    count += older.length - inMargin;
+    near += inMargin;
+    if (older.length < page.length) break;
+  }
+  return { count, near };
+}
+
+// A group's metadata. The full channel name is kept in it unless that makes it 5 KB or more, which CometChat refuses.
+const groupMetadata = (c) => fitMetadata({}, {
+  sendbirdChannelUrl: c.channel_url, sendbirdName: c.name || undefined, customType: c.custom_type || undefined,
+});
+
+// Stops before anything is imported if two Sendbird IDs would become the same CometChat ID.
+function assertNoClashes(ids, reserved = []) {
+  const seen = new Map(reserved.map((id) => [id, '(reserved)']));
+  for (const id of ids) {
+    const converted = toCometChatId(id);
+    if (seen.has(converted)) throw new Error(`${id} and ${seen.get(converted)} both become ${converted}`);
+    seen.set(converted, id);
+  }
+}
+
+// Stops before anything is imported if a GUID this import uses already belongs to a CometChat group it didn't make.
+// A group from an earlier run of the import is fine: its metadata has the same `key`. `made`: [guid, source ID] pairs.
+async function assertGroupsAreOurs(made, key) {
+  const source = new Map(made);
+  // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
+  // each of those goes in a different request.
+  const requests = [];
+  const seen = new Map(); // a number -> how many GUIDs so far read as it
+  for (const guid of source.keys()) {
+    const number = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/.test(guid) ? String(Number(guid)) : null;
+    const round = number === null ? 0 : (seen.get(number) ?? 0);
+    if (number !== null) seen.set(number, round + 1);
+    (requests[round] ??= []).push(guid);
+  }
+  for (const guids of requests) {
+    for (let i = 0; i < guids.length; i += 100) {
+      const batch = guids.slice(i, i + 100);
+      // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
+      const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
+      const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      const foreign = found.filter((g) => g.metadata?.[key] !== source.get(g.guid)).map((g) => g.guid);
+      if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
+    }
+  }
+}
+
+// The creator if still a member, else the first operator, else the system user.
+function ownerOf(c) {
+  const owner = c.joined.find((m) => m.user_id === c.created_by?.user_id)
+    ?? c.joined.find((m) => m.role === 'operator');
+  return owner ? toCometChatId(owner.user_id) : SYSTEM_UID;
+}
+
+const sendbirdUsers = await listAll('/users?active_mode=all', 'users'); // deactivated users sent messages too
+const channels = await listAll('/group_channels?show_empty=true', 'channels');
+for (const c of channels) {
+  const path = `/group_channels/${encodeURIComponent(c.channel_url)}`;
+  c.joined = await listAll(`${path}/members?member_state_filter=joined_only`, 'members'); // not pending invitations
+  c.banned = await listAll(`${path}/ban`, 'banned_list');
+}
+const direct = await findDirectChannels(channels, oldestAccepted());
+const groupChannels = channels.filter((c) => !direct.has(c.channel_url));
+assertNoClashes(sendbirdUsers.map((u) => u.user_id), [SYSTEM_UID]);
+assertNoClashes(groupChannels.map((c) => c.channel_url));
+await assertGroupsAreOurs(groupChannels.map((c) => [toCometChatId(c.channel_url), c.channel_url]), 'sendbirdChannelUrl');
+
+// Claim each uid for its Sendbird user in your table (see Before you start), so the token route never hands it to anyone else.
+// The system user is claimed too, so no one can log in as it. Stops if a uid already belongs to someone else.
+const claims = [[SYSTEM_UID, '(system user)'], ...sendbirdUsers.map((u) => [toCometChatId(u.user_id), u.user_id])];
+for (const [uid, id] of claims) {
+  const owner = await db.chatIds.claim(uid, id);
+  if (owner !== id) throw new Error(`${uid} already belongs to ${owner || 'a CometChat user not from Sendbird'}, not ${id}`);
+}
+
+const userEntries = [
+  { uid: SYSTEM_UID, name: 'Admin' },
+  ...sendbirdUsers.map((u) => ({
+    uid: toCometChatId(u.user_id),
+    name: u.nickname || u.user_id,
+    avatar: u.profile_url || undefined,
+    metadata: fitMetadata(u.metadata, { sendbirdUserId: u.user_id }),
+  })),
+];
+await importAll('users', userEntries, (u) => u.uid);
+
+await importAll('groups', groupChannels.map((c) => ({
+  guid: toCometChatId(c.channel_url),
+  name: [...(c.name || 'Group')].slice(0, 100).join(''), // by character, so an emoji isn't cut in half
+  icon: c.cover_url || undefined,
+  // Sendbird doesn't export access codes, so a channel that needs one becomes private.
+  type: c.is_public && !c.is_access_code_required ? 'public' : 'private',
+  owner: ownerOf(c),
+  metadata: groupMetadata(c),
+})), (g) => g.guid);
+
+const temporaryBans = []; // CometChat bans don't expire: lift each one when it ends on Sendbird
+for (const c of groupChannels) {
+  const guid = toCometChatId(c.channel_url);
+  const member = (uid, fields) => ({ memberId: `${guid}_member_${uid}`, guid, uid, ...fields });
+  const banned = c.banned.filter((b) => b.end_at > Date.now()); // leave out bans that have already ended
+  await importAll('members', [
+    ...c.joined.map((m) => member(toCometChatId(m.user_id), { scope: m.role === 'operator' ? 'admin' : 'participant' })),
+    ...banned.map((b) => member(toCometChatId(b.user.user_id), { scope: 'participant', isBanned: true })),
+  ], (m) => m.memberId);
+  for (const b of banned) temporaryBans.push({ guid, uid: toCometChatId(b.user.user_id), endsAt: b.end_at });
+}
+
+// Importing a message from someone who isn't in the group adds them to it. This removes them again: every sender
+// who isn't in `keep`. It tries every one and returns the removals that failed.
+async function removeFormerMembers(guid, keep, senders) {
+  const failed = [];
+  for (const uid of new Set(senders)) {
+    if (keep.has(uid)) continue;
+    try {
+      await cometchat('DELETE', `/groups/${guid}/members/${uid}`);
+    } catch (err) {
+      // Already removed, or deactivated, on an earlier run.
+      if (err.code !== 'ERR_NOT_A_MEMBER' && err.code !== 'ERR_UID_NOT_FOUND' && err.code !== 'ERR_GUID_NOT_FOUND') failed.push({ guid, uid, error: err.message });
+    }
+  }
+  return failed;
+}
+const directMembers = new Map(); // original room ID -> current participants who keep access to its earlier group history
+const notRemoved = []; // former members whose removal failed on this run: the import stops with an error at the end
+// Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
+const saveNotRemoved = () => {
+  const entries = [...notRemoved,
+    ...[...toRetry].flatMap(([guid, { source, uids }]) => uids.map((uid) => ({ guid, source, uid })))];
+  writeFileSync('not-removed.json.tmp', JSON.stringify({ ...journalScope, entries }, null, 2));
+  renameSync('not-removed.json.tmp', 'not-removed.json');
+};
+// Removes a group's former members, with those whose removal failed last time, and saves the ones that failed.
+async function removeAndSave(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) {
+    console.log(`Not retried in ${guid}: the saved entries belong to another source group`, saved.uids);
+    toRetry.delete(guid);
+  }
+  const failed = await removeFormerMembers(guid, keep, [...senders, ...(toRetry.get(guid)?.uids ?? [])]);
+  toRetry.delete(guid);
+  if (failed.length) console.log(`${failed.length} former members could not be removed from ${guid}`, failed);
+  for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
+  saveNotRemoved();
+}
+
+const leftOut = new Map(); // channel URL -> how many of its messages are older than the archival period and its margin
+let nearCutoff = 0; // messages within MARGIN_MS of the limit, left out to be safe (not counted in leftOut)
+const tooBig = []; // messages over CometChat's size limits, left out
+const trimmedMessages = []; // messages imported without some of their fields, which were too big
+for (const c of channels) {
+  const since = oldestAccepted();
+  let { count: older, near } = await countOlder(c.channel_url, since);
+  nearCutoff += near;
+  const isDirect = direct.has(c.channel_url);
+  if (isDirect) directMembers.set(c.channel_url, new Set(c.joined.map((member) => toCometChatId(member.user_id))));
+  const senders = new Set();
+  try {
+    for await (const page of messagePages(c.channel_url, since)) {
+      const oldest = oldestAccepted(); // again, right before importing: a long import can cross the limit
+      const recent = page.filter((m) => m.created_at >= oldest);
+      const inMargin = page.filter((m) => m.created_at < oldest && m.created_at >= oldest - MARGIN_MS).length;
+      older += page.length - recent.length - inMargin;
+      nearCutoff += inMargin;
+      const messages = [];
+      for (const m of recent.map((x) => toCometChatMessage(x, c, isDirect)).filter(Boolean)) {
+        if (!fits(m.data)) {
+          tooBig.push({ channel: c.channel_url, id: m.muid, reason: "over CometChat's size limits" });
+          continue;
+        }
+        messages.push(m);
+        const { sendbirdMetadataOmitted: fields, omittedMetadataCount: count, customTypeOmitted } = m.data.metadata;
+        if (fields || count || customTypeOmitted) trimmedMessages.push({ channel: c.channel_url, id: m.muid, fields, count, customTypeOmitted });
+      }
+      for (const m of messages) senders.add(m.sender);
+      await importAll('messages', messages, (m) => m.muid);
+    }
+  } finally {
+    // Also when a page failed, so nobody stays in a group they had left while you fix the import.
+    if (!isDirect) {
+      const keep = new Set([ownerOf(c), ...[...c.joined, ...c.banned.map((b) => b.user)].map((u) => toCometChatId(u.user_id))]);
+      await removeAndSave(toCometChatId(c.channel_url), c.channel_url, keep, senders);
+    }
+  }
+  if (older) leftOut.set(c.channel_url, older);
+}
+
+// Saved removals for groups this run didn't import as groups. Only in a group this import made: one deleted since, or
+// that is no longer the group made for that ID, is left alone and dropped from the file.
+for (const [guid, { source }] of [...toRetry]) {
+  const group = await cometchat('GET', `/groups/${encodeURIComponent(guid)}`).catch((err) => {
+    if (err.code === 'ERR_GUID_NOT_FOUND') return null;
+    throw err;
+  });
+  if (group?.metadata?.sendbirdChannelUrl === source) await removeAndSave(guid, source, directMembers.get(source) ?? new Set(), []);
+  else {
+    console.log(`Not retried in ${guid}: the group was deleted, or isn't the one this import made`, toRetry.get(guid).uids);
+    toRetry.delete(guid);
+    saveNotRemoved();
+  }
+}
+
+// Users who are deactivated on Sendbird stay deactivated.
+const inactive = sendbirdUsers.filter((u) => u.is_active === false).map((u) => toCometChatId(u.user_id));
+if (inactive.length) await cometchat('DELETE', '/users', { uidsToDeactivate: inactive });
+
+const totalLeftOut = [...leftOut.values()].reduce((sum, n) => sum + n, 0);
+console.log(`${totalLeftOut} messages older than the archival period were left out, by channel:`, leftOut);
+if (nearCutoff) {
+  console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
+}
+if (tooBig.length) console.log(`${tooBig.length} messages were over CometChat's size limits and were left out`, tooBig);
+if (trimmedMessages.length) {
+  console.log(`${trimmedMessages.length} messages were imported without some of their fields, which were too big`, trimmedMessages);
+}
+const trimmedUsers = userEntries.filter((u) => u.metadata?.sendbirdMetadataOmitted || u.metadata?.omittedMetadataCount)
+  .map((u) => u.uid);
+if (trimmedUsers.length) {
+  console.log(`${trimmedUsers.length} users had metadata fields left out (see metadata.sendbirdMetadataOmitted)`, trimmedUsers);
+}
+writeFileSync('temporary-bans.json', JSON.stringify(temporaryBans, null, 2));
+if (notRemoved.length) {
+  console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
+  throw new Error('Some former members are still in their groups: run the import again to remove them');
+}
+```
+
+Sendbird bans end on their own; CometChat bans last until someone lifts them. So the import saves every ban, with the
+time it ends on Sendbird, in `temporary-bans.json`. Every Sendbird ban has an end: Sendbird stores a permanent ban as a
+ten-year ban, and the export has nothing else that marks it as permanent. A "permanent" Sendbird ban therefore ends
+after ten years in CometChat too, as it would have on Sendbird.
+
+Run this once a day (or from your scheduler). It lifts each ban that has ended and saves the file after each one, so a
+ban that can't be lifted is tried again next time and doesn't hold up the others. A user whose ban is lifted is no
+longer in the group and can join it again (a private group needs them added back):
+
+```js
+import { readFileSync, writeFileSync } from 'node:fs';
+
+let bans = JSON.parse(readFileSync('temporary-bans.json', 'utf8'));
+for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
+  try {
+    await cometchat('DELETE', `/groups/${b.guid}/bannedusers/${b.uid}`);
+  } catch (err) {
+    // Already lifted (the user may have joined again since), or deactivated: nothing left to do.
+    if (!['ERR_NOT_A_BANNED_USER', 'ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND'].includes(err.code)) {
+      console.error(`Couldn't lift the ban on ${b.uid} in ${b.guid}; trying again next time.`, err.message);
+      continue;
+    }
+  }
+  bans = bans.filter((other) => other !== b);
+  writeFileSync('temporary-bans.json', JSON.stringify(bans, null, 2)); // saved after each ban
+}
+```
+
+Things to know about the import:
+
+- **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
+  once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
+  Deactivated Sendbird users count too, because their old messages need a sender, and deactivating users in CometChat
+  doesn't free room.
+- **Messages older than your app's archival period are rejected.** The period is 6 months by default. CometChat can
+  change it for your app, or keep all history, so set `ARCHIVAL_MONTHS` to match. The import counts the messages it
+  leaves out, per channel and in total. CometChat counts the months in UTC, and the limit moves while a request is on
+  its way, so the import also leaves out messages within an hour of it and says how many, separately: they aren't in
+  the total. To bring older history, contact CometChat.
+- **Large messages and metadata.** CometChat measures sizes as its server encodes them (an emoji takes 12 bytes).
+  Messages with 66,560 bytes of data or more are left out and listed. With advanced moderation on, CometChat also
+  refuses text of 5,120 bytes or more, as its server measures it, so those messages are left out and listed too; set
+  `ADVANCED_MODERATION` to `false` if your app doesn't use it. A user's Sendbird metadata, and a message's `data` and
+  sorted meta array, are kept in `metadata.sendbirdMetadata`, apart from the import's own fields. CometChat refuses
+  metadata of 5,120 bytes or more, so the import leaves out the largest of those fields and lists their names in
+  `metadata.sendbirdMetadataOmitted`; if the list doesn't fit, it lists as many as fit and puts the number left out in
+  `omittedMetadataCount`. If a channel's full name and custom type don't both fit even without them, the larger is
+  left out first, and `fullNameOmitted` or `customTypeOmitted` is set. The import lists the messages and users that lost
+  fields.
+- **Former members stay out.** Importing a message from someone who has left a group adds them to it, so the import
+  removes them again afterwards. If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry the entries
+  in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its current
+  participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. Pending invitations aren't imported; invite those users
+  again in CometChat if you still want them.
+- **Attachments stay on Sendbird.** CometChat imports the file URLs, so files only work while those URLs do. Move the
+  files to your own storage, and import the new URLs, before you close your Sendbird account. Files uploaded with
+  `require_auth` only open with a Sendbird API token or a signed-in Sendbird user's session token, so CometChat users
+  can't open them: move those before you release the CometChat app.
+- **Threads, reactions, polls and pinned messages** have no import fields. Replies come in as ordinary messages, with
+  the Sendbird parent message ID in `metadata.parentMessageId`. See
+  [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
+- **Frozen channels** become ordinary groups that members can post in. Leave a frozen channel out of the import if no
+  one should post in it.
+- **Open channels** aren't covered by the code above. They have participants (whoever is in the channel right now),
+  not members. An open channel where everyone sees the same messages can become a public group with no members, owned
+  by the system user; export it with `/open_channels` and `/open_channels/{channel_url}/messages`. A dynamic
+  partitioned open channel splits its participants into subchannels that each see their own messages, so don't merge
+  it into one group: give each subchannel its own group, or start those conversations fresh in CometChat.
+- **Mentions:** Sendbird keeps mentioned users in a separate list. To show mentions in CometChat, rewrite them in the
+  text as `<@uid:UID>` and fill `mentionedUserDetails`.
+
+## Step 4: Switch over
+
+The simplest switch is a short maintenance window: stop sending to Sendbird, run the import, release the CometChat
+version of your app, and require users to update. Rehearse the whole import in a separate CometChat test app first.
+Then run the real import once, in the window, into your production app: a second run into the same app doesn't pick up
+messages that were edited or deleted, members who left, or channels that changed between a group and a one-to-one
+conversation since the first run.
+
+If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new
+Sendbird message to CometChat, and each CometChat message back to Sendbird. The
+[Socket.IO and Firebase guide](/fundamentals/migrating-from-socketio-firebase#step-2-mirror-new-messages-both-ways)
+shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
+
+## Related
+
+- [Data Import and Migration](/fundamentals/data-import-and-migration)
+- [Migrate with Agent Skills](/migrate-with-agent-skills)
+- [Webhooks](/fundamentals/webhooks)
+- [Properties and constraints](/articles/properties-and-constraints)
