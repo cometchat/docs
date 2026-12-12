@@ -1,0 +1,1330 @@
+---
+title: "Migrating from Agora Chat"
+sidebarTitle: "From Agora"
+description: "Move an Agora Chat app to CometChat: map Agora concepts to CometChat, replace the Agora Chat UIKit, the token endpoint and the SDK calls, and import your users, groups and messages."
+canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-agora"
+---
+
+This guide covers moving an in-app chat built on Agora Chat to CometChat:
+
+- how Agora Chat concepts map to CometChat
+- how to replace the Agora Chat UIKit screens, the token endpoint and the SDK calls
+- how to bring your users, groups and messages across, and how much history Agora lets you take
+
+The examples use JavaScript and React, the Agora Chat Web SDK 1.4 (`agora-chat`), the Agora Chat UIKit for Web 2.1
+(`agora-chat-uikit`) and the Agora Chat REST API. The same steps apply on every platform.
+
+<Warning>
+**Agora only keeps a limited amount of history.** Agora Chat stores messages for 7 days on the Free plan, 90 days on
+Starter and 180 days on Pro (Enterprise: what Agora agreed with you), and message attachments for 7 days unless Agora
+extended that for your app. Its history export reaches back only 3 days by default, unless Agora support extends it.
+Messages and files Agora no longer has can't be exported. Read
+[How much history you can bring](#how-much-history-you-can-bring) before you plan the switch.
+</Warning>
+
+## How Agora Chat maps to CometChat
+
+| Agora Chat | CometChat |
+| --- | --- |
+| App Key or App ID (in the app), App Certificate (on your server) | App ID and Region (in the app), REST API key (on your server) |
+| `new AgoraChat.connection({ appKey })`, then `open({ user, accessToken })` | `CometChat.init()`, then `CometChat.login(authToken)` |
+| User token (built on your server with the App Certificate, valid for up to 24 hours) | [Auth token](/rest-api/auth-tokens/create) (`POST /v3/users/{uid}/auth_tokens`) |
+| App token for the REST API | REST API key |
+| User (`username`) and user attributes (`nickname`, `avatarurl`) | User (`uid`, `name`, `avatar`, `metadata`) |
+| One-to-one chat (`singleChat`) | A one-to-one conversation between two users (no group) |
+| Chat group (`groupChat`) | Group: public if anyone can join it without approval, otherwise private |
+| Group owner, admins, members and blocklist | Group owner, `admin` scope, `participant` scope, banned members |
+| Chat room (`chatRoom`) | Public group (not imported by this guide) |
+| Thread | [Threaded messages](/sdk/javascript/threaded-messages) |
+| `conn.send(AgoraChat.message.create(...))` | `CometChat.sendMessage()` |
+| Message `ext` | Message `metadata.agoraData` |
+| `conn.getHistoryMessages()` | `MessagesRequestBuilder` |
+| `conn.addEventHandler()` | `MessageListener` |
+| `conn.getServerConversations()` | `ConversationsRequestBuilder` |
+| `read` messages and `onReadMessage` | [Delivery and read receipts](/sdk/javascript/delivery-read-receipts) |
+| `modifyMessage()` and `recallMessage()` | `CometChat.editMessage()` and `CometChat.deleteMessage()` |
+| Agora Chat UIKit | [CometChat UI Kits](/ui-kit/react/overview) |
+| Agora Chat webhooks | [CometChat webhooks](/fundamentals/webhooks) |
+
+### Convert IDs first
+
+A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
+[lowercased automatically](/articles/properties-and-constraints). Agora user IDs can contain `.`, and older apps may have
+used capital letters. Convert every Agora user ID and group ID with one function, and use that same function in the
+app, on the server and in the import, so the same Agora ID always becomes the same CometChat ID:
+
+```js title="chat-ids.js"
+export function toCometChatId(id) {
+  const raw = String(id);
+  let out = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
+  // app_system is CometChat's own user.
+  // PHP compares numeric UIDs by value for personal blocks. Keep only short canonical positive integers numeric.
+  // Zero is empty to the destination block check. Zero, aliases such as 01 and 1e2, and large integers get a suffix.
+  const numericAlias = /^-?\d+(?:e-?\d+)?$/.test(out) && !/^[1-9]\d{0,14}$/.test(out);
+  if (out !== raw || out.length > 100 || out === 'app_system' || numericAlias) {
+    let h = 0;
+    for (const c of raw) h = (Math.imul(31, h) + c.codePointAt(0)) >>> 0;
+    out = `${out.slice(0, 90)}_${h.toString(36)}`;
+  }
+  return out;
+}
+```
+
+A canonical positive numeric ID of up to 15 digits comes back unchanged. Zero, other numeric spellings and CometChat's reserved `app_system` get a suffix. Rehearse with this mapping before creating accounts. Keep this function exactly the
+same on every platform you port it to.
+
+## Before you start
+
+You need:
+
+- **A CometChat app.** Create one in the [CometChat dashboard](https://app.cometchat.com) and note its App ID, Region and
+  REST API key. Create a second app for rehearsing the import (see [Step 4](#step-4-switch-over)). Check your plan's user
+  limit and your app's archival period: messages older than the archival period (6 months by default) can't be
+  imported.
+- **Your Agora Chat details**, from the Agora Console: the App ID, the REST API host (under
+  [Chat connection details](https://docs.agora.io/en/realtime-media/im/get-started/enable#get-your-chat-connection-details)),
+  the App Key only if your app connects with one (the export doesn't use it), and an
+  [app token](https://docs.agora.io/en/realtime-media/im/build/secure-access-and-authentication/authentication)
+  generated on your server with the App Certificate. The REST API only accepts app tokens, and they're valid for up to
+  24 hours, so generate a new one for each export.
+
+### Replace the token endpoint
+
+Your server built Agora user tokens with the App Certificate, and the app passed them to `open()` and renewed them
+before they expired. Replace that endpoint with one that creates the CometChat user on first login and returns a
+CometChat auth token. It uses the CometChat REST API key, which must stay on your server.
+
+```js
+const COMETCHAT_API = `https://${COMETCHAT_APP_ID}.api-${COMETCHAT_REGION}.cometchat.io/v3`;
+
+async function cometchat(method, path, body) {
+  const res = await fetch(`${COMETCHAT_API}${path}`, {
+    method,
+    headers: { apikey: COMETCHAT_REST_API_KEY, 'content-type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status}`), { code: json.error?.code });
+  return json.data;
+}
+
+// CometChat names are up to 100 characters: cut a longer one by character, so an emoji isn't cut in half.
+const fitName = (name) => Array.from(name).slice(0, 100).join('');
+
+// The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
+// \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.2233720368547758e+18).
+// PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
+const serverBytes = (value) => {
+  let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
+  const json = JSON.stringify(value, (k, v) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const keys = Object.keys(v); // an object keyed "0", "1", ... in order reaches the server as a list: [...]
+      return keys.every((key, i) => key === String(i)) ? Object.values(v) : v;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) || (Number.isInteger(v) && Math.abs(v) < 2 ** 63)) return v;
+    const [digits, exponent] = v.toExponential().split('e');
+    if (Number(exponent) >= -4 && Number(exponent) <= 16) return v; // PHP writes these as JavaScript does
+    quoted += 1;
+    return `${digits.includes('.') ? digits : `${digits}.0`}e${exponent}`; // as PHP writes it
+  });
+  return json.replace(/[\u0080-\uffff]/g, '\\uXXXX').replace(/\//g, '\\/').length - 2 * quoted;
+};
+
+// A user's, group's or message's metadata: your own fields, and the Agora fields (a message's `ext`, a group's
+// description and custom data) under `agoraData`, so neither can overwrite the other. CometChat refuses metadata of
+// 5 KB or more, measured as above.
+// If it doesn't fit, the largest Agora fields are left out, and the full name too if it can't fit even without them.
+// The left-out names are listed, as many as fit, with a count when the list is cut.
+function fitMetadata(attributes, fields) {
+  const extra = { ...fields };
+  const kept = { ...attributes };
+  const omitted = [];
+  let listed = 0; // how many omitted names are listed
+  const metadata = () => ({
+    ...extra,
+    agoraData: Object.keys(kept).length ? kept : undefined,
+    agoraDataOmitted: listed ? omitted.slice(0, listed) : undefined,
+    omittedAttributeCount: omitted.length > listed ? omitted.length : undefined,
+  });
+  const n = Object.keys(kept).length; // if every attribute is left out, only their count is kept
+  if (extra.fullName !== undefined && serverBytes({ ...extra, omittedAttributeCount: n || undefined }) >= 5120) {
+    delete extra.fullName;
+    extra.fullNameOmitted = true;
+  }
+  const size = Object.fromEntries(Object.keys(kept).map((key) => [key, serverBytes(key) + 1 + serverBytes(kept[key])]));
+  const largestFirst = Object.keys(kept).sort((a, b) => size[b] - size[a]); // worked out once
+  while (serverBytes(metadata()) >= 5120 && largestFirst.length) {
+    const largest = largestFirst.shift();
+    omitted.push(largest);
+    delete kept[largest];
+  }
+  listed = omitted.length; // the whole list, which needs no count, if it fits
+  if (serverBytes(metadata()) >= 5120) {
+    listed = 0;
+    while (listed < omitted.length - 1) {
+      listed += 1;
+      if (serverBytes(metadata()) >= 5120) { listed -= 1; break; }
+    }
+  }
+  if (serverBytes(metadata()) >= 5120) throw new Error(`metadata is 5 KB or more without attributes: ${Object.keys(extra)}`);
+  return metadata();
+}
+
+// Replaces the endpoint that returned an Agora user token
+app.post('/chat-token', requireSession, async (req, res) => {
+  const agoraUsername = req.user.id;             // the Agora user ID you built the token for
+  const uid = toCometChatId(agoraUsername);
+  // Your table: CometChat uid -> the Agora user it was made from. Only your server writes it.
+  const owner = await db.chatIds.claim(uid, agoraUsername); // saves the pair if uid is new, returns the saved user
+  if (owner !== agoraUsername) return res.status(409).json({ error: 'chat account conflict' });
+  // The app says which CometChat user its SDK is still logged in as. Make a token only if it needs one: each user keeps
+  // only their 100 newest tokens, and older ones stop working, so a token made at every start would end that login.
+  if (req.query.loggedInAs === uid) return res.json({ uid });
+  const name = req.user.name || agoraUsername;
+  try {
+    await cometchat('POST', '/users', { uid, name: fitName(name),
+      metadata: fitMetadata({}, { agoraUsername, fullName: fitName(name) !== name ? name : undefined }) });
+  } catch (err) {
+    if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
+  }
+  const { authToken } = await cometchat('POST', `/users/${uid}/auth_tokens`, {});
+  res.json({ authToken, uid }); // the app checks uid against the login the SDK kept
+});
+```
+
+`db.chatIds` stands for a table in your own database. Two Agora user IDs can become the same CometChat ID (for example
+`ana.lee` and `ana_lee_…`), so the route only hands out a token for the CometChat user that was made from this Agora
+user. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from the app.
+`claim()` must be atomic: insert the pair only if the uid is new (for example with `INSERT … ON CONFLICT DO NOTHING`),
+then return the Agora user saved for that uid. The import below claims every user it imports. If your CometChat app
+already has users that didn't come from Agora, save their uids in the table first with an empty Agora user ID (no Agora
+user has one), so the route refuses them.
+
+The app no longer renews tokens on `onTokenWillExpire`: a CometChat auth token doesn't expire on a timer, and the SDK
+keeps the user logged in. CometChat keeps up to 100 active tokens per user: past that, it archives the oldest
+([Properties and constraints](/articles/properties-and-constraints)). So the app tells the route which CometChat user
+its SDK is still logged in as (`loggedInAs`), and the route makes a new token only when the app isn't still logged in
+as that user.
+
+## Step 1: Replace the UI components
+
+If your app uses the Agora Chat UIKit, replace each component with the matching CometChat UI Kit component. The names
+below are from the [React UI Kit](/ui-kit/react/overview).
+
+| Agora Chat UIKit (`agora-chat-uikit`) | CometChat UI Kit (`@cometchat/chat-uikit-react`) |
+| --- | --- |
+| `UIKitProvider` | `CometChatUIKit.init()` and `CometChatUIKit.loginWithAuthToken()`, then `CometChatProvider` around your chat screens |
+| `useClient()` and `client.open()` | `CometChatUIKit.loginWithAuthToken()` |
+| `ConversationList` | `CometChatConversations` |
+| `Chat` (or `Header`, `MessageList` and `MessageInput` on their own) | `CometChatMessageHeader`, `CometChatMessageList` and `CometChatMessageComposer` |
+| `rootStore.conversationStore.setCurrentCvs()` to open a conversation | Pass the `user` or `group` to the message components |
+| `Thread` | `CometChatThreadHeader`, with a `CometChatMessageList` and a `CometChatMessageComposer` set to the parent message |
+| `GroupDetail` and `GroupMember` | `CometChatGroupMembers` |
+| `ContactList` | `CometChatUsers` and `CometChatGroups` |
+| `UserSelect` (pick users for a new group) | `CometChatUsers` with `selectionMode`, then create the group |
+| `Blocklist` | [Block and unblock users](/ui-kit/react/guide-block-unblock-user) |
+| `Chatroom` and `ChatroomMember` | The message components and `CometChatGroupMembers` on a public group |
+
+<CodeGroup>
+```tsx Agora Chat UIKit
+import { useEffect } from 'react';
+import { UIKitProvider, Chat, ConversationList, useClient } from 'agora-chat-uikit';
+import 'agora-chat-uikit/style.css';
+
+function ChatScreen({ userId, accessToken }: { userId: string; accessToken: string }) {
+  const client = useClient();
+  useEffect(() => {
+    client?.open({ user: userId, accessToken });
+  }, [client]);
+  return (
+    <div style={{ display: 'flex', height: '100vh' }}>
+      <ConversationList />
+      <Chat />
+    </div>
+  );
+}
+
+export function App({ userId, accessToken }: { userId: string; accessToken: string }) {
+  return (
+    <UIKitProvider initConfig={{ appId: AGORA_APP_ID }}>
+      <ChatScreen userId={userId} accessToken={accessToken} />
+    </UIKitProvider>
+  );
+}
+```
+
+```tsx CometChat UI Kit
+import { useState } from 'react';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import type { BaseMessage, Conversation, CustomMessage, Group, User } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatUIKit,
+  UIKitSettingsBuilder,
+  CometChatProvider,
+  CometChatConversations,
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+  CometChatThreadHeader,
+  type CometChatMessagePlugin,
+} from '@cometchat/chat-uikit-react';
+
+// Shows the custom messages the import creates (see Convert messages in Step 3). The message list only loads the
+// message types a plugin lists, so without this plugin they wouldn't appear.
+const agoraMessages: CometChatMessagePlugin = {
+  id: 'agora-messages',
+  messageTypes: ['location', 'agora-custom', 'agora-combine', 'agora-other'],
+  messageCategories: ['custom'],
+  renderBubble(message) {
+    const data = (message as CustomMessage).getCustomData() as Record<string, any>;
+    if (message.getType() === 'location') return <span>Location: {data.addr || `${data.lat}, ${data.lng}`}</span>;
+    if (message.getType() === 'agora-combine') return <a href={data.url}>{data.title || 'Forwarded messages'}</a>;
+    if (message.getType() === 'agora-custom') return <span>{data.customEvent}</span>;
+    return <span>Agora {data.type} message</span>;
+  },
+  getLastMessagePreview: (message) => (message.getType() === 'location' ? 'Location' : 'Message'),
+};
+
+// Call this before you render <App />.
+export async function startChat() {
+  const settings = new UIKitSettingsBuilder()
+    .setAppId(COMETCHAT_APP_ID)
+    .setRegion(COMETCHAT_REGION)
+    .subscribePresenceForAllUsers()
+    .build();
+  await CometChatUIKit.init(settings);
+  // The SDK keeps its login in the browser, so it can belong to someone who used this browser before. Your server
+  // says which CometChat user goes with the person signed in now: if it's someone else, log in again.
+  const user = await CometChat.getLoggedinUser();
+  const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(user?.getUid() ?? '')}`, { method: 'POST' });
+  const { authToken, uid } = res.ok ? await res.json() : {};
+  if (!uid) throw new Error(`No CometChat login for this user (${res.status})`);
+  if (user?.getUid() !== uid) {
+    if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+    if (user) await CometChatUIKit.logout();
+    await CometChatUIKit.loginWithAuthToken(authToken);
+  }
+}
+
+export function App() {
+  const [user, setUser] = useState<User>();
+  const [group, setGroup] = useState<Group>();
+  const [active, setActive] = useState<Conversation>();
+  const [thread, setThread] = useState<BaseMessage>();
+
+  const open = (conversation: Conversation) => {
+    setActive(conversation);
+    setThread(undefined);
+    const entity = conversation.getConversationWith();
+    if (conversation.getConversationType() === 'user') {
+      setUser(entity as User);
+      setGroup(undefined);
+    } else {
+      setGroup(entity as Group);
+      setUser(undefined);
+    }
+  };
+
+  return (
+    <CometChatProvider plugins={[agoraMessages]}>
+      <div style={{ display: 'flex', height: '100vh' }}>
+        <CometChatConversations onItemClick={open} activeConversation={active} />
+        {(user || group) && (
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+            <CometChatMessageHeader user={user} group={group} />
+            <CometChatMessageList user={user} group={group} onThreadRepliesClick={(message) => setThread(message)} />
+            <CometChatMessageComposer user={user} group={group} />
+          </div>
+        )}
+        {thread && (
+          <div style={{ width: 400, display: 'flex', flexDirection: 'column' }}>
+            <CometChatThreadHeader parentMessage={thread} onClose={() => setThread(undefined)} />
+            <CometChatMessageList user={user} group={group} parentMessage={thread} />
+            <CometChatMessageComposer user={user} group={group} parentMessageId={thread.getId()} />
+          </div>
+        )}
+      </div>
+    </CometChatProvider>
+  );
+}
+```
+</CodeGroup>
+
+Keep your routes. A route like `/chat/group/:groupId` or `/chat/user/:userId` can stay as it is: convert the parameter
+with `toCometChatId()`, fetch the group or user with `CometChat.getGroup()` or `CometChat.getUser()`, and pass it to the
+message components. Existing links keep working after the import. Remove the Agora stylesheet
+(`agora-chat-uikit/style.css`) and apply your colours and fonts with the UI Kit's [theming](/ui-kit/react/theming).
+
+The other CometChat UI Kits have the same components: [React Native](/ui-kit/react-native/overview),
+[iOS](/ui-kit/ios/overview), [Android](/ui-kit/android/overview), [Flutter](/ui-kit/flutter/overview),
+[Angular](/ui-kit/angular/overview) and [Vue](/ui-kit/vue/overview).
+
+## Step 2: Replace the SDK calls
+
+If your app draws its own screens on the Agora Chat SDK, keep them and replace the SDK calls. Install
+`@cometchat/chat-sdk-javascript` (see the [JavaScript SDK](/sdk/javascript/overview)) and remove `agora-chat`.
+
+<CodeGroup>
+```js Agora Chat
+import AgoraChat from 'agora-chat';
+
+const conn = new AgoraChat.connection({ appKey: AGORA_APP_KEY });
+const { accessToken } = await (await fetch('/agora-token', { method: 'POST' })).json();
+await conn.open({ user: userId, accessToken });
+
+conn.addEventHandler('chat', {
+  onTextMessage: (message) => { if (message.chatType === 'groupChat' && message.to === groupId) showMessage(message); },
+});
+
+await conn.send(AgoraChat.message.create({ type: 'txt', chatType: 'groupChat', to: groupId, msg: text }));
+
+const { messages } = await conn.getHistoryMessages({ targetId: groupId, chatType: 'groupChat', pageSize: 50 });
+
+conn.removeEventHandler('chat');
+conn.close();
+```
+
+```js CometChat
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { toCometChatId } from './chat-ids';
+
+const settings = new CometChat.AppSettingsBuilder()
+  .setRegion(COMETCHAT_REGION)
+  .autoEstablishSocketConnection(true)
+  .build();
+await CometChat.init(COMETCHAT_APP_ID, settings);
+const current = await CometChat.getLoggedinUser(); // kept in the browser: it may be the previous user's
+const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(current?.getUid() ?? '')}`, { method: 'POST' });
+const { authToken, uid } = res.ok ? await res.json() : {};
+if (!uid) throw new Error(`No CometChat login for this user (${res.status})`);
+if (current?.getUid() !== uid) {
+  if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+  if (current) await CometChat.logout();
+  await CometChat.login(authToken);
+}
+
+const guid = toCometChatId(groupId);
+// The listener gets the messages of every conversation the user is in: show only this group's.
+const inGroup = (message) => message.getReceiverType() === CometChat.RECEIVER_TYPE.GROUP && message.getReceiverId() === guid;
+CometChat.addMessageListener('chat', new CometChat.MessageListener({
+  onTextMessageReceived: (message) => { if (inGroup(message)) showMessage(message); },
+  onMediaMessageReceived: (message) => { if (inGroup(message)) showMessage(message); },
+}));
+
+const sent = await CometChat.sendMessage(new CometChat.TextMessage(guid, text, CometChat.RECEIVER_TYPE.GROUP));
+showMessage(sent);
+
+const request = new CometChat.MessagesRequestBuilder().setGUID(guid).setLimit(50).build();
+const messages = await request.fetchPrevious();
+
+CometChat.removeMessageListener('chat');
+await CometChat.logout();
+```
+</CodeGroup>
+
+For a one-to-one chat, use the other user's ID: `new CometChat.TextMessage(otherUid, text, CometChat.RECEIVER_TYPE.USER)`
+and `new CometChat.MessagesRequestBuilder().setUID(otherUid)`, and in the listener show a message whose receiver type
+is `CometChat.RECEIVER_TYPE.USER` and whose sender (`message.getSender().getUid()`) is the other user.
+
+The two SDKs behave differently in a few places:
+
+- **Sending.** Show the message from the promise that `CometChat.sendMessage()` returns: the listener isn't called for
+  your own messages. To make messages appear instantly, show a placeholder when the user sends and replace it when the
+  promise resolves. See [Send a message](/sdk/javascript/send-message).
+- **Paging.** Keep one `MessagesRequestBuilder` request per conversation and call `fetchPrevious()` on it for each older
+  page, where Agora passed the `cursor` from the last `getHistoryMessages()` call. See
+  [Message history](/sdk/javascript/receive-message#message-history).
+- **Listeners.** Add each listener with a unique ID and remove it when the screen closes, or messages show up twice.
+- **Read receipts and typing.** Sending a `read` message and listening with `onReadMessage` become
+  `CometChat.markAsRead()` and the listener's `onMessagesRead`. If your app sent typing state as command (`cmd`)
+  messages, use `CometChat.startTyping()` and `CometChat.endTyping()` instead. See
+  [Delivery and read receipts](/sdk/javascript/delivery-read-receipts) and
+  [Typing indicators](/sdk/javascript/typing-indicators).
+- **Edits and recalls.** `modifyMessage()` and `recallMessage()` become `CometChat.editMessage()` and
+  `CometChat.deleteMessage()`. See [Edit a message](/sdk/javascript/edit-message) and
+  [Delete a message](/sdk/javascript/delete-message).
+- **Conversation list.** Instead of `getServerConversations()`, fetch the user's recent conversations with
+  [`ConversationsRequestBuilder`](/sdk/javascript/retrieve-conversations).
+- **Large groups.** Typing indicators work in groups of up to 1,000 online members and receipts in groups of up to 300
+  online members. See [Properties and constraints](/articles/properties-and-constraints).
+
+## Step 3: Import your users, groups and messages
+
+Export your data with the [Agora Chat REST API](https://docs.agora.io/en/api-reference/api-ref/im) and import it with
+the CometChat [Data Import API](/rest-api/data-import). Run the import before you release the CometChat version of the
+app.
+
+### How much history you can bring
+
+Agora's REST API doesn't list a conversation's messages. It gives you
+[one file per hour](https://docs.agora.io/en/api-reference/api-ref/im/message-management#retrieve-historical-messages)
+with every message sent in that hour, and only for as long as Agora keeps history:
+
+| Agora plan | History kept |
+| --- | --- |
+| Free | 7 days |
+| Starter | 90 days |
+| Pro | 180 days |
+| Enterprise | What Agora agreed with you (180 days by default) |
+
+Source: [Agora message storage limits](https://docs.agora.io/en/realtime-media/im/build/build-core-messaging/messages/message-overview#limitations-of-message-storage-duration).
+The history export reaches less far than that: by default it returns only the past **3 days**, whatever your plan
+keeps, unless Agora support extended it for your app. When Agora is busy, it can also take up to 24 hours to write an
+hour's file ([Agora status codes](https://docs.agora.io/en/api-reference/api-ref/im/http-status-codes)).
+Message attachments (images, voice, video and files) are kept for **7 days** by default, whatever the plan, unless
+Agora support extended it for your app. CometChat's own limit also applies: it imports messages from within your app's
+archival period, 6 months by default.
+
+Agora allows **10 history requests a minute**, one hour per request. Reading 3 days takes about 8 minutes; reading
+180 days takes about 8 hours.
+
+If you need older history than Agora still has:
+
+- **Ask Agora first.** Before you start, ask Agora support (support@agora.io) to extend the history export window and
+  attachment storage for your app, so that more is still there when you export.
+- **Export early.** Each day you wait, another day falls out of Agora's window. Rehearse soon, and keep the files you
+  download.
+- **Use your own copy.** If you stored messages yourself (for example from Agora's message webhooks), convert those
+  records with the same `toCometChatMessages()` function below and import them too. Only you have messages Agora
+  deleted.
+
+### Export from Agora
+
+The REST API is at `https://{host}/app-id/{app_id}` and takes your app token as `Authorization: Bearer {token}`.
+Users come 100 at a time and groups 1,000 at a time, each with a `cursor` for the next page; group details come 100
+groups per request and members 100 per page. User names and avatars are user attributes, read 100 users at a time.
+When you go over a rate limit, Agora answers with HTTP 429, and the `agora()` helper waits a minute and tries again.
+
+```js
+const AGORA_API = `https://${AGORA_REST_HOST}/app-id/${AGORA_APP_ID}`;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function agora(path, body) {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`${AGORA_API}${path}`, {
+      method: body ? 'POST' : 'GET',
+      headers: { authorization: `Bearer ${AGORA_APP_TOKEN}`, accept: 'application/json', 'content-type': 'application/json' },
+      body: body && JSON.stringify(body),
+    });
+    if (res.status === 429 && attempt < 5) { await sleep(60000); continue; } // rate limited: wait, then try again
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(`${path}: ${res.status} ${json.error ?? ''}`), { status: res.status, code: json.error });
+    return json;
+  }
+}
+
+const page = (cursor) => (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '');
+
+// Every user, with their display name and avatar. Users banned from the app have `activated: false`.
+async function listUsers() {
+  const users = [];
+  let cursor;
+  do {
+    const res = await agora(`/users?limit=100${page(cursor)}`);
+    users.push(...res.entities);
+    cursor = res.entities.length ? res.cursor : undefined;
+  } while (cursor);
+  for (let i = 0; i < users.length; i += 100) {
+    const batch = users.slice(i, i + 100);
+    const { data } = await agora('/metadata/user/get', { targets: batch.map((u) => u.username), properties: ['nickname', 'avatarurl'] });
+    for (const u of batch) u.attributes = data?.[u.username] ?? {};
+  }
+  return users;
+}
+
+// Every group, with its details: name, owner, `public` and `membersonly`.
+async function listGroups() {
+  const ids = [];
+  let cursor;
+  do {
+    const res = await agora(`/chatgroups?limit=1000${page(cursor)}`);
+    ids.push(...res.data.map((g) => g.groupid));
+    cursor = res.data.length ? res.cursor : undefined;
+  } while (cursor);
+  const groups = [];
+  for (let i = 0; i < ids.length; i += 100) {
+    const { data } = await agora(`/chatgroups/${ids.slice(i, i + 100).join(',')}`);
+    groups.push(...data);
+  }
+  return groups;
+}
+
+// A group's members (the owner included), its admins, the users on its blocklist, and its mute list.
+async function listMembers(groupId) {
+  const members = [];
+  for (let pagenum = 1; ; pagenum++) {
+    const { data } = await agora(`/chatgroups/${groupId}/users?pagenum=${pagenum}&pagesize=100`);
+    members.push(...data.map((m) => m.owner ?? m.member));
+    if (data.length < 100) break;
+  }
+  const { data: admins } = await agora(`/chatgroups/${groupId}/admin`);
+  const banned = [];
+  const cursors = new Set();
+  let cursor;
+  for (;;) { // a page can be short and still have a cursor: follow it until there is none
+    const res = await agora(`/chatgroups/${groupId}/blocks/users?pageSize=50${page(cursor)}`);
+    banned.push(...res.data);
+    cursor = res.cursor;
+    if (!cursor) break;
+    if (cursors.has(cursor)) throw new Error(`Repeated Agora blocklist cursor for group ${groupId}`);
+    cursors.add(cursor);
+  }
+  const { data: muted } = await agora(`/chatgroups/${groupId}/mute`); // [{ user, expire }], expire in ms
+  return { members, admins, banned, muted };
+}
+
+// The users a user has blocked: up to the 500 most recent, which is what Agora returns without paging.
+async function listBlocked(username) {
+  const { data } = await agora(`/users/${encodeURIComponent(username)}/blocks/users`);
+  if (data.length >= 500) console.log(`${username} has blocked 500 or more users: only the 500 most recent are copied`);
+  return data;
+}
+```
+
+Then read the hourly history files, oldest first. Set `AGORA_HISTORY_DAYS` to how far back the export reaches for
+your app: 3 days, or what Agora support extended it to (never more than your plan keeps). The export starts an hour
+inside that window, so the oldest file hasn't expired by the time it's read, and stops at the hour that ended at least
+an hour ago, because Agora writes each file after its hour ends. Agora answers HTTP 404 `storage_object_not_found`
+for an hour with no messages and HTTP 400 for a file that has expired or isn't written yet. For an hour more than 24
+hours old, anything but "no messages" stops the export and says which hour, rather than leave a gap: check
+`AGORA_HISTORY_DAYS`, or run it again later. Agora may still be writing the last 24 hours, so an hour from then without
+a file is listed instead, and you run the export again once those hours are a day old. Each file is a signed download
+link that expires soon, so it's read straight away, and the export stops on a record that isn't a message.
+
+```js
+import { gunzipSync } from 'node:zlib';
+import { existsSync as hasArchive, mkdirSync as makeArchiveDir, readFileSync as readArchive, writeFileSync as writeArchive, renameSync as replaceArchive } from 'node:fs';
+
+// How many days back Agora's history export reaches for your app: 3 by default, whatever your plan keeps, or what
+// Agora support extended it to (never more than your plan keeps: 7 Free, 90 Starter, 180 Pro).
+const AGORA_HISTORY_DAYS = 3;
+const HOUR = 60 * 60 * 1000;
+const CHAT_TYPES = new Set(['chat', 'groupchat', 'chatroom']);
+
+// Agora's history file is gzipped JSON: this reads a JSON array, or one message per line.
+async function readHistoryFile(url, time) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`history file: download ${res.status}`);
+  let buffer = Buffer.from(await res.arrayBuffer());
+  if (buffer[0] === 0x1f && buffer[1] === 0x8b) buffer = gunzipSync(buffer);
+  const text = buffer.toString('utf8').trim();
+  if (text.startsWith('[')) return parseHistoryJSON(text, time);
+  return text.split('\n').filter((line) => line.trim()).map((line) => parseHistoryJSON(line, time));
+}
+
+// Read the original JSON token before deciding whether a numeric message ID is safe.
+function parseHistoryJSON(text, time) {
+  const tokens = new WeakMap();
+  const parsed = JSON.parse(text, function (key, value, context) {
+    if (key === 'msg_id' && typeof value === 'number') tokens.set(this, context?.source);
+    return value;
+  });
+  for (const row of Array.isArray(parsed) ? parsed : [parsed]) {
+    if (typeof row?.msg_id !== 'number') continue;
+    const token = tokens.get(row);
+    if (typeof token !== 'string') throw new Error(`history file for ${time} (UTC): numeric msg_id requires JSON.parse source text; use Node.js 24 or export quoted IDs`);
+    if (!/^(0|[1-9]\d*)$/.test(token) || !Number.isSafeInteger(row.msg_id)) {
+      throw new Error(`history file for ${time} (UTC): invalid msg_id; use the original quoted string or a nonnegative safe decimal integer`);
+    }
+    row.msg_id = token;
+  }
+  return parsed;
+}
+
+// Text and file bodies must supply the fields used by conversion. Other bodies are kept as opaque JSON.
+function validBody(body) {
+  if (!body || typeof body.type !== 'string' || !body.type.trim()) return false;
+  if (body.type === 'txt') return typeof body.msg === 'string';
+  if (!['img', 'audio', 'video', 'file', 'combine'].includes(body.type)) return true;
+  return typeof body.url === 'string' && URL.canParse(body.url)
+    && [body.filename, body.file_name, body.secret].every((v) => v == null || typeof v === 'string')
+    && (body.file_length == null || (typeof body.file_length === 'string' && /^\d+$/.test(body.file_length))
+      || (Number.isSafeInteger(body.file_length) && body.file_length >= 0));
+}
+
+// A record with the fields Agora documents for a history message, or an error naming the hour.
+function checkRecord(m, time) {
+  if (typeof m?.msg_id !== 'string' || !m.msg_id.trim()) {
+    throw new Error(`history file for ${time} (UTC) has a record that isn't a message (invalid msg_id: expected a nonempty string or a nonnegative safe integer). Re-export from the original source with quoted IDs.`);
+  }
+  const ok = Number.isFinite(m.timestamp) && typeof m.from === 'string'
+    && typeof m.to === 'string' && CHAT_TYPES.has(m.chat_type) && Array.isArray(m.payload?.bodies) && m.payload.bodies.length > 0
+    && m.payload.bodies.every(validBody);
+  if (!ok) throw new Error(`history file for ${time} (UTC) has a record that isn't a message (invalid header or body)`);
+  return m;
+}
+
+// Regular export reads the rolling window. A frozen export is read from a private directory of hourly files.
+async function listMessages() {
+  const first = Math.ceil((Date.now() - AGORA_HISTORY_DAYS * 24 * HOUR + HOUR) / HOUR) * HOUR;
+  const last = Math.floor(Date.now() / HOUR) * HOUR - 2 * HOUR; // the hour that ended at least an hour ago
+  if (!process.argv.includes('--final')) return readAgoraHours(first, last, false);
+
+  const saved = loadFreeze();
+  const end = Math.floor(saved.freeze / HOUR) * HOUR;
+  if (Date.now() < end + 25 * HOUR) throw new Error('Wait until the last frozen hour has ended and had 24 hours to settle');
+  await archiveHours(saved, end);
+  const byId = new Map();
+  for (let hour = saved.first; hour <= end; hour += HOUR) {
+    for (const m of parseHistoryJSON(readArchive(`agora-freeze-hours/${hour}.json`, 'utf8'), new Date(hour).toISOString())) {
+      checkRecord(m, new Date(hour).toISOString());
+      if (m.timestamp <= saved.freeze) byId.set(m.msg_id, m);
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.timestamp - b.timestamp);
+}
+
+function loadFreeze() {
+  const saved = JSON.parse(readArchive('agora-freeze.json', 'utf8'));
+  if (saved.app !== AGORA_API || saved.days !== AGORA_HISTORY_DAYS) throw new Error('Freeze archive belongs to a different app or export window');
+  return saved;
+}
+
+async function archiveAtFreeze() {
+  let saved;
+  if (hasArchive('agora-freeze.json')) saved = loadFreeze();
+  else {
+    const freeze = Date.now();
+    const first = Math.ceil((freeze - AGORA_HISTORY_DAYS * 24 * HOUR + HOUR) / HOUR) * HOUR;
+    saved = { app: AGORA_API, days: AGORA_HISTORY_DAYS, freeze, first, nextHour: first };
+    makeArchiveDir('agora-freeze-hours', { recursive: true, mode: 0o700 });
+    saveArchive('agora-freeze.json', saved); // preserve the freeze time before the first provider request
+  }
+  const end = Math.floor(saved.freeze / HOUR) * HOUR;
+  await archiveHours(saved, end - 25 * HOUR);
+}
+
+async function archiveHours(saved, last) {
+  for (let hour = saved.nextHour; hour <= last; hour += HOUR) {
+    const messages = await readAgoraHours(hour, hour, true);
+    saveArchive(`agora-freeze-hours/${hour}.json`, messages);
+    saved.nextHour = hour + HOUR;
+    saveArchive('agora-freeze.json', saved); // advance only after the hourly file is in place
+  }
+}
+
+function saveArchive(path, data) {
+  writeArchive(path + '.tmp', JSON.stringify(data), { mode: 0o600 });
+  replaceArchive(path + '.tmp', path);
+}
+
+async function readAgoraHours(first, last, final) {
+  const messages = new Map(); // by msg_id: a message can appear more than once
+  const unconfirmed = []; // hours of the last 24 that had no file yet
+  for (let hour = first; hour <= last; hour += HOUR) {
+    const time = new Date(hour).toISOString().slice(0, 13).replace(/\D/g, ''); // yyyyMMddHH in UTC
+    let res = { data: [] };
+    try {
+      res = await agora(`/chatmessages/${time}`);
+    } catch (err) {
+      const empty = err.status === 404 && err.code === 'storage_object_not_found'; // no messages in that hour
+      if (!final && hour >= Date.now() - 24 * HOUR && (empty || err.status === 400)) unconfirmed.push(time); // may not be written yet
+      else if (err.status === 400) throw new Error(`Agora has no history file for ${time} (UTC): it has expired or isn't ready yet. Check AGORA_HISTORY_DAYS, or run the export again later.`);
+      else if (!empty) throw new Error(`history for ${time} (UTC): ${err.message}`);
+    }
+    for (const { url } of res.data) {
+      for (const m of await readHistoryFile(url, time)) messages.set(checkRecord(m, time).msg_id, m);
+    }
+    await sleep(6500); // Agora allows 10 history requests a minute
+  }
+  console.log(`Exported messages sent up to ${new Date(last + HOUR).toISOString()}`);
+  if (unconfirmed.length) console.log(`No file yet for ${unconfirmed.length} recent hours (UTC); Agora can take 24 hours to write them. Run the export again once they're a day old.`, unconfirmed);
+  return [...messages.values()].sort((a, b) => a.timestamp - b.timestamp);
+}
+```
+
+Agora's docs describe each message's fields but not how a file lays the messages out, so `readHistoryFile()` accepts
+both a JSON array and one message per line. Keep `msg_id` as the original JSON string, including leading zeros.
+For unquoted IDs, use a runtime that supplies the source text to the `JSON.parse` reviver, such as Node.js 24.
+A decimal integer such as `42` becomes `"42"` and matches that string on replay. The parser rejects fractions,
+exponents, negative numbers and integers above `Number.MAX_SAFE_INTEGER` before deduplication. If an older exporter
+already processed unquoted IDs, check those frozen hours against the original files. Recover any rounded ID or
+overwritten row from the original source with its exact string ID. Download one file in your rehearsal and check
+that it reads.
+
+Agora serves attachments from its own server, at `https://{host}/app-id/{app_id}/chatfiles/{file_uuid}`
+([message bodies](https://docs.agora.io/en/api-reference/api-ref/im/message-management#send-a-one-to-one-message)),
+with your app token and, for a file uploaded with restricted access, its `secret`. Download each attachment while you
+export, store it somewhere you control, and import that URL. `storeFile()` stands for your own storage upload, such as
+S3 or Google Cloud Storage. It returns the file's permanent URL; store each file under a fixed key, so running the
+import again replaces the file instead of adding a copy. A file Agora has deleted comes back as HTTP 404.
+
+Users can set any URL as their avatar, so `keepFile()` sends your app token only to a host in `AGORA_FILE_HOSTS` (your
+REST API host) and only for a file under your app's exact path. A redirect is followed without the token. A link anywhere else is kept
+as it is. If your older app uses `/{org}/{app}/chatfiles/{id}`, add your exact organization and app path to
+`AGORA_FILE_PATHS` after verifying it against your Agora configuration.
+
+```js
+// The hosts your app's files are on: your REST API host.
+const AGORA_FILE_HOSTS = new Set([AGORA_REST_HOST]);
+const AGORA_FILE_PATHS = new Set([`/app-id/${encodeURIComponent(AGORA_APP_ID)}/chatfiles/`]);
+const isAgoraFile = (u) => {
+  const slash = u.pathname.lastIndexOf('/');
+  return u.protocol === 'https:' && AGORA_FILE_HOSTS.has(u.host) && !u.username && !u.password
+    && u.pathname.length > slash + 1 && AGORA_FILE_PATHS.has(u.pathname.slice(0, slash + 1));
+};
+
+// Copies a file from Agora to your storage, or returns null if Agora no longer has it. A link to a file somewhere else
+// is kept as it is, and gets neither your app token nor the file's secret.
+async function keepFile(url, secret, key, name) {
+  const u = url && URL.canParse(url) ? new URL(url) : null;
+  if (!u || !isAgoraFile(u)) return { url };
+  let res = await fetch(u, {
+    redirect: 'manual', // a redirect is followed below, without the token
+    headers: { authorization: `Bearer ${AGORA_APP_TOKEN}`, accept: 'application/octet-stream', ...(secret ? { 'share-secret': secret } : {}) },
+  });
+  const location = res.status >= 300 && res.status < 400 && res.headers.get('location');
+  if (location) res = await fetch(new URL(location, u));
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`${key}: download ${res.status}`);
+  const buffer = Buffer.from(await res.arrayBuffer());
+  const mimeType = res.headers.get('content-type')?.split(';')[0] || 'application/octet-stream';
+  const stored = await storeFile(key, name, mimeType, buffer);
+  if (!stored) throw new Error(`Storage returned no permanent URL for ${key}`);
+  return { url: stored, mimeType, size: buffer.length, stored: true };
+}
+```
+
+### Convert messages
+
+Each message body in Agora's history becomes one CometChat message:
+
+- A one-to-one message (`chat_type` `chat`) goes to the other user; a group message (`groupchat`) goes to the group.
+- Text (`txt`) becomes a text message. Images, video, voice and files (`img`, `video`, `audio`, `file`) become media
+  messages with the file copied to your storage. Locations (`loc`), custom messages (`custom`), forwarded (combined)
+  messages (`combine`) and any other type become [custom messages](/sdk/javascript/send-message#custom-message) of
+  type `location`, `agora-custom`, `agora-combine` and `agora-other`, with the whole body in `customData`. The UI Kit
+  shows them only with a plugin, such as the one in [Step 1](#step-1-replace-the-ui-components).
+- A combined message's file is copied to your storage like an attachment, and the copy's URL replaces Agora's in
+  `customData` (without the `secret`). The forwarded messages inside are in Agora's own binary format, which only the
+  Agora SDK's `downloadAndParseCombineMessage()` reads, so the plugin shows the title. If Agora no longer has the file,
+  the message is left out and listed.
+- Command messages (`cmd`) are left out: they're instructions to the app, such as typing state, not messages users saw.
+- Left out and listed, with the reason: chat room messages, messages sent to a group ID that isn't in the group list
+  (a group that no longer exists, or a thread, if Agora's history gives a thread's ID there: Agora's docs don't say how
+  it records thread messages, so check one in your rehearsal), messages whose file Agora has
+  deleted, and messages over CometChat's size limits: 66,560 bytes of data or 5,120 bytes of text, as CometChat's
+  server measures them (`serverBytes()`).
+- The message's `ext` is kept in the CometChat message `metadata.agoraData`, next to Agora's message ID, so neither can
+  overwrite the other. When it would take the metadata to 5,120 bytes or more, its largest fields are left out, the
+  message is imported without them, and the list names them.
+- Each message gets a MUID made from a hash of its conversation and its Agora message ID, so two messages never share
+  one. The import stops, naming both, if they ever do.
+
+```js
+import { createHash } from 'node:crypto';
+const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+// A MUID is up to 100 characters. The conversation's SHA-256 (32 hex characters) and Agora's message ID keep it short
+// and unique. Agora's message IDs are strings: often digits, but Agora's docs show IDs such as "5I02W-XX-8278a". An ID
+// that is longer than 56 characters, or has characters other than letters, digits and "_", is replaced by its own
+// SHA-256, so it can't be mistaken for another message's ID plus the "-1" of a second body.
+const muidOf = (conversationId, id, suffix = '') => {
+  const part = /^[0-9a-z_]{1,56}$/i.test(String(id)) ? String(id) : `h${sha256(String(id)).slice(0, 48)}`;
+  return `ag-${sha256(conversationId).slice(0, 32)}-${part}${suffix}`;
+};
+
+const SYSTEM_UID = 'agora-system'; // owns groups whose owner is no longer a member
+// A Map, not an object, so a body type such as "constructor" can't match a built-in property.
+const MEDIA_TYPES = new Map([['img', 'image'], ['video', 'video'], ['audio', 'audio'], ['file', 'file']]);
+// The custom message type for every other body: the UI Kit plugin in Step 1 lists these four.
+const CUSTOM_TYPES = new Map([['loc', 'location'], ['custom', 'agora-custom'], ['combine', 'agora-combine']]);
+const DATA_LIMIT = 66560; // CometChat refuses message data of this many bytes or more, as its server measures them
+// With advanced moderation on, it also refuses text of 5,120 bytes or more. If your app doesn't use advanced
+// moderation, set this to false so long messages are kept.
+const ADVANCED_MODERATION = true;
+const TEXT_LIMIT = ADVANCED_MODERATION ? 5120 : Infinity;
+// Whether CometChat accepts a message's data, as its server measures it.
+const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata ?? {}) < 5120
+  && serverBytes(data.text ?? '') < TEXT_LIMIT;
+
+// `groupIds` holds the IDs of the groups being imported; `notImported` collects the messages left out, and why.
+async function toCometChatMessages(m, groupIds, notImported) {
+  let receiverType = 'user';
+  if (m.chat_type === 'groupchat' && groupIds.has(m.to)) receiverType = 'group';
+  else if (m.chat_type !== 'chat') {
+    const reason = m.chat_type === 'chatroom' ? 'chat room message' : 'sent in a thread or a group that no longer exists';
+    notImported.push({ id: m.msg_id, to: m.to, reason });
+    return [];
+  }
+  const base = {
+    sender: toCometChatId(m.from),
+    receiverType,
+    receiver: toCometChatId(m.to),
+    sentAt: Math.floor(m.timestamp / 1000), // seconds, not milliseconds
+  };
+  const metadata = fitMetadata(m.payload?.ext ?? {}, { agoraMsgId: m.msg_id });
+  if (metadata.agoraDataOmitted || metadata.omittedAttributeCount) {
+    notImported.push({ id: m.msg_id, to: m.to, reason: 'metadata over 5,120 bytes: fields left out', fields: metadata.agoraDataOmitted });
+  }
+  const conversationId = receiverType === 'group' ? m.to : JSON.stringify([m.from, m.to].sort());
+  const messages = [];
+  for (const [i, body] of (m.payload?.bodies ?? []).entries()) {
+    const muid = muidOf(conversationId, m.msg_id, i ? `-${i}` : '');
+    if (body.type === 'cmd') continue;
+    if (body.type === 'txt') {
+      if (body.msg?.trim()) messages.push({ ...base, muid, category: 'message', type: 'text', data: { text: body.msg, metadata } });
+    } else if (MEDIA_TYPES.has(body.type)) {
+      const name = body.filename || body.file_name || 'file';
+      const file = await keepFile(body.url, body.secret, `${m.msg_id}-${i}`, name);
+      if (!file) {
+        notImported.push({ id: m.msg_id, to: m.to, reason: 'Agora no longer has the file' });
+        continue;
+      }
+      const mimeType = file.mimeType || 'application/octet-stream';
+      const attachment = {
+        url: file.url,
+        name,
+        mimeType,
+        extension: name.includes('.') ? name.split('.').pop() : (mimeType.split('/')[1] ?? 'bin'),
+        size: String(file.size ?? body.file_length ?? 0),
+      };
+      messages.push({ ...base, muid, category: 'message', type: MEDIA_TYPES.get(body.type), data: { attachments: [attachment], metadata } });
+    } else {
+      const type = CUSTOM_TYPES.get(body.type) ?? 'agora-other';
+      let customData = body;
+      if (type === 'agora-combine') { // the forwarded messages are in a file on Agora's server
+        const file = await keepFile(body.url, body.secret, `${m.msg_id}-${i}`, body.filename || 'forwarded');
+        if (!file?.stored) {
+          notImported.push({ id: m.msg_id, to: m.to, reason: 'Forwarded transcript unavailable from configured Agora storage' });
+          continue;
+        }
+        const { secret, ...rest } = body;
+        customData = { ...rest, url: file.url };
+      }
+      messages.push({ ...base, muid, category: 'custom', type, data: { customData, metadata } });
+    }
+  }
+  const fit = messages.filter((x) => fits(x.data));
+  if (fit.length < messages.length) notImported.push({ id: m.msg_id, to: m.to, reason: "over CometChat's size limits" });
+  return fit;
+}
+```
+
+### Import into CometChat
+
+Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
+60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
+failed, so you can fix them and run the import again safely. Copy it from
+[Migrating from Socket.IO or Firebase](/fundamentals/migrating-from-socketio-firebase#step-1-import-users-rooms-and-members),
+along with the `cometchat()`, `fitName()`, `serverBytes()` and `fitMetadata()` helpers and your `db.chatIds` table from
+[Before you start](#replace-the-token-endpoint).
+
+If you started an import with an earlier version that kept numeric IDs such as `0` or `01` unchanged, the script checks
+for those earlier UIDs and GUIDs before destination writes, including IDs in the removal journal. If it finds one,
+use a fresh destination or reconcile the existing users, groups, ID claims and history before continuing.
+Pause other writers that create, replace or change groups in the destination during import. Run one importer at a time. Use a separate folder for each source app and destination CometChat App ID and region,
+including separate rehearsal and production folders. Keep `not-removed.json` with the app that created it.
+
+```js
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+
+// CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
+// app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
+const ARCHIVAL_MONTHS = 6;
+const MARGIN_MS = 60 * 60 * 1000; // an hour, because the boundary moves while a request is on its way
+// The oldest message time CometChat accepts right now, plus the margin. CometChat works it out in UTC.
+function oldestAccepted() {
+  if (ARCHIVAL_MONTHS === null) return 0;
+  const d = new Date();
+  d.setUTCMonth(d.getUTCMonth() - ARCHIVAL_MONTHS);
+  return d.getTime() + MARGIN_MS;
+}
+
+// Stops before anything is imported if two Agora IDs would become the same CometChat ID.
+function assertNoClashes(ids, reserved = []) {
+  const seen = new Map(reserved.map((id) => [id, '(reserved)']));
+  for (const id of ids) {
+    const converted = toCometChatId(id);
+    if (seen.has(converted)) throw new Error(`${id} and ${seen.get(converted)} both become ${converted}`);
+    seen.set(converted, id);
+  }
+}
+
+// Earlier copies kept numeric aliases such as 01 as literal UIDs and GUIDs. Do not resume into
+// an app with one of those records: creating a second identity would split its membership and history.
+async function checkEarlierNumericIds(kind, originals) {
+  for (const original of new Set(originals)) {
+    const old = String(original);
+    if (old.length > 100 || !/^-?\d+(?:e-?\d+)?$/.test(old) || toCometChatId(old) === old) continue;
+    const value = old === '0' ? '0,0' : encodeURIComponent(old); // a single zero disables the filter
+    const filter = kind === 'users' ? `uids=${value}&withDeactivated=true` : `guids=${value}`;
+    const found = await cometchat('GET', `/${kind}?${filter}&perPage=1`);
+    if (!Array.isArray(found) || found.length) {
+      throw new Error(`Previous numeric identity ${kind}/${old} could not be excluded. Reconcile its mapping or use a fresh destination before importing.`);
+    }
+  }
+}
+
+// Stops before anything is imported if a GUID this import uses already belongs to a CometChat group it didn't make.
+// A group from an earlier run of the import is fine: its metadata has the same `key`. `made`: [guid, source ID] pairs.
+async function assertGroupsAreOurs(made, key, requireAll = false) {
+  const source = new Map(made);
+  // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
+  // each of those goes in a different request.
+  const requests = [];
+  const seen = new Map(); // a number -> how many GUIDs so far read as it
+  for (const guid of source.keys()) {
+    const number = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/.test(guid) ? String(Number(guid)) : null;
+    const round = number === null ? 0 : (seen.get(number) ?? 0);
+    if (number !== null) seen.set(number, round + 1);
+    (requests[round] ??= []).push(guid);
+  }
+  for (const guids of requests) {
+    for (let i = 0; i < guids.length; i += 100) {
+      const batch = guids.slice(i, i + 100);
+      // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
+      const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
+      const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      if (requireAll) {
+        const returned = new Set(found.map((g) => g.guid));
+        for (const guid of batch) if (!returned.has(guid)) throw new Error(`Group ${guid} is missing after import`);
+      }
+      const foreign = found.filter((g) => g.metadata?.[key] !== source.get(g.guid)).map((g) => g.guid);
+      if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
+    }
+  }
+}
+
+// A public group that anyone can join without approval becomes a public group, which anyone can find and join. Every
+// other group, including a public group that needs approval to join, becomes a private group: only members can read it.
+const typeOf = (g) => (g.public === true && g.membersonly === false ? 'public' : 'private');
+
+// The owner keeps the group while still a member; otherwise the system user owns it. The owner gets admin rights in
+// CometChat, so no one else is made the owner.
+const ownerOf = (g) => (g.members.includes(g.owner) ? toCometChatId(g.owner) : SYSTEM_UID);
+
+// One-to-one messages are grouped by the pair of users, group messages by group.
+const conversationOf = (m) => (m.chat_type === 'chat' ? [m.from, m.to].sort().join(' ') : `${m.chat_type}:${m.to}`);
+
+// Importing a message from someone who isn't in the group adds them to it. This removes them again: every sender
+// who isn't in `keep`. It tries every one and returns the removals that failed.
+async function removeFormerMembers(guid, keep, senders) {
+  const failed = [];
+  for (const uid of new Set(senders)) {
+    if (keep.has(uid)) continue;
+    try {
+      await cometchat('DELETE', `/groups/${guid}/members/${uid}`);
+    } catch (err) {
+      // Already removed, or deactivated, on an earlier run.
+      if (err.code !== 'ERR_NOT_A_MEMBER' && err.code !== 'ERR_UID_NOT_FOUND' && err.code !== 'ERR_GUID_NOT_FOUND') failed.push({ guid, uid, error: err.message });
+    }
+  }
+  return failed;
+}
+
+const journalScope = { provider: 'agora', appId: COMETCHAT_APP_ID, region: COMETCHAT_REGION };
+function loadRemovalJournal() {
+  if (!journalScope.appId || !journalScope.region) throw new Error('Set the destination CometChat App ID and region before importing');
+  if (!existsSync('not-removed.json')) return [];
+  const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
+  if (Array.isArray(journal) && journal.length === 0) return []; // empty legacy journal
+  if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
+      journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
+    throw new Error('Verify the provider, CometChat App ID and region of not-removed.json. Use a separate folder for each destination.');
+  }
+  const sources = new Map();
+  for (const row of journal.entries) {
+    if (![row?.guid, row?.source, row?.uid].every((id) => typeof id === 'string' && id.length)) {
+      throw new Error('Verify every saved guid, original source group ID and uid in not-removed.json before retrying');
+    }
+    if (sources.has(row.guid) && sources.get(row.guid) !== row.source) {
+      throw new Error(`Verify the conflicting source groups for ${row.guid} in not-removed.json before retrying`);
+    }
+    sources.set(row.guid, row.source);
+  }
+  return journal.entries;
+}
+const savedRemovals = loadRemovalJournal();
+
+if (process.argv.includes('--archive-freeze')) {
+  await archiveAtFreeze();
+  process.exit(0); // snapshot only; no destination writes
+}
+const frozenHistory = process.argv.includes('--final') ? await listMessages() : null;
+const agoraUsers = await listUsers();
+for (const u of agoraUsers) u.blocked = await listBlocked(u.username);
+const groups = await listGroups();
+for (const g of groups) Object.assign(g, await listMembers(g.id));
+const groupIds = new Set(groups.map((g) => g.id));
+const conversations = new Map();
+for (const m of frozenHistory ?? await listMessages()) {
+  if (!conversations.has(conversationOf(m))) conversations.set(conversationOf(m), []);
+  conversations.get(conversationOf(m)).push(m);
+}
+
+// Every member and sender needs a user, including users deleted from Agora, who are no longer in the user list.
+const users = new Map(agoraUsers.map((u) => [u.username, u]));
+const imported = (m) => m.chat_type === 'chat' || (m.chat_type === 'groupchat' && groupIds.has(m.to));
+for (const g of groups) {
+  for (const id of [...g.members, ...g.banned]) if (!users.has(id)) users.set(id, { username: id, deleted: true });
+}
+for (const m of [...conversations.values()].flat().filter(imported)) {
+  for (const id of m.chat_type === 'chat' ? [m.from, m.to] : [m.from]) if (!users.has(id)) users.set(id, { username: id, deleted: true });
+}
+assertNoClashes([...users.keys()], [SYSTEM_UID]);
+assertNoClashes([...groupIds]);
+await checkEarlierNumericIds('users', [...users.keys(), ...savedRemovals.map((row) => row.uid)]);
+await checkEarlierNumericIds('groups', [...groups.map((g) => g.id), ...savedRemovals.map((row) => row.guid)]);
+const expectedGroups = groups.map((g) => [toCometChatId(g.id), g.id]);
+await assertGroupsAreOurs(expectedGroups, 'agoraGroupId');
+
+// Claim every uid in your table (see Before you start), so the token route never hands it to someone else. The system
+// user is saved as '(system user)', so the route refuses it. An empty Agora user ID is an account that didn't come
+// from Agora.
+for (const [uid, agoraUsername] of [[SYSTEM_UID, '(system user)'], ...[...users.keys()].map((id) => [toCometChatId(id), id])]) {
+  const owner = await db.chatIds.claim(uid, agoraUsername);
+  if (owner !== agoraUsername) throw new Error(`${uid} already belongs to Agora user "${owner}"`);
+}
+
+const userEntries = [{ uid: SYSTEM_UID, name: 'System' }];
+for (const u of users.values()) {
+  const uid = toCometChatId(u.username);
+  const avatar = await keepFile(u.attributes?.avatarurl, undefined, `avatars/${uid}`, 'avatar');
+  const name = u.attributes?.nickname || u.nickname || u.username;
+  userEntries.push({
+    uid,
+    name: fitName(name),
+    metadata: fitMetadata({}, { agoraUsername: u.username, fullName: fitName(name) !== name ? name : undefined }),
+    avatar: avatar?.url || undefined,
+    createdAt: u.created ? Math.floor(u.created / 1000) : undefined,
+  });
+}
+await importAll('users', userEntries, (u) => u.uid);
+
+const groupEntries = [];
+for (const g of groups) {
+  const guid = toCometChatId(g.id);
+  const name = g.name || g.id;
+  const agoraData = { ...(g.description && { description: g.description }), ...(g.custom && { custom: g.custom }) };
+  groupEntries.push({
+    guid,
+    name: fitName(name),
+    metadata: fitMetadata(agoraData, { agoraGroupId: g.id, fullName: fitName(name) !== name ? name : undefined }),
+    icon: (await keepFile(g.avatar, undefined, `groups/${guid}`, 'avatar'))?.url || undefined,
+    type: typeOf(g),
+    owner: ownerOf(g),
+    createdAt: g.created ? Math.floor(g.created / 1000) : undefined,
+  });
+}
+await importAll('groups', groupEntries, (g) => g.guid);
+// A concurrent create can return ERR_GUID_ALREADY_EXISTS after the first check. Verify the stored groups before dependent writes.
+await assertGroupsAreOurs(expectedGroups, 'agoraGroupId', true);
+
+for (const g of groups) {
+  const guid = toCometChatId(g.id);
+  const owner = ownerOf(g);
+  const member = (uid, fields) => ({ memberId: `${guid}_member_${uid}`, guid, uid, ...fields });
+  const entries = g.members
+    .filter((id) => toCometChatId(id) !== owner) // the group import already made the owner an admin
+    .map((id) => member(toCometChatId(id), { scope: g.admins.includes(id) ? 'admin' : 'participant' }));
+  for (const id of g.banned) entries.push(member(toCometChatId(id), { scope: 'participant', isBanned: true }));
+  await importAll('members', entries, (e) => e.memberId);
+}
+
+const notImported = []; // messages left out on purpose, and why
+const keepMembers = (group) => new Set([ownerOf(group), ...group.members.map(toCometChatId), ...group.banned.map(toCometChatId)]);
+// Each saved removal keeps the original provider group ID. Only retry it for that same group.
+const toRetry = new Map(); // CometChat GUID -> saved entries
+for (const row of savedRemovals) {
+  if (!toRetry.has(row.guid)) toRetry.set(row.guid, []);
+  toRetry.get(row.guid).push(row);
+}
+const notRemoved = [];
+function saveNotRemoved() {
+  const pending = [...notRemoved, ...[...toRetry.values()].flat()];
+  writeFileSync('not-removed.json.tmp', JSON.stringify({ ...journalScope, entries: pending }, null, 2));
+  renameSync('not-removed.json.tmp', 'not-removed.json');
+}
+async function removeAndSave(guid, source, keep, senders) {
+  const candidates = new Set(senders);
+  for (const row of toRetry.get(guid) ?? []) {
+    if (typeof source === 'string' && source.length && row.source === source) candidates.add(row.uid);
+    else console.log('Skipped saved removal: group ownership could not be verified', row);
+  }
+  const failed = await removeFormerMembers(guid, keep, candidates);
+  for (const f of failed) notRemoved.push({ ...f, source });
+  toRetry.delete(guid);
+  saveNotRemoved();
+}
+const tooOld = [];      // messages older than the archival period and its margin, per conversation
+let nearCutoff = 0;     // messages within MARGIN_MS of the limit, left out to be safe (not counted in tooOld)
+const muids = new Map(); // MUID -> the Agora message it was made from
+for (const [key, list] of conversations) {
+  const since = oldestAccepted(); // per conversation: messages near the cutoff become too old during a long import
+  const old = list.filter((m) => m.timestamp < since && imported(m) && m.payload?.bodies?.some((b) => b.type !== 'cmd'));
+  const near = old.filter((m) => m.timestamp >= since - MARGIN_MS).length;
+  const older = old.length - near;
+  if (older) tooOld.push({ conversation: key, messages: older });
+  nearCutoff += near;
+  const messages = [];
+  for (const m of list.filter((x) => x.timestamp >= since)) messages.push(...await toCometChatMessages(m, groupIds, notImported));
+  for (const x of messages) { // two Agora messages with one MUID would import as one: stop instead
+    const source = `${key} ${x.data.metadata.agoraMsgId}`;
+    const other = muids.get(x.muid.toLowerCase());
+    if (other) throw new Error(`${other} and ${source} both get the MUID ${x.muid}`);
+    muids.set(x.muid.toLowerCase(), source);
+  }
+  try {
+    await importAll('messages', messages, (x) => x.muid);
+  } finally {
+    // A partially successful batch can already have added senders as group members.
+    const group = groups.find((g) => list[0].chat_type === 'groupchat' && g.id === list[0].to);
+    if (group) await removeAndSave(toCometChatId(group.id), group.id, keepMembers(group), messages.map((x) => x.sender));
+  }
+}
+
+// A saved group might have no messages this time, or it might have been deleted or replaced.
+// Verify the destination's ownership marker and preserve current source members, including those who rejoined.
+const currentGroups = new Map(groups.map((g) => [toCometChatId(g.id), g]));
+for (const [guid, rows] of toRetry) {
+  const destination = await cometchat('GET', `/groups/${encodeURIComponent(guid)}`).catch((err) => {
+    if (err.code === 'ERR_GUID_NOT_FOUND') return null;
+    throw err;
+  });
+  const source = destination?.metadata?.agoraGroupId;
+  const current = currentGroups.get(guid);
+  if (typeof source === 'string' && source.length && (!current || current.id === source)) {
+    await removeAndSave(guid, source, current ? keepMembers(current) : new Set(), []);
+  } else {
+    console.log('Skipped saved removals: group deleted or ownership unverified', rows);
+    toRetry.delete(guid);
+    saveNotRemoved();
+  }
+}
+
+// Personal blocklists: each user blocks the same users in CometChat (which also hides the conversation with a blocked
+// user from the user who blocked them). A blocked user deleted from Agora has no CometChat user, so it's listed.
+const notBlocked = [];
+for (const u of agoraUsers) {
+  const blocked = u.blocked.filter((id) => users.has(id));
+  notBlocked.push(...u.blocked.filter((id) => !users.has(id)).map((id) => ({ user: u.username, blocked: id })));
+  if (!blocked.length) continue;
+  const uid = toCometChatId(u.username);
+  const result = await cometchat('POST', `/users/${uid}/blockedusers`, { blockedUids: blocked.map(toCometChatId) });
+  const failed = blocked.filter((id) => result?.[toCometChatId(id)]?.success !== true);
+  if (failed.length) throw new Error(`${uid} couldn't block ${failed.join(', ')}: ${JSON.stringify(result)}`);
+}
+
+// Users banned from the app (activated: false) and users deleted from Agora are deactivated in CometChat.
+const inactive = [...users.values()].filter((u) => u.activated === false || u.deleted).map((u) => toCometChatId(u.username));
+if (inactive.length) await cometchat('DELETE', '/users', { uidsToDeactivate: inactive });
+
+const tooOldCount = tooOld.reduce((sum, c) => sum + c.messages, 0);
+console.log(`${tooOldCount} messages older than your app's archival period were left out`, tooOld);
+if (nearCutoff > 0) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
+console.log(`${notImported.length} messages, or parts of them, were left out on purpose`, notImported);
+const muted = groups.flatMap((g) => g.muted.map((m) => ({ group: g.id, user: m.user, expire: m.expire })));
+if (muted.length) console.log(`${muted.length} muted members were imported as ordinary members, who can post`, muted);
+if (notBlocked.length) console.log(`${notBlocked.length} blocks of users deleted from Agora weren't copied`, notBlocked);
+if (notRemoved.length) {
+  console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
+  throw new Error('Some former members are still in their groups: run the import again to remove them');
+}
+```
+
+Things to know about the import:
+
+- **History is limited by Agora.** Only the messages Agora still keeps can be exported (see
+  [How much history you can bring](#how-much-history-you-can-bring)), and only attachments Agora hasn't deleted yet.
+  Messages whose file is gone are listed in `notImported`.
+- **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
+  once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
+  Banned and deleted Agora users count too, because their old messages need a sender, and deactivating users in
+  CometChat doesn't free room.
+- **Messages older than your app's archival period are rejected.** The period is 6 months by default; CometChat can
+  change it for your app, so set `ARCHIVAL_MONTHS` to match (or to `null` if your app keeps all history). The import
+  counts the messages it left out for this, per conversation and in total. CometChat counts the months in UTC, and the
+  limit moves while a request is on its way, so it leaves out messages within an hour of the limit too, to be safe, and
+  says how many. This matters only if Agora extended your export window past 6 months: by default it's 3 days.
+- **Roles.** The group owner stays the owner while still a member, and gets admin rights in CometChat; otherwise the
+  system user `agora-system` owns the group. Agora group admins become CometChat admins. A CometChat admin can also
+  change other members' scope; if that's more than your admins should do, use `'moderator'` instead. Users on a group's
+  blocklist become banned members.
+- **Muted members can post.** In Agora a muted member can't send messages in the group
+  ([mute list](https://docs.agora.io/en/api-reference/api-ref/im/chat-group-management/manage-group-mutelist)).
+  CometChat has no per-member mute, so they're imported as ordinary members, and the import lists them with the time
+  their mute ends (`expire`, in milliseconds). Ban them instead if they must not post.
+- **Personal blocklists** are copied: each user blocks the same users in CometChat, with the
+  [Block users](/rest-api/blocked-users/block-user) API, after the messages are imported. Agora returns a user's 500
+  most recent blocks, and the import says which users have that many.
+- **Public groups.** Only a public Agora group that anyone can join without approval becomes a public CometChat group.
+  A public group that needs approval to join becomes private: CometChat has no join requests, so add new members
+  yourself, or with the [Add members](/rest-api/group-members/add-members) API from your own approval flow.
+- **Former members stay out.** Importing a message from someone who has left a group adds them to the group, so the
+  import removes them again afterwards. If a removal fails, the import still tries the others, lists the failures at
+  the end and stops with an error. Run it again from the same folder. The import saves failures in `not-removed.json`
+  and retries them even after their messages leave the export. A journal for a different provider, App ID or region
+  stops the import and stays intact. An older nonempty array also stops the import. Back it up and verify its original
+  provider, destination App ID and region from your migration records. Check each destination group’s ownership
+  metadata against the original Agora group ID and confirm the saved UID against its current source membership
+  before wrapping the entries as `{ "provider": "agora", "appId": "...", "region": "...", "entries": [...] }`.
+  Keep each `guid` and `uid` and set `source` to the verified original group ID. If ownership cannot be established,
+  retain the old file for investigation and use a separate folder for the new import. A member who rejoined keeps access to the group and its history.
+- **Chat rooms and threads** aren't imported. Chat rooms have no lasting member list; to keep one, create a public group
+  for it and import its messages the same way. A message sent to a group ID that isn't in the group list is listed in
+  `notImported` with that ID. Agora's docs don't say how its history records a thread message, so check one in your
+  rehearsal.
+- **Edited and recalled messages.** Agora says a recalled message is removed from its history. Agora's docs don't say
+  whether a history file has the original or the edited text of a message edited later, so check an edited message in
+  your rehearsal.
+- **Read state and mentions.** The import API takes `deliveredAt`, `readAt` and `mentionedUserDetails` for a message,
+  but Agora's history has no delivery or read times, so the sample leaves them out rather than invent them. A mention
+  needs the text to name the user as `<@uid:UID>`, so convert any mention data your app kept in the message's `ext`
+  (it's in `metadata.agoraData`). Reactions and pinned messages aren't in Agora's history. See
+  [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
+- **Long names.** CometChat names are up to 100 characters. A longer user or group name is cut, and the full name is
+  kept in `metadata.fullName` if the metadata stays under 5,120 bytes as CometChat's server measures it (an emoji takes
+  12 bytes); otherwise it's left out and `metadata.fullNameOmitted` is set.
+- **Group description and custom data** are kept in the group's `metadata.agoraData`. If they'd take the metadata to
+  5,120 bytes or more, the larger is left out and named in `metadata.agoraDataOmitted`.
+- **Disabled groups** (banned in Agora) become ordinary groups that members can post in. Leave them out of the import
+  if no one should post in them.
+- **Large apps.** The export keeps every message in memory. For a very large app, import each day's messages as soon
+  as you've read them.
+
+## Step 4: Switch over
+
+Rehearse the import in a separate CometChat app. At cutover, stop source sends and edits and immediately run
+`node migrate.mjs --archive-freeze` in a private production folder separate from the rehearsal. It saves the completed, oldest hours inside
+the verified export window in `agora-freeze-hours/` before they expire. Keep that directory and its progress file
+`agora-freeze.json` together in private storage. Both phases resume from the first unfinished hour using the original
+freeze time. If an unfinished hour has expired, recover it from your independent archive and reconcile the gap before importing. Copy any files close to your attachment retention limit to private storage before the wait as well.
+Once the final frozen hour has **ended and had another 24 hours to settle**, run `node migrate.mjs --final` from
+the same folder. Run this phase promptly, while the remaining hours are still inside your entitlement. It combines
+the snapshot with every remaining hour through freeze, checks for provider errors and deduplicates by message ID.
+The completed hours are saved before user and group export so subsequent import retries can reuse them.
+Reconcile the oldest and newest expected message IDs and counts against your source records. Resolve newly writable
+muted memberships before release and require users to update. Rerunning into an existing app does not apply later
+edits, recalls or membership changes.
+
+If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new Agora
+message to CometChat (with Agora's message webhook), and each CometChat message back to Agora. The
+[Socket.IO and Firebase guide](/fundamentals/migrating-from-socketio-firebase#step-2-mirror-new-messages-both-ways)
+shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
+
+Once everyone has moved, remove the Agora webhooks, the user-token endpoint and the App Certificate from your server.
+
+## Limits to plan for
+
+| Limit | Value |
+| --- | --- |
+| Agora message history | 7 days (Free), 90 days (Starter), 180 days (Pro), as agreed (Enterprise) |
+| Agora history export | The past 3 days by default, unless Agora support extends it; files can take up to 24 hours |
+| Agora attachments | 7 days by default |
+| Agora history requests | One hour per request, 10 requests per minute |
+| Agora app token | Valid for up to 24 hours |
+| Data Import API | 50 entries per request, 60 requests per minute |
+| Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
+| Imported messages | Within your app's archival period (6 months by default) |
+| User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
+| Names and metadata | Names up to 100 characters; metadata under 5,120 bytes and message data under 66,560 bytes, as CometChat's server measures them; text under 5,120 bytes with advanced moderation |
+
+See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit.
+
+## Related
+
+- [Data Import and Migration](/fundamentals/data-import-and-migration)
+- [Webhooks](/fundamentals/webhooks)
+- [Properties and constraints](/articles/properties-and-constraints)
