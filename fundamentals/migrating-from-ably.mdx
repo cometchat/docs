@@ -1,0 +1,889 @@
+---
+title: "Migrating from Ably Chat"
+sidebarTitle: "From Ably"
+description: "Move a chat app built on Ably Chat to CometChat: map Ably concepts to CometChat, replace the Ably Chat UI Kit with CometChat UI Kit components, replace the token endpoint and SDK calls, and import your users, rooms and messages."
+canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-ably"
+---
+
+This guide covers moving an in-app chat built on Ably Chat to CometChat:
+
+- how Ably Chat concepts map to CometChat
+- how to replace Ably's UI components, the token endpoint and the SDK calls
+- how to bring your users, rooms and messages across
+
+The examples use React and JavaScript, with the Ably Chat SDK 2 (`@ably/chat`), the Ably Pub/Sub SDKs it runs on
+(`@ably/pubsub-device` in the app, `@ably/pubsub-server` on your server) and the Ably Chat UI Kit
+(`@ably/chat-react-ui-kit`) on the Ably side, and the [React UI Kit](/ui-kit/react/overview) and
+[JavaScript SDK](/sdk/javascript/overview) on the CometChat side. The same steps apply on every platform.
+
+## How Ably Chat maps to CometChat
+
+| Ably Chat | CometChat |
+| --- | --- |
+| API key (on your server), token auth (`authUrl` or `authCallback` in the app) | App ID and Region (in the app), REST API key (on your server) |
+| `createClient()` and `createChatClient()` | `CometChat.init()`, then `CometChat.login(authToken)` |
+| Token request (`createTokenRequest()` on your server) | [Auth token](/rest-api/auth-tokens/create) (`POST /v3/users/{uid}/auth_tokens`) |
+| `clientId` | User `uid` |
+| Your own user records (names, avatars) | User (`uid`, `name`, `avatar`, `metadata`) |
+| A room your app uses for two people | A one-to-one conversation between two users (no group) |
+| Other rooms | Private group (or public group) |
+| Room access through token capabilities | Group membership |
+| `room.messages.send()` | `CometChat.sendMessage()` |
+| Message `metadata` and `headers` | Message `metadata` (`ablyMetadata`, `ablyHeaders`) |
+| `room.messages.history()` | `MessagesRequestBuilder` |
+| `room.messages.subscribe()` | `MessageListener` |
+| Message reactions | [Reactions](/sdk/javascript/reactions) |
+| Typing, presence and occupancy | [Typing indicators](/sdk/javascript/typing-indicators), [user presence](/sdk/javascript/user-presence) |
+| Integration rules (webhooks) on chat rooms | [CometChat webhooks](/fundamentals/webhooks) |
+| Ably Chat UI Kit (`@ably/chat-react-ui-kit`) and screens built on the `@ably/chat/react` hooks | [CometChat UI Kit](/ui-kit/react/overview) components: see [Step 1](#step-1-replace-the-ui-components) |
+
+### Convert IDs first
+
+A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
+[lowercased automatically](/articles/properties-and-constraints). Ably client IDs and room names can contain almost any
+character, such as `.`, `@` and `:`. Convert every Ably ID with one function, and use that same function in the app, on
+the server and in the import, so the same Ably ID always becomes the same CometChat ID:
+
+```js title="chat-ids.js"
+export function toCometChatId(id) {
+  const raw = String(id);
+  let out = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
+  // app_system is CometChat's own user, so it is treated as changed.
+  if (out !== raw || out.length > 100 || out === 'app_system') {
+    let h = 0;
+    for (const c of raw) h = (Math.imul(31, h) + c.codePointAt(0)) >>> 0;
+    out = `${out.slice(0, 90)}_${h.toString(36)}`;
+  }
+  return out;
+}
+```
+
+An ID that is already valid comes back unchanged, except `app_system`, which CometChat keeps for itself. Keep this function exactly the same on every platform you port it
+to.
+
+## Before you start
+
+Create a CometChat app and note its **App ID**, **Region** and a **REST API key** (Dashboard → Credentials). The REST
+API key has full access to your app: keep it on your server and never ship it in an app.
+
+### Replace the token endpoint
+
+Your server created Ably token requests with your API key, and the app fetched them through `authUrl` or
+`authCallback`. Replace that endpoint with one that creates the CometChat user on first login and returns a CometChat
+auth token. It uses the CometChat REST API key, which must stay on your server.
+
+```js
+const COMETCHAT_API = `https://${COMETCHAT_APP_ID}.api-${COMETCHAT_REGION}.cometchat.io/v3`;
+
+async function cometchat(method, path, body) {
+  const res = await fetch(`${COMETCHAT_API}${path}`, {
+    method,
+    headers: { apikey: COMETCHAT_REST_API_KEY, 'content-type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status}`), { code: json.error?.code });
+  return json.data;
+}
+
+// CometChat names are up to 100 characters: cut a longer one by character, so an emoji isn't cut in half.
+const fitName = (name) => Array.from(name).slice(0, 100).join('');
+
+// The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
+// \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.2233720368547758e+18).
+// PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
+const serverBytes = (value) => {
+  let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
+  const json = JSON.stringify(value, (k, v) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const keys = Object.keys(v); // an object keyed "0", "1", ... in order reaches the server as a list: [...]
+      return keys.every((key, i) => key === String(i)) ? Object.values(v) : v;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) || (Number.isInteger(v) && Math.abs(v) < 2 ** 63)) return v;
+    const [digits, exponent] = v.toExponential().split('e');
+    if (Number(exponent) >= -4 && Number(exponent) <= 16) return v; // PHP writes these as JavaScript does
+    quoted += 1;
+    return `${digits.includes('.') ? digits : `${digits}.0`}e${exponent}`; // as PHP writes it
+  });
+  return json.replace(/[\u0080-\uffff]/g, '\\uXXXX').replace(/\//g, '\\/').length - 2 * quoted;
+};
+const METADATA_LIMIT = 5120; // CometChat refuses user, group and message metadata of this many bytes or more
+
+// A user's, group's or message's metadata: your own `fields`, and the fields copied from the Ably message's metadata
+// under `ablyMetadata`, so neither can overwrite the other. If it's too big, the largest copied fields are left out,
+// and the full name or the message's headers too if they can't fit even without them (the larger first). The
+// left-out names are listed in `ablyMetadataOmitted`, as many as fit, with the number left out in
+// `omittedMetadataCount` when the list is cut.
+function fitMetadata(fields, copied = {}) {
+  const own = { ...fields };
+  const kept = { ...copied };
+  const omitted = [];
+  let listed = 0; // how many left-out names are listed
+  const metadata = () => ({
+    ...own,
+    ablyMetadata: Object.keys(kept).length ? kept : undefined,
+    ablyMetadataOmitted: listed ? omitted.slice(0, listed) : undefined,
+    omittedMetadataCount: omitted.length > listed ? omitted.length : undefined,
+  });
+  if (serverBytes(metadata()) < METADATA_LIMIT) return metadata(); // it all fits: nothing to work out
+  const n = Object.keys(kept).length;
+  // If these don't both fit, the larger is left out first.
+  const optional = [['fullName', 'fullNameOmitted'], ['ablyHeaders', 'ablyHeadersOmitted']]
+    .sort(([a], [b]) => serverBytes(own[b] ?? null) - serverBytes(own[a] ?? null));
+  for (const [key, flag] of optional) {
+    if (own[key] !== undefined && serverBytes({ ...own, omittedMetadataCount: n || undefined }) >= METADATA_LIMIT) {
+      delete own[key];
+      own[flag] = true;
+    }
+  }
+  // The size each field adds, measured as [key, value]: {"0": …} alone would be measured as a list
+  const size = Object.fromEntries(Object.keys(kept).map((key) => [key, serverBytes([key, kept[key]])]));
+  const largestFirst = Object.keys(kept).sort((a, b) => size[b] - size[a]); // worked out once
+  while (serverBytes(metadata()) >= METADATA_LIMIT && largestFirst.length) {
+    const largest = largestFirst.shift();
+    omitted.push(largest);
+    delete kept[largest];
+  }
+  listed = omitted.length; // the whole list, which needs no count, if it fits
+  if (serverBytes(metadata()) >= METADATA_LIMIT) {
+    listed = 0;
+    while (listed < omitted.length - 1) {
+      listed += 1;
+      if (serverBytes(metadata()) >= METADATA_LIMIT) { listed -= 1; break; }
+    }
+  }
+  return metadata();
+}
+
+// A user's or group's name and metadata. A name that was cut is kept whole in metadata.fullName if it fits; otherwise
+// metadata.fullNameOmitted is set. Metadata that can't fit stops the import, so CometChat never refuses the row.
+function named(name, ids) {
+  const fullName = fitName(name) !== name ? name : undefined;
+  const metadata = fitMetadata({ ...ids, fullName });
+  if (serverBytes(metadata) >= METADATA_LIMIT) throw new Error(`Metadata too big for CometChat: ${JSON.stringify(ids)}`);
+  return { name: fitName(name), metadata };
+}
+
+// Replaces the endpoint that returned an Ably token request
+app.post('/chat-token', requireSession, async (req, res) => {
+  const ablyClientId = req.user.id;              // the clientId you put in the Ably token
+  const uid = toCometChatId(ablyClientId);
+  // Your table: CometChat uid -> the Ably client ID it was made from. Only your server writes it.
+  const owner = await db.chatIds.claim(uid, ablyClientId); // saves the pair if uid is new, returns the saved client ID
+  if (owner !== ablyClientId) return res.status(409).json({ error: 'chat account conflict' });
+  // The app says which CometChat user its SDK is still logged in as. Make a token only if it needs one: each user keeps
+  // only their 100 newest tokens, and older ones stop working, so a token made at every start would end that login.
+  if (req.query.loggedInAs === uid) return res.json({ uid });
+  try {
+    await cometchat('POST', '/users', { uid, ...named(req.user.name || ablyClientId, { ablyClientId }) });
+  } catch (err) {
+    if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
+  }
+  const { authToken } = await cometchat('POST', `/users/${uid}/auth_tokens`, {});
+  res.json({ authToken, uid }); // the app checks uid against the login the SDK kept
+});
+```
+
+`db.chatIds` stands for a table in your own database. Two Ably client IDs can become the same CometChat ID (for
+example `Ana.Lee` and `ana_lee_…`), so the route only hands out a token for the CometChat user that was made from this
+client ID. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from the
+app. `claim()` must be atomic: insert the pair only if the uid is new (for example with
+`INSERT … ON CONFLICT DO NOTHING`), then return the client ID saved for that uid. The import below claims every user it
+imports. If your CometChat app already has users that didn't come from Ably, save their uids in the table first with an
+empty client ID (no Ably client has one), so the route refuses them.
+
+The capabilities in your Ably tokens decided which rooms a user could use. In CometChat, a user can read and post in a
+private group only while they're a member, and the import below adds the members. A CometChat auth token stays valid
+until you revoke it or the user has 100 newer ones (CometChat keeps only the 100 most recent active), so the app no longer needs to renew tokens.
+
+## Step 1: Replace the UI components
+
+If your app uses the Ably Chat UI Kit (`@ably/chat-react-ui-kit`, still before version 1.0), replace it with these
+[React UI Kit](/ui-kit/react/overview) components. If you built your own screens on the `@ably/chat/react` hooks
+(`useMessages`, `useTyping`, `usePresence` and the others), you can replace those screens with the same components,
+or keep them and replace the calls in [Step 2](#step-2-replace-the-sdk-calls).
+
+| Ably Chat UI Kit | CometChat UI Kit |
+| --- | --- |
+| `ChatClientProvider` (from `@ably/chat/react`) | `CometChatProvider`, after `CometChatUIKit.init()` and login |
+| `App` (a sidebar and a chat window) | `CometChatConversations` beside the message components, as below |
+| `Sidebar`, `RoomList` and `RoomListItem` | `CometChatConversations` |
+| `ChatRoomProvider` and `ChatWindow` | The `user` or `group` you pass to the message components |
+| `ChatWindowHeader` and `RoomInfo` | `CometChatMessageHeader` |
+| `ChatMessageList` and `ChatMessage` | `CometChatMessageList` |
+| `ChatWindowFooter` and `MessageInput` | `CometChatMessageComposer` |
+| `MessageReactions` and `EmojiPicker` | Reactions in `CometChatMessageList` |
+| `TypingIndicators` | Shown in `CometChatMessageHeader` and `CometChatConversations` |
+| `PresenceList`, `PresenceIndicators`, `PresenceCount` and `ParticipantList` | `CometChatGroupMembers` for a group, and the online status that `CometChatConversations`, `CometChatMessageHeader` and `CometChatUsers` show. That status says whether someone is online anywhere in your app; Ably presence counted who had this room open, which CometChat doesn't track. If you need that count, keep it yourself |
+| `CreateRoomModal` | No component: create the group on your server or with `CometChat.createGroup()` |
+| `ChatSettingsProvider` (which message actions are allowed) | `CometChatMessageList` props such as `hideEditMessageOption`, `hideDeleteMessageOption` and `hideReactionOption` |
+| `ThemeProvider` | [UI Kit theming](/ui-kit/react/theming) |
+| `AvatarProvider` and `AvatarEditor` | The user's `avatar`, which the components show. There is no avatar editor |
+| `RoomReaction`, `EmojiBurst` and `EmojiWheel` | No equivalent |
+
+The UI Kit needs the CometChat SDK to be initialised and logged in before it renders. Do that once, at startup, with
+the auth token from your `/chat-token` route:
+
+```tsx title="src/main.tsx"
+import { createRoot } from 'react-dom/client';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatUIKit, UIKitSettingsBuilder } from '@cometchat/chat-uikit-react';
+import App from './App';
+
+const settings = new UIKitSettingsBuilder()
+  .setAppId(COMETCHAT_APP_ID)
+  .setRegion(COMETCHAT_REGION)
+  .subscribePresenceForAllUsers()
+  .build();
+
+CometChatUIKit.init(settings)
+  .then(async () => {
+    // The SDK keeps its login in the browser, so it can belong to someone who used this browser before. Your server
+    // says which CometChat user goes with the person signed in now: if it's someone else, log in again.
+    const user = await CometChat.getLoggedinUser();
+    const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(user?.getUid() ?? '')}`, { method: 'POST' });
+    const { authToken, uid } = res.ok ? await res.json() : {};
+    if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+    if (user?.getUid() !== uid) {
+      if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+      if (user) await CometChatUIKit.logout();
+      await CometChatUIKit.loginWithAuthToken(authToken);
+    }
+    createRoot(document.getElementById('root')!).render(<App />);
+  });
+```
+
+When someone signs out of your app, call `CometChatUIKit.logout()` too.
+
+Then replace the Ably providers and `App` with the conversation list and the message view:
+
+<CodeGroup>
+```tsx Ably Chat UI Kit
+import { createClient } from '@ably/pubsub-device';
+import { createChatClient } from '@ably/chat';
+import { ChatClientProvider } from '@ably/chat/react';
+import { App, ThemeProvider, AvatarProvider, ChatSettingsProvider } from '@ably/chat-react-ui-kit';
+import '@ably/chat-react-ui-kit/dist/style.css';
+
+const chatClient = createChatClient(createClient({ authUrl: '/ably-token' }));
+
+export function ChatScreen({ roomNames }: { roomNames: string[] }) {
+  return (
+    <ThemeProvider options={{ persist: true, defaultTheme: 'light' }}>
+      <AvatarProvider>
+        <ChatSettingsProvider>
+          <ChatClientProvider client={chatClient}>
+            <App initialRoomNames={roomNames} />
+          </ChatClientProvider>
+        </ChatSettingsProvider>
+      </AvatarProvider>
+    </ThemeProvider>
+  );
+}
+```
+
+```tsx CometChat
+import { useState } from 'react';
+import type { User, Group, Conversation } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatProvider,
+  CometChatConversations,
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+} from '@cometchat/chat-uikit-react';
+
+export function ChatScreen() {
+  const [user, setUser] = useState<User>();
+  const [group, setGroup] = useState<Group>();
+  const open = (conversation: Conversation) => {
+    const withWhom = conversation.getConversationWith();
+    if (conversation.getConversationType() === 'user') { setUser(withWhom as User); setGroup(undefined); }
+    else { setGroup(withWhom as Group); setUser(undefined); }
+  };
+  return (
+    <CometChatProvider>
+      <div style={{ display: 'flex', height: '600px' }}>
+        <div style={{ width: 360 }}>
+          <CometChatConversations onItemClick={open} />
+        </div>
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+          {(user || group) && (
+            <>
+              <CometChatMessageHeader user={user} group={group} />
+              <CometChatMessageList user={user} group={group} />
+              <CometChatMessageComposer user={user} group={group} />
+            </>
+          )}
+        </div>
+      </div>
+    </CometChatProvider>
+  );
+}
+```
+</CodeGroup>
+
+The Ably `App` showed the rooms you passed in `initialRoomNames`. The conversation list shows the user's conversations
+that have messages; for rooms without messages yet, see the group list below. Keep your routes. A route like
+`/rooms/:name` can stay as it is: convert the room name with `toCometChatId()` and existing links keep working. A room
+made for two people has no group, so keep the list of those rooms from the import on your server and open the
+conversation with the other member instead. Remove the Ably stylesheet and apply your colours and fonts with the UI
+Kit's [theming](/ui-kit/react/theming).
+
+The Ably room list could show rooms the user belongs to that have no messages yet. `CometChatConversations` lists a
+conversation only once it has a message, so a group with imported members and no messages isn't there until someone
+writes in it. To reach those groups, add a list of the groups the user is in, for example in a second tab beside the
+conversations, and open a group from it the same way: `onOpen={(g) => { setGroup(g); setUser(undefined); }}`.
+
+```tsx title="src/RoomList.tsx"
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatGroups } from '@cometchat/chat-uikit-react';
+
+// Every group the user is in, including groups with no messages yet.
+const joinedGroups = new CometChat.GroupsRequestBuilder().joinedOnly(true).setLimit(30);
+
+export function RoomList({ onOpen }: { onOpen: (group: CometChat.Group) => void }) {
+  return <CometChatGroups groupsRequestBuilder={joinedGroups} onItemClick={onOpen} />;
+}
+```
+
+On other platforms, use the matching UI Kit: [React Native](/ui-kit/react-native/overview),
+[Flutter](/ui-kit/flutter/overview), [iOS](/ui-kit/ios/overview), [Android](/ui-kit/android/overview),
+[Angular](/ui-kit/angular/overview) or [Vue](/ui-kit/vue/overview). Each has its own set of
+components, so the names and how they fit together differ: look up the equivalent of each React component above in
+that UI Kit's docs.
+
+## Step 2: Replace the SDK calls
+
+If your app draws its own screens on `@ably/chat`, keep them and replace the SDK calls. Install
+`@cometchat/chat-sdk-javascript` (see the [JavaScript SDK](/sdk/javascript/overview)) and remove `@ably/chat` and the
+Ably Pub/Sub SDK.
+
+<CodeGroup>
+```js Ably Chat
+import { createClient } from '@ably/pubsub-device';
+import { createChatClient } from '@ably/chat';
+
+const pubsub = createClient({ authUrl: '/ably-token' });
+const chat = createChatClient(pubsub);
+
+const room = await chat.rooms.get(roomName);
+const { unsubscribe } = room.messages.subscribe((event) => showMessage(event.message));
+await room.attach();
+
+await room.messages.send({ text });
+
+const history = await room.messages.history({ limit: 50 });
+
+unsubscribe();
+await chat.rooms.release(roomName);
+pubsub.close();
+```
+
+```js CometChat
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { toCometChatId } from './chat-ids';
+
+const settings = new CometChat.AppSettingsBuilder()
+  .setRegion(COMETCHAT_REGION)
+  .autoEstablishSocketConnection(true)
+  .build();
+await CometChat.init(COMETCHAT_APP_ID, settings);
+const current = await CometChat.getLoggedinUser(); // kept in the browser: it may be the previous user's
+const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(current?.getUid() ?? '')}`, { method: 'POST' });
+const { authToken, uid } = res.ok ? await res.json() : {};
+if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+if (current?.getUid() !== uid) {
+  if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+  if (current) await CometChat.logout();
+  await CometChat.login(authToken);
+}
+
+const guid = toCometChatId(roomName);
+// The listener gets the messages of every conversation the user is in: show only this room's.
+const inRoom = (message) => message.getReceiverType() === CometChat.RECEIVER_TYPE.GROUP && message.getReceiverId() === guid;
+CometChat.addMessageListener('chat', new CometChat.MessageListener({
+  onTextMessageReceived: (message) => { if (inRoom(message)) showMessage(message); },
+}));
+
+const sent = await CometChat.sendMessage(new CometChat.TextMessage(guid, text, CometChat.RECEIVER_TYPE.GROUP));
+showMessage(sent);
+
+const request = new CometChat.MessagesRequestBuilder().setGUID(guid).setLimit(50).build();
+const messages = await request.fetchPrevious();
+
+CometChat.removeMessageListener('chat');
+await CometChat.logout();
+```
+</CodeGroup>
+
+Older versions of the Chat SDK create the client with `new ChatClient(new Ably.Realtime(options))`; the CometChat side
+is the same.
+
+For a room your app uses for two people, use the other user's ID:
+`new CometChat.TextMessage(otherUid, text, CometChat.RECEIVER_TYPE.USER)` and
+`new CometChat.MessagesRequestBuilder().setUID(otherUid)`, and in the listener show a message whose receiver type is
+`CometChat.RECEIVER_TYPE.USER` and whose sender (`message.getSender().getUid()`) is the other user. Those conversations
+have no group, so open the conversation with the other member instead. Keep the list of them from the import on your server if your app links to rooms by name.
+
+The two SDKs behave differently in a few places:
+
+- **Sending.** Ably delivers your own messages to your subscription too. CometChat's listener isn't called for your own
+  messages, so show the message from the promise that `CometChat.sendMessage()` returns. To make messages appear
+  instantly, show a placeholder when the user sends and replace it when the promise resolves. See
+  [Send a message](/sdk/javascript/send-message).
+- **Rooms.** You don't get or attach rooms in CometChat. Once logged in, a user receives the messages of every
+  conversation and group they belong to, so filter by receiver in your listener.
+- **Paging.** Keep one `MessagesRequestBuilder` request per conversation and call `fetchPrevious()` on it for each older
+  page, where Ably used `history()` and `next()`. See [Message history](/sdk/javascript/receive-message#message-history).
+- **Edits and deletions.** `room.messages.update()` and `delete()` become `CometChat.editMessage()` and
+  `CometChat.deleteMessage()`. See [Edit a message](/sdk/javascript/edit-message) and
+  [Delete a message](/sdk/javascript/delete-message).
+- **Listeners.** Add each listener with a unique ID and remove it when the screen closes, or messages show up twice.
+- **Typing, presence and read state.** Room typing, presence and occupancy become typing indicators, user presence and
+  read receipts. See [Typing indicators](/sdk/javascript/typing-indicators),
+  [User presence](/sdk/javascript/user-presence) and [Delivery and read receipts](/sdk/javascript/delivery-read-receipts).
+- **Room list.** Fetch the user's recent conversations with
+  [`ConversationsRequestBuilder`](/sdk/javascript/retrieve-conversations).
+
+## Step 3: Import your users, rooms and messages
+
+Read the messages with the Ably Chat SDK on your server and import them with the CometChat
+[Data Import API](/rest-api/data-import). Run the import before you release the CometChat version of the app.
+
+Ably keeps messages, but it doesn't keep a list of your rooms or users: those are in your own database. Write two
+functions that read them from there:
+
+- `loadUsers()` returns your users as `{ id, name, avatar }`, where `id` is the Ably `clientId`.
+- `loadRooms()` returns every room name your app used, as `{ name, title, members, kind }`. `kind` is `'direct'` for a
+  room your app uses for two people, `'public'` for a room anyone can join, and anything else for a private group.
+  `members` is the list of client IDs allowed in the room now. Every room that isn't public needs it, and the import
+  stops if one has none: only your app knows who may read a private room, and someone who posted there once may have
+  lost access since. For a public room you can leave it out, and everyone who posted becomes a member.
+
+Ably keeps chat messages for 30 days unless your account keeps them longer, so only those messages can be imported.
+
+### Export from Ably
+
+The export uses a server client with your API key. It reads each room's messages oldest first, 1,000 at a time, from
+the cutoff onwards, and counts the older messages it leaves out. History gives the latest version of each message, so edits
+are already applied and deleted messages are marked. When you go over the rate limit, Ably answers with HTTP 429, and
+the `ably()` helper waits and tries again.
+
+```js
+import { createRealtimeClient } from '@ably/pubsub-server';
+import { createChatClient, OrderBy } from '@ably/chat';
+
+const pubsub = createRealtimeClient({ key: ABLY_API_KEY, clientId: 'cometchat-import', autoConnect: false });
+const chat = createChatClient(pubsub);
+
+async function ably(call) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await call();
+    } catch (err) {
+      if (err.statusCode !== 429 || attempt >= 5) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt)); // rate limited: wait, then try again
+    }
+  }
+}
+
+// Every message a history query returns, page by page.
+async function readAll(room, params) {
+  const items = [];
+  let page = await ably(() => room.messages.history(params));
+  for (;;) {
+    items.push(...page.items);
+    if (!page.hasNext()) break;
+    const current = page;
+    page = await ably(() => current.next());
+    if (!page) break;
+  }
+  return items;
+}
+
+// A room's messages from `since` (ms) onwards, oldest first. Older messages are left out and counted: `nearCutoff`
+// those within MARGIN_MS of `since`, and `older` the rest.
+async function listMessages(name, since) {
+  const room = await chat.rooms.get(name);
+  try {
+    const messages = await readAll(room, { start: since, orderBy: OrderBy.OldestFirst, limit: 1000 });
+    const left = (await readAll(room, { end: since, limit: 1000 })).filter((m) => m.action !== 'message.delete');
+    const nearCutoff = left.filter((m) => m.timestamp.getTime() >= since - MARGIN_MS).length;
+    return { messages, older: left.length - nearCutoff, nearCutoff };
+  } finally {
+    await chat.rooms.release(name);
+  }
+}
+```
+
+### Convert messages
+
+Each Ably message becomes one CometChat message:
+
+- A message with text becomes a text message. A message with no text, only `metadata`, becomes a
+  [custom message](/sdk/javascript/send-message#custom-message) with the metadata in `customData`.
+- Deleted messages are left out. Edited messages are imported with their latest text.
+- A room whose `kind` is `'direct'`, with two members, becomes a one-to-one conversation, and its messages go to the
+  other user. It stays a group if its history has messages from anyone else, so those messages aren't lost, or if the
+  same two users have more than one such room, so their histories don't merge.
+- The message's `metadata` is kept in the CometChat message's `metadata.ablyMetadata` (in `customData` for a custom
+  message). Its `headers` and Ably's message serial are kept in `metadata.ablyHeaders` and `metadata.ablySerial` of
+  every message. Metadata that is too big loses its largest fields; see [Import into CometChat](#import-into-cometchat).
+
+```js
+const SYSTEM_UID = 'ably-system'; // owns the groups: Ably doesn't record who created a room
+
+// The rooms that become one-to-one conversations. Needs each room's members and messages.
+function findDirectRooms(rooms) {
+  const pairOf = (r) => [...r.members].sort().join(' ');
+  const candidates = rooms.filter((r) => r.kind === 'direct' && r.members.length === 2);
+  const count = new Map();
+  for (const r of candidates) count.set(pairOf(r), (count.get(pairOf(r)) ?? 0) + 1);
+  const direct = new Set();
+  for (const r of candidates.filter((r) => count.get(pairOf(r)) === 1)) {
+    // A room whose history has someone else in it stays a group, so no message is lost.
+    if (r.messages.every((m) => r.members.includes(m.clientId))) direct.add(r.name);
+  }
+  return direct;
+}
+
+const DATA_LIMIT = 66560; // CometChat refuses message data of this many bytes or more, as its server measures them
+// With advanced moderation on, it also refuses text of 5,120 bytes or more. If your app doesn't use advanced
+// moderation, set this to false so long messages are kept.
+const ADVANCED_MODERATION = true;
+const TEXT_LIMIT = ADVANCED_MODERATION ? 5120 : Infinity;
+
+function toCometChatMessage(m, r, direct) {
+  if (m.action === 'message.delete') return undefined;
+  const sender = toCometChatId(m.clientId);
+  let receiver = toCometChatId(r.name);
+  if (direct) {
+    const pair = r.members.map(toCometChatId);
+    if (!pair.includes(sender)) throw new Error(`${r.name}: ${sender} sent a message after the check`);
+    receiver = pair.find((uid) => uid !== sender);
+  }
+  const hasHeaders = Object.keys(m.headers).length > 0;
+  const ablyFields = { ablyHeaders: hasHeaders ? m.headers : undefined, ablySerial: m.serial }; // on every message
+  const base = {
+    muid: toCometChatId(m.serial),
+    sender,
+    receiverType: direct ? 'user' : 'group',
+    receiver,
+    sentAt: Math.floor(m.timestamp.getTime() / 1000), // seconds, not milliseconds
+  };
+  if (m.text.trim()) return { ...base, category: 'message', type: 'text', data: { text: m.text, metadata: fitMetadata(ablyFields, m.metadata) } };
+  if (Object.keys(m.metadata).length) {
+    return { ...base, category: 'custom', type: 'ably', data: { customData: m.metadata, metadata: fitMetadata(ablyFields) } };
+  }
+  return undefined; // no text and no metadata: nothing to show
+}
+```
+
+### Import into CometChat
+
+Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
+60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
+failed, so you can fix them and run the import again safely. Copy it from
+[Migrating from Socket.IO or Firebase](/fundamentals/migrating-from-socketio-firebase#step-1-import-users-rooms-and-members),
+along with the `cometchat()`, `fitName()`, `serverBytes()`, `named()` and `fitMetadata()` helpers and your `db.chatIds` table from
+[Replace the token endpoint](#replace-the-token-endpoint).
+
+Use a separate working folder for each source and destination app. Run one importer at a time in that folder.
+If an older `not-removed.json` contains pending removals, back it up and verify the original provider, CometChat App ID,
+region and source room IDs. Wrap the verified entries as
+`{ "provider": "ably", "appId": "...", "region": "...", "entries": [...] }`. Preserve each saved `guid` and `uid`
+and set its `source` to the original provider room ID.
+
+```js
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+// CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
+// app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
+const ARCHIVAL_MONTHS = 6;
+const MARGIN_MS = 60 * 60 * 1000; // an hour, because the boundary moves while a request is on its way
+// The oldest message time CometChat accepts right now, plus the margin. CometChat works it out in UTC.
+function oldestAccepted() {
+  if (ARCHIVAL_MONTHS === null) return 0;
+  const d = new Date();
+  d.setUTCMonth(d.getUTCMonth() - ARCHIVAL_MONTHS);
+  return d.getTime() + MARGIN_MS;
+}
+
+// Removals that fail are saved in not-removed.json. Read it before changing the destination.
+const journalScope = { provider: 'ably', appId: COMETCHAT_APP_ID, region: COMETCHAT_REGION };
+function loadRemovalJournal() {
+  if (!existsSync('not-removed.json')) return { entries: [] };
+  const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
+  if (Array.isArray(journal) && journal.length === 0) return { entries: [] }; // empty legacy file
+  if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
+      journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
+    throw new Error('Check the original provider, CometChat App ID and region for not-removed.json. Use a separate folder for each import.');
+  }
+  return journal;
+}
+const savedJournal = loadRemovalJournal();
+const toRetry = new Map(); // guid -> { source, uids } whose removal failed on an earlier run
+for (const { guid, source, uid } of savedJournal.entries) {
+  if (typeof guid !== 'string' || !guid || typeof uid !== 'string' || !uid) {
+    throw new Error('Check the saved guid and uid in not-removed.json before retrying');
+  }
+  if (typeof source !== 'string' || !source || (toRetry.has(guid) && toRetry.get(guid).source !== source)) {
+    throw new Error(`Check the original provider ID for ${guid} in your export and correct its source in not-removed.json before retrying`);
+  }
+  if (!toRetry.has(guid)) toRetry.set(guid, { source, uids: [] });
+  toRetry.get(guid).uids.push(uid);
+}
+
+// Stops before anything is imported if two Ably IDs would become the same CometChat ID.
+function assertNoClashes(ids, reserved = []) {
+  const seen = new Map(reserved.map((id) => [id, '(reserved)']));
+  for (const id of ids) {
+    const converted = toCometChatId(id);
+    if (seen.has(converted)) throw new Error(`${id} and ${seen.get(converted)} both become ${converted}`);
+    seen.set(converted, id);
+  }
+}
+
+// Stops before anything is imported if a GUID this import uses already belongs to a CometChat group it didn't make.
+// A group from an earlier run of the import is fine: its metadata has the same `key`. `made`: [guid, source ID] pairs.
+async function assertGroupsAreOurs(made, key) {
+  const source = new Map(made);
+  // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
+  // each of those goes in a different request.
+  const requests = [];
+  const seen = new Map(); // a number -> how many GUIDs so far read as it
+  for (const guid of source.keys()) {
+    const number = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/.test(guid) ? String(Number(guid)) : null;
+    const round = number === null ? 0 : (seen.get(number) ?? 0);
+    if (number !== null) seen.set(number, round + 1);
+    (requests[round] ??= []).push(guid);
+  }
+  for (const guids of requests) {
+    for (let i = 0; i < guids.length; i += 100) {
+      const batch = guids.slice(i, i + 100);
+      // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
+      const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
+      const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      const foreign = found.filter((g) => g.metadata?.[key] !== source.get(g.guid)).map((g) => g.guid);
+      if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
+    }
+  }
+}
+
+const rooms = await loadRooms();
+// Only your app knows who may read a private room now: people who posted there once may have lost access since.
+const noMembers = rooms.filter((r) => !r.members && r.kind !== 'public').map((r) => r.name);
+if (noMembers.length) throw new Error(`loadRooms() must return the members of these rooms: ${noMembers.join(', ')}`);
+for (const r of rooms) {
+  Object.assign(r, await listMessages(r.name, oldestAccepted()));
+  r.posters = [...new Set(r.messages.map((m) => m.clientId))];
+  r.members = r.members ?? r.posters; // a public room with no member list: everyone who posted is a member
+}
+
+// Every member and sender needs a user, including people who are no longer in your database.
+const users = new Map((await loadUsers()).map((u) => [u.id, u]));
+for (const r of rooms) {
+  for (const id of [...r.members, ...r.posters]) if (!users.has(id)) users.set(id, { id });
+}
+const direct = findDirectRooms(rooms);
+const groupRooms = rooms.filter((r) => !direct.has(r.name));
+assertNoClashes([...users.keys()], [SYSTEM_UID]);
+assertNoClashes(groupRooms.map((r) => r.name));
+await assertGroupsAreOurs(groupRooms.map((r) => [toCometChatId(r.name), r.name]), 'ablyRoom');
+
+// Claim every uid in your table (see Before you start), so the token route never hands it to someone else. The system user is
+// saved as '(system user)', so the route refuses it. An empty client ID is an account that didn't come from Ably.
+for (const [uid, ablyClientId] of [[SYSTEM_UID, '(system user)'], ...[...users.keys()].map((id) => [toCometChatId(id), id])]) {
+  const owner = await db.chatIds.claim(uid, ablyClientId);
+  if (owner !== ablyClientId) throw new Error(`${uid} already belongs to Ably client ID "${owner}"`);
+}
+
+await importAll('users', [{ uid: SYSTEM_UID, name: 'System' }, ...[...users.values()].map((u) => ({
+  uid: toCometChatId(u.id),
+  ...named(u.name || u.id, { ablyClientId: u.id }),
+  avatar: u.avatar || undefined,
+}))], (u) => u.uid);
+
+await importAll('groups', groupRooms.map((r) => ({
+  guid: toCometChatId(r.name),
+  ...named(r.title || r.name, { ablyRoom: r.name }),
+  type: r.kind === 'public' ? 'public' : 'private',
+  owner: SYSTEM_UID,
+})), (g) => g.guid);
+
+for (const r of groupRooms) {
+  const guid = toCometChatId(r.name);
+  await importAll('members', r.members.map((id) => {
+    const uid = toCometChatId(id);
+    return { memberId: `${guid}_member_${uid}`, guid, uid, scope: 'participant' };
+  }), (e) => e.memberId);
+}
+
+const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata ?? {}) < METADATA_LIMIT
+  && serverBytes(data.text ?? '') < TEXT_LIMIT;
+
+// Importing a message from someone who isn't in the group adds them to it. This removes them again: every sender
+// who isn't in `keep`. It tries every one and returns the removals that failed.
+async function removeFormerMembers(guid, keep, senders) {
+  const failed = [];
+  for (const uid of new Set(senders)) {
+    if (keep.has(uid)) continue;
+    try {
+      await cometchat('DELETE', `/groups/${guid}/members/${uid}`);
+    } catch (err) {
+      // Already removed, or deactivated, on an earlier run.
+      if (err.code !== 'ERR_NOT_A_MEMBER' && err.code !== 'ERR_UID_NOT_FOUND' && err.code !== 'ERR_GUID_NOT_FOUND') failed.push({ guid, uid, error: err.message });
+    }
+  }
+  return failed;
+}
+const directMembers = new Map(); // original room ID -> current participants who keep access to its earlier group history
+const notRemoved = []; // former members whose removal failed on this run: the import stops with an error at the end
+// Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
+const saveNotRemoved = () => {
+  const entries = [...notRemoved,
+    ...[...toRetry].flatMap(([guid, { source, uids }]) => uids.map((uid) => ({ guid, source, uid })))];
+  writeFileSync('not-removed.json.tmp', JSON.stringify({ ...journalScope, entries }, null, 2));
+  renameSync('not-removed.json.tmp', 'not-removed.json');
+};
+// Removes a group's former members, with those whose removal failed last time, and saves the ones that failed.
+async function removeAndSave(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) {
+    console.log(`Not retried in ${guid}: the saved entries belong to another source group`, saved.uids);
+    toRetry.delete(guid);
+  }
+  const failed = await removeFormerMembers(guid, keep, [...senders, ...(toRetry.get(guid)?.uids ?? [])]);
+  toRetry.delete(guid);
+  if (failed.length) console.log(`${failed.length} former members could not be removed from ${guid}`, failed);
+  for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
+  saveNotRemoved();
+}
+
+const tooBig = []; // messages CometChat would refuse: left out
+const trimmedMessages = []; // messages imported without some of their metadata fields
+for (const r of rooms) {
+  const isDirect = direct.has(r.name);
+  if (isDirect) directMembers.set(r.name, new Set(r.members.map(toCometChatId)));
+  const since = oldestAccepted(); // again: messages near the cutoff may have become too old since the export
+  const expired = r.messages.filter((m) => m.timestamp.getTime() < since);
+  for (const m of expired.filter((m) => m.action !== 'message.delete')) {
+    if (m.timestamp.getTime() >= since - MARGIN_MS) r.nearCutoff += 1;
+    else r.older += 1;
+  }
+  const messages = [];
+  for (const m of r.messages.filter((m) => !expired.includes(m))) {
+    const row = toCometChatMessage(m, r, isDirect);
+    if (!row) continue;
+    if (!fits(row.data)) {
+      tooBig.push({ room: r.name, id: m.serial, reason: "over CometChat's size limits" });
+      continue;
+    }
+    const md = row.data.metadata;
+    if (md.ablyMetadataOmitted || md.omittedMetadataCount || md.ablyHeadersOmitted) {
+      trimmedMessages.push({ room: r.name, id: m.serial, fields: md.ablyMetadataOmitted ?? [],
+        count: md.omittedMetadataCount ?? md.ablyMetadataOmitted?.length ?? 0, headersOmitted: md.ablyHeadersOmitted === true });
+    }
+    messages.push(row);
+  }
+  try {
+    await importAll('messages', messages, (m) => m.muid);
+  } finally {
+    // Also when some messages failed, so nobody stays in a group they had left while you fix the import. Anyone could
+    // post in a public room, so there posters stay members.
+    if (!isDirect && r.kind !== 'public') {
+      const keep = new Set([SYSTEM_UID, ...r.members.map(toCometChatId)]);
+      await removeAndSave(toCometChatId(r.name), r.name, keep, messages.map((m) => m.sender));
+    } else if (r.kind === 'public' && toRetry.delete(toCometChatId(r.name))) saveNotRemoved(); // posters stay members of a public room
+  }
+}
+
+// Saved removals for groups this run didn't import as groups. Only in a group this import made: one deleted since, or
+// that is no longer the group made for that ID, is left alone and dropped from the file.
+for (const [guid, { source }] of [...toRetry]) {
+  const group = await cometchat('GET', `/groups/${encodeURIComponent(guid)}`).catch((err) => {
+    if (err.code === 'ERR_GUID_NOT_FOUND') return null;
+    throw err;
+  });
+  if (group?.metadata?.ablyRoom === source) await removeAndSave(guid, source, directMembers.get(source) ?? new Set(), []);
+  else {
+    console.log(`Not retried in ${guid}: the group was deleted, or isn't the one this import made`, toRetry.get(guid).uids);
+    toRetry.delete(guid);
+    saveNotRemoved();
+  }
+}
+
+const tooOld = rooms.filter((r) => r.older > 0).map((r) => ({ room: r.name, messages: r.older }));
+const tooOldCount = tooOld.reduce((sum, r) => sum + r.messages, 0);
+console.log(`${tooOldCount} messages older than your app's archival period were left out`, tooOld);
+const nearCutoff = rooms.reduce((sum, r) => sum + r.nearCutoff, 0);
+if (nearCutoff > 0) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
+if (tooBig.length) console.log(`${tooBig.length} messages were over CometChat's size limits and were left out`, tooBig);
+if (trimmedMessages.length) console.log(`${trimmedMessages.length} messages were imported without some of their fields, which were too big`, trimmedMessages);
+pubsub.close();
+if (notRemoved.length) {
+  console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
+  throw new Error('Some former members are still in their groups: run the import again to remove them');
+}
+```
+
+Things to know about the import:
+
+- **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
+  once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
+  Every sender needs a user, including people no longer in your database, and deactivating users in CometChat doesn't
+  free room. Deactivate users who have left your app after the import with
+  [Deactivate users](/rest-api/users/deactivate).
+- **Messages older than your app's archival period are rejected.** The period is 6 months by default; CometChat can
+  change it for your app, so set `ARCHIVAL_MONTHS` to match (or to `null` if your app keeps all history). The import
+  counts the messages it left out for this, per room and in total. It leaves out messages within an hour of the limit
+  too, to be safe, and says how many. To bring older history, contact CometChat.
+- **Groups are owned by a system user.** Ably doesn't record who created a room, so every group is owned by
+  `ably-system` and everyone else is a participant. To give someone admin rights, import them with the `admin` or
+  `moderator` scope, or change their scope after the import.
+- **Former members stay out.** Importing a message from someone who isn't in `members` adds them to the group, so the
+  import removes them again afterwards. If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry the entries
+  in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its current
+  participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. In public groups, everyone who posted stays a
+  member.
+- **Large messages.** A message CometChat would refuse for its size, as its server measures it, is left out, and the
+  import lists it: 66,560 bytes of data or more, or, with advanced moderation on, 5,120 bytes of text or more (set
+  `ADVANCED_MODERATION` to `false` if your app doesn't use it). A message whose metadata would be 5,120 bytes or more
+  is imported without its largest `ablyMetadata` fields, named in `metadata.ablyMetadataOmitted` as far as they fit
+  (`metadata.omittedMetadataCount` has the number when the list is cut). If its headers can't fit even then, they're
+  left out too and `metadata.ablyHeadersOmitted` is `true`. The import lists these messages.
+- **Long names.** CometChat names are up to 100 characters. A longer user name or room title is cut, and the full name
+  is kept in `metadata.fullName` if the metadata stays under 5,120 bytes as CometChat's server measures it; otherwise
+  `metadata.fullNameOmitted` is `true`.
+- **Files.** Ably Chat has no file uploads. If your app put links to files in `metadata`, they're kept there; to show
+  them as media messages, turn them into image, video, audio or file messages in `toCometChatMessage()` with an
+  `attachments` list, as the [Stream guide](/fundamentals/migrating-from-stream#convert-messages) does.
+- **Reactions, read state, typing, presence, occupancy and room reactions** aren't imported: Ably doesn't store most of
+  them, and the import has no fields for the rest. See
+  [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
+- **Large apps.** The export keeps every room's messages in memory. For a very large app, import each room's messages
+  as soon as you've read them.
+
+## Step 4: Switch over
+
+The simplest switch is a short maintenance window: stop sending to Ably, run the import, release the CometChat
+version of your app, and require users to update. Rehearse the whole import first in a separate CometChat test app.
+Then run the real import once, in the window, into your production app: a second run into the same app doesn't pick up
+messages that were edited or deleted, members who left, or rooms that changed between a group and a one-to-one
+conversation, after the first.
+
+If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new Ably
+message to CometChat (with an Ably integration rule that calls a webhook for your chat rooms), and each CometChat
+message back to Ably. The
+[Socket.IO and Firebase guide](/fundamentals/migrating-from-socketio-firebase#step-2-mirror-new-messages-both-ways)
+shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
+
+Once everyone has moved, remove the Ably integration rules, the token endpoint and the Ably API key.
+
+## Related
+
+- [Data Import and Migration](/fundamentals/data-import-and-migration)
+- [Webhooks](/fundamentals/webhooks)
+- [Properties and constraints](/articles/properties-and-constraints)
