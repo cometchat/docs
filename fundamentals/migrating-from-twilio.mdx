@@ -1,0 +1,859 @@
+---
+title: "Migrating from Twilio Conversations"
+sidebarTitle: "From Twilio"
+description: "Move a Twilio Conversations chat app to CometChat: map Twilio concepts to CometChat, replace your chat screens with CometChat UI Kit components, replace the access-token endpoint and SDK calls, and import your users, conversations and messages."
+canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-twilio"
+---
+
+This guide covers moving an in-app chat built on Twilio Conversations to CometChat:
+
+- how Twilio concepts map to CometChat
+- how to replace your chat screens, the access-token endpoint and the SDK calls
+- how to bring your users, conversations and messages across
+
+The examples use React and JavaScript, with `@twilio/conversations` on the Twilio side and the
+[React UI Kit](/ui-kit/react/overview) and [JavaScript SDK](/sdk/javascript/overview) on the CometChat side. The same
+steps apply on every platform.
+
+<Tip>
+**Let your coding agent do it.** With [CometChat Agent Skills](/agent-skills) installed, open your project and say
+*"Migrate my app to CometChat."* The agent detects Twilio Conversations, replaces it in your code, checks the build and
+runs the data import. See [Migrate with Agent Skills](/migrate-with-agent-skills). The rest of this page explains what
+that migration does, so you can do it by hand or review the agent's changes.
+</Tip>
+
+## How Twilio maps to CometChat
+
+| Twilio Conversations | CometChat |
+| --- | --- |
+| Account SID, API key and secret, Conversations Service SID | App ID and Region (in the app), REST API key (on your server) |
+| `new Client(accessToken)` | `CometChat.init()`, then `CometChat.login(authToken)` |
+| Access token (`AccessToken` with a `ChatGrant`) | [Auth token](/rest-api/auth-tokens/create) (`POST /v3/users/{uid}/auth_tokens`) |
+| User (`identity`, `friendlyName`, `attributes`) | User (`uid`, `name`, `metadata`) |
+| Conversation with exactly 2 chat participants | A one-to-one conversation between two users (no group), unless the same two users have more than one |
+| Other conversations (`friendlyName`, `uniqueName`) | Private group |
+| Participant | Group member |
+| `conversation.sendMessage()` | `CometChat.sendMessage()` |
+| Media message | Media message (image, video, audio or file) |
+| `attributes` on users and conversations | `metadata.twilioAttributes` |
+| `attributes` on messages | Message `metadata.twilioAttributes` |
+| `conversation.getMessages()` paginator | `MessagesRequestBuilder` |
+| `messageAdded` event | `MessageListener` |
+| Webhooks (`onMessageAdded`) | [CometChat webhooks](/fundamentals/webhooks) |
+| SMS and WhatsApp participants | No equivalent: CometChat is in-app chat |
+| Chat screens you built on `@twilio/conversations` | [CometChat UI Kit](/ui-kit/react/overview) components: see [Step 1](#step-1-replace-the-ui-components) |
+
+### Convert IDs first
+
+A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
+[lowercased automatically](/articles/properties-and-constraints). Twilio identities are often email addresses, and can
+contain characters CometChat doesn't allow. Convert every Twilio ID with one function, and use that same function in the
+app, on the server and in the import, so the same Twilio ID always becomes the same CometChat ID:
+
+```js title="chat-ids.js"
+export function toCometChatId(id) {
+  const raw = String(id);
+  let out = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
+  // app_system is CometChat's own user, so it is treated as changed.
+  if (out !== raw || out.length > 100 || out === 'app_system') {
+    let h = 0;
+    for (const c of raw) h = (Math.imul(31, h) + c.codePointAt(0)) >>> 0;
+    out = `${out.slice(0, 90)}_${h.toString(36)}`;
+  }
+  return out;
+}
+
+// The group ID for a Twilio conversation. Its sid never changes, so a renamed conversation keeps its group.
+export const toCometChatGroupId = (conversation) => toCometChatId(conversation.sid);
+
+// CometChat names are up to 100 characters. Cuts a longer one by character, so an emoji isn't cut in half.
+export const fitName = (name) => Array.from(name).slice(0, 100).join('');
+```
+
+An ID that is already valid comes back unchanged, except `app_system`, which CometChat keeps for itself. Keep these functions exactly the same on every platform you port
+them to. A conversation's `uniqueName` can be changed, so the group ID comes from its `sid`, and the import keeps the
+`uniqueName` in the group's metadata. Where a name is cut, the import keeps the full name in `metadata.fullName`.
+
+## Before you start
+
+Create a CometChat app and note its **App ID**, **Region** and a **REST API key** (Dashboard → Credentials). The REST
+API key has full access to your app: keep it on your server and never ship it in an app.
+
+### Replace the access-token endpoint
+
+Your server issued Twilio access tokens with a `ChatGrant`. Replace that endpoint with one that creates the CometChat
+user on first login and returns a CometChat auth token. It uses the CometChat REST API key, which must stay on your
+server.
+
+```js
+const COMETCHAT_API = `https://${COMETCHAT_APP_ID}.api-${COMETCHAT_REGION}.cometchat.io/v3`;
+
+async function cometchat(method, path, body) {
+  const res = await fetch(`${COMETCHAT_API}${path}`, {
+    method,
+    headers: { apikey: COMETCHAT_REST_API_KEY, 'content-type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status}`), { code: json.error?.code });
+  return json.data;
+}
+
+// The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
+// \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.2233720368547758e+18).
+// PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
+const serverBytes = (value) => {
+  let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
+  const json = JSON.stringify(value, (k, v) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const keys = Object.keys(v); // an object keyed "0", "1", ... in order reaches the server as a list: [...]
+      return keys.every((key, i) => key === String(i)) ? Object.values(v) : v;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) || (Number.isInteger(v) && Math.abs(v) < 2 ** 63)) return v;
+    const [digits, exponent] = v.toExponential().split('e');
+    if (Number(exponent) >= -4 && Number(exponent) <= 16) return v; // PHP writes these as JavaScript does
+    quoted += 1;
+    return `${digits.includes('.') ? digits : `${digits}.0`}e${exponent}`; // as PHP writes it
+  });
+  return json.replace(/[\u0080-\uffff]/g, '\\uXXXX').replace(/\//g, '\\/').length - 2 * quoted;
+};
+
+// A user's, group's or message's metadata: your own fields, and the Twilio attributes under `twilioAttributes`, so
+// neither can overwrite the other. CometChat refuses metadata of 5 KB or more, but Twilio allows 16 KB of attributes
+// on users and conversations and 4 KiB on messages.
+// If it doesn't fit, the largest attributes are left out, and the full name too if it can't fit even without them. The
+// left-out names are listed, as many as fit, with a count when the list is cut.
+function fitMetadata(attributes, fields) {
+  const extra = { ...fields };
+  const kept = { ...attributes };
+  const omitted = [];
+  let listed = 0; // how many omitted names are listed
+  const metadata = () => ({
+    ...extra,
+    twilioAttributes: Object.keys(kept).length ? kept : undefined,
+    twilioAttributesOmitted: listed ? omitted.slice(0, listed) : undefined,
+    omittedAttributeCount: omitted.length > listed ? omitted.length : undefined,
+  });
+  if (serverBytes(metadata()) < 5120) return metadata(); // it all fits: nothing to work out
+  const n = Object.keys(kept).length; // if every attribute is left out, only their count is kept
+  if (extra.fullName !== undefined && serverBytes({ ...extra, omittedAttributeCount: n || undefined }) >= 5120) {
+    delete extra.fullName;
+    extra.fullNameOmitted = true;
+  }
+  // The size each field adds, measured as [key, value]: {"0": …} alone would be measured as a list
+  const size = Object.fromEntries(Object.keys(kept).map((key) => [key, serverBytes([key, kept[key]])]));
+  const largestFirst = Object.keys(kept).sort((a, b) => size[b] - size[a]); // worked out once
+  while (serverBytes(metadata()) >= 5120 && largestFirst.length) {
+    const largest = largestFirst.shift();
+    omitted.push(largest);
+    delete kept[largest];
+  }
+  listed = omitted.length; // the whole list, which needs no count, if it fits
+  if (serverBytes(metadata()) >= 5120) {
+    listed = 0;
+    while (listed < omitted.length - 1) {
+      listed += 1;
+      if (serverBytes(metadata()) >= 5120) { listed -= 1; break; }
+    }
+  }
+  if (serverBytes(metadata()) >= 5120) throw new Error(`metadata is 5 KB or more without attributes: ${Object.keys(extra)}`);
+  return metadata();
+}
+
+// Replaces the endpoint that returned a Twilio AccessToken
+app.post('/chat-token', requireSession, async (req, res) => {
+  const identity = req.user.identity;            // the identity you put in the Twilio token
+  const uid = toCometChatId(identity);
+  // Your table: CometChat uid -> the Twilio identity it was made from. Only your server writes it.
+  const owner = await db.chatIds.claim(uid, identity); // saves the pair if uid is new, returns the saved identity
+  if (owner !== identity) return res.status(409).json({ error: 'chat account conflict' });
+  // The app says which CometChat user its SDK is still logged in as. Make a token only if it needs one: each user keeps
+  // only their 100 newest tokens, and older ones stop working, so a token made at every start would end that login.
+  if (req.query.loggedInAs === uid) return res.json({ uid });
+  const name = req.user.name || identity;
+  try {
+    await cometchat('POST', '/users', { uid, name: fitName(name),
+      metadata: fitMetadata({}, { twilioIdentity: identity, fullName: fitName(name) !== name ? name : undefined }) });
+  } catch (err) {
+    if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
+  }
+  const { authToken } = await cometchat('POST', `/users/${uid}/auth_tokens`, {});
+  res.json({ authToken, uid }); // the app checks uid against the login the SDK kept
+});
+```
+
+`db.chatIds` stands for a table in your own database. The route only hands out a token for the CometChat user that was
+made from this Twilio identity, and the import below claims every user it imports in the same table. `claim()` must be
+atomic: insert the pair only if the uid is new (for example with `INSERT … ON CONFLICT DO NOTHING`), then return the
+identity saved for that uid. If your CometChat app already has users that didn't come from Twilio, save their uids in
+the table first with an empty Twilio identity (no Twilio identity is empty), so the route refuses them. Don't keep this
+in the CometChat user's metadata: users can edit their own metadata from the app, so it can't prove who an account
+belongs to.
+
+Twilio tokens expire and the app renews them with `updateToken()`. A CometChat auth token stays valid until you revoke
+it or the user has 100 newer ones (CometChat keeps only the 100 most recent active), and the SDK keeps the user logged in, so the app no longer needs that renewal code.
+
+## Step 1: Replace the UI components
+
+Twilio Conversations has no UI component library, so your app draws its own chat screens on `@twilio/conversations`,
+or started from Twilio's [Conversations demo app](https://github.com/twilio/twilio-conversations-demo-react), which
+builds them with Twilio Paste. You can replace those screens with [React UI Kit](/ui-kit/react/overview) components,
+which do the work the Twilio calls did, or keep them and replace the calls in
+[Step 2](#step-2-replace-the-sdk-calls).
+
+| Your screen and the Twilio calls behind it | CometChat UI Kit |
+| --- | --- |
+| Conversation list (`client.getSubscribedConversations()`, the `conversationAdded` event, `conversation.getUnreadMessagesCount()`) | `CometChatConversations`, with the last message, unread count and typing for each conversation |
+| Message view (`conversation.getMessages()`, the `messageAdded` event) | `CometChatMessageHeader` and `CometChatMessageList` |
+| Composer (`conversation.sendMessage()`, `conversation.prepareMessage()`) | `CometChatMessageComposer` |
+| Typing indicator (`conversation.typing()`, the `typingStarted` and `typingEnded` events) | The composer sends typing; `CometChatMessageHeader` and `CometChatConversations` show it |
+| Read receipts (`conversation.setAllMessagesRead()`, `updateLastReadMessageIndex()`, a participant's `lastReadMessageIndex`) | Delivery and read receipts in `CometChatMessageList` |
+| Media (`addMedia()` on the message builder, `message.attachedMedia`, `getTemporaryContentUrlsForAttachedMedia()`) | Attachments in `CometChatMessageComposer`; images, video, audio and files in `CometChatMessageList` |
+| Participant list (`conversation.getParticipants()`) | `CometChatGroupMembers` |
+| Your styles | [UI Kit theming](/ui-kit/react/theming) |
+
+If your app is based on the demo app, these are its components (in `src/components`) and what replaces them:
+
+| Conversations demo app | CometChat UI Kit |
+| --- | --- |
+| `ConversationsContainer`, `ConversationsList` | `CometChatConversations` |
+| `ConversationContainer`, `ConversationView` | The `user` or `group` you pass to the message components |
+| `ConversationDetails` | `CometChatMessageHeader` |
+| `MessagesBox`, `MessageList`, `MessageItem`, `MessageMedia`, `MessageFile` and `MessageStatus` | `CometChatMessageList`, which shows media, files and receipts |
+| `Horizon` (the line above unread messages; the demo has it commented out in `MessageItem`, so only if you turned it on) | `CometChatMessageList` with `startFromUnreadMessages` |
+| `MessageInput`, `MessageInputField` and `SendMessageButton` | `CometChatMessageComposer` |
+| `MessageActions`, `MenuMessageButton` and `MessageEditMode` | The message options in `CometChatMessageList` (reply, edit, delete and others) |
+| `Reactions` and `ReactionItem` | Reactions in `CometChatMessageList` |
+| `ImagePreviewModal` | The full-screen viewer `CometChatMessageList` opens for an image |
+| `ParticipantsView` and `manageParticipantsModal` | `CometChatGroupMembers` |
+| `addChatMemberModal`, `CreateConversationButton`, `ConvoModal` and `ConversationTitleModal` | No component: keep your forms and call `CometChat.addMembersToGroup()`, `CometChat.createGroup()` or `CometChat.updateGroup()` |
+| `addSMSParticipantModal` and `addWhatsAppParticipant` | No equivalent: CometChat has no SMS or WhatsApp participants |
+| `AppHeader`, `Settings`, `UserProfileModal` and `login` | Keep them, but replace the Twilio calls in them: `Settings` leaves a conversation (`CometChat.leaveGroup()`), `AppHeader` reads the signed-in Twilio user (`CometChat.getLoggedinUser()`), `UserProfileModal` changes the user's name (`CometChat.updateCurrentUserDetails()`), and `login` gets a Twilio token (your sign-in, then the `/chat-token` route below) |
+| Twilio Paste theme | [UI Kit theming](/ui-kit/react/theming) |
+
+The UI Kit needs the CometChat SDK to be initialised and logged in before it renders. Do that once, at startup, with
+the auth token from your `/chat-token` route:
+
+```tsx title="src/main.tsx"
+import { createRoot } from 'react-dom/client';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatUIKit, UIKitSettingsBuilder } from '@cometchat/chat-uikit-react';
+import App from './App';
+
+const settings = new UIKitSettingsBuilder()
+  .setAppId(COMETCHAT_APP_ID)
+  .setRegion(COMETCHAT_REGION)
+  .subscribePresenceForAllUsers()
+  .build();
+
+CometChatUIKit.init(settings)
+  .then(async () => {
+    // The SDK keeps its login in the browser, so it can belong to someone who used this browser before. Your server
+    // says which CometChat user goes with the person signed in now: if it's someone else, log in again.
+    const user = await CometChat.getLoggedinUser();
+    const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(user?.getUid() ?? '')}`, { method: 'POST' });
+    const { authToken, uid } = res.ok ? await res.json() : {};
+    if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+    if (user?.getUid() !== uid) {
+      if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+      if (user) await CometChatUIKit.logout();
+      await CometChatUIKit.loginWithAuthToken(authToken);
+    }
+    createRoot(document.getElementById('root')!).render(<App />);
+  });
+```
+
+When someone signs out of your app, call `CometChatUIKit.logout()` too.
+
+Then replace your conversation list and conversation screen with the conversation list and the message view:
+
+```tsx title="src/ChatScreen.tsx"
+import { useState } from 'react';
+import type { User, Group, Conversation } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatProvider,
+  CometChatConversations,
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+} from '@cometchat/chat-uikit-react';
+
+export function ChatScreen() {
+  const [user, setUser] = useState<User>();
+  const [group, setGroup] = useState<Group>();
+  const open = (conversation: Conversation) => {
+    const withWhom = conversation.getConversationWith();
+    if (conversation.getConversationType() === 'user') { setUser(withWhom as User); setGroup(undefined); }
+    else { setGroup(withWhom as Group); setUser(undefined); }
+  };
+  return (
+    <CometChatProvider>
+      <div style={{ display: 'flex', height: '600px' }}>
+        <div style={{ width: 360 }}>
+          <CometChatConversations onItemClick={open} />
+        </div>
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+          {(user || group) && (
+            <>
+              <CometChatMessageHeader user={user} group={group} />
+              <CometChatMessageList user={user} group={group} />
+              <CometChatMessageComposer user={user} group={group} />
+            </>
+          )}
+        </div>
+      </div>
+    </CometChatProvider>
+  );
+}
+```
+
+Keep your routes. A route like `/conversations/:sid` can stay as it is: convert the conversation SID with
+`toCometChatId()` and existing links keep working after the import. A conversation that became a one-to-one
+conversation has no group, so keep the list of those conversations from the import on your server and open the
+conversation with the other user instead.
+
+A conversation list could show conversations the user belongs to that have no messages yet. `CometChatConversations` lists a
+conversation only once it has a message, so a group with imported members and no messages isn't there until someone
+writes in it. To reach those groups, add a list of the groups the user is in, for example in a second tab beside the
+conversations, and open a group from it the same way: `onOpen={(g) => { setGroup(g); setUser(undefined); }}`.
+
+```tsx title="src/RoomList.tsx"
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatGroups } from '@cometchat/chat-uikit-react';
+
+// Every group the user is in, including groups with no messages yet.
+const joinedGroups = new CometChat.GroupsRequestBuilder().joinedOnly(true).setLimit(30);
+
+export function RoomList({ onOpen }: { onOpen: (group: CometChat.Group) => void }) {
+  return <CometChatGroups groupsRequestBuilder={joinedGroups} onItemClick={onOpen} />;
+}
+```
+
+On other platforms, use the matching UI Kit: [React Native](/ui-kit/react-native/overview),
+[Flutter](/ui-kit/flutter/overview), [iOS](/ui-kit/ios/overview), [Android](/ui-kit/android/overview),
+[Angular](/ui-kit/angular/overview) or [Vue](/ui-kit/vue/overview). Each has its own set of
+components, so the names and how they fit together differ: look up the equivalent of each React component above in
+that UI Kit's docs.
+
+## Step 2: Replace the SDK calls
+
+If you keep your own screens, replace the SDK calls. Install `@cometchat/chat-sdk-javascript` (see the
+[JavaScript SDK](/sdk/javascript/overview)) and remove `@twilio/conversations`.
+
+<CodeGroup>
+```js Twilio
+import { Client } from '@twilio/conversations';
+
+const client = new Client(accessToken);
+await new Promise((resolve, reject) => {
+  client.once('initialized', resolve);
+  client.once('initFailed', ({ error }) => reject(error));
+});
+
+const onMessage = (message) => showMessage(message);
+client.on('messageAdded', onMessage);
+
+const conversation = await client.getConversationBySid(conversationSid);
+await conversation.sendMessage(text);
+
+const page = await conversation.getMessages(50);
+const messages = page.items;
+
+client.off('messageAdded', onMessage);
+```
+
+```js CometChat
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { toCometChatGroupId } from './chat-ids';
+
+const settings = new CometChat.AppSettingsBuilder()
+  .setRegion(COMETCHAT_REGION)
+  .autoEstablishSocketConnection(true)
+  .build();
+await CometChat.init(COMETCHAT_APP_ID, settings);
+const current = await CometChat.getLoggedinUser(); // kept in the browser: it may be the previous user's
+const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(current?.getUid() ?? '')}`, { method: 'POST' });
+const { authToken, uid } = res.ok ? await res.json() : {};
+if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+if (current?.getUid() !== uid) {
+  if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+  if (current) await CometChat.logout();
+  await CometChat.login(authToken);
+}
+
+CometChat.addMessageListener('chat', new CometChat.MessageListener({
+  onTextMessageReceived: (message) => showMessage(message),
+  onMediaMessageReceived: (message) => showMessage(message),
+}));
+
+const guid = toCometChatGroupId(conversation); // from the Twilio conversation's sid
+const sent = await CometChat.sendMessage(new CometChat.TextMessage(guid, text, CometChat.RECEIVER_TYPE.GROUP));
+showMessage(sent);
+
+const request = new CometChat.MessagesRequestBuilder().setGUID(guid).setLimit(50).build();
+const messages = await request.fetchPrevious();
+
+CometChat.removeMessageListener('chat');
+```
+</CodeGroup>
+
+For a one-to-one conversation (a Twilio conversation with two chat participants), use the other user's ID:
+`new CometChat.TextMessage(otherUid, text, CometChat.RECEIVER_TYPE.USER)` and
+`new CometChat.MessagesRequestBuilder().setUID(otherUid)`. A conversation that becomes one-to-one has no group, so keep
+the list of those conversations from the import on your server, and open the conversation with the other user instead.
+
+The two SDKs behave differently in a few places:
+
+- **Sending.** Twilio's `sendMessage()` resolves with the message's index, and the message itself arrives through
+  `messageAdded`. `CometChat.sendMessage()` resolves with the sent message, and the listener isn't called for your own
+  messages, so show the message from the promise. To make messages appear instantly, show a placeholder when the user
+  sends and replace it when the promise resolves. See [Send a message](/sdk/javascript/send-message).
+- **Paging.** Keep one `MessagesRequestBuilder` request per conversation and call `fetchPrevious()` on it for each older
+  page, where Twilio used `page.prevPage()`. See [Message history](/sdk/javascript/receive-message#message-history).
+- **Listeners.** Add each listener with a unique ID and remove it when the screen closes, or messages show up twice.
+- **Read state and typing.** Twilio's read horizon (`setAllMessagesRead()`, `lastReadMessageIndex`) becomes delivery
+  and read receipts, and `typing()` becomes typing indicators. See
+  [Delivery and read receipts](/sdk/javascript/delivery-read-receipts) and
+  [Typing indicators](/sdk/javascript/typing-indicators).
+- **Conversation list.** Instead of `client.getSubscribedConversations()`, fetch the user's recent conversations with
+  [`ConversationsRequestBuilder`](/sdk/javascript/retrieve-conversations).
+
+## Step 3: Import your users, conversations and messages
+
+Export your data with the Twilio Conversations REST API and import it with the CometChat
+[Data Import API](/rest-api/data-import). Run the import before you release the CometChat version of the app.
+
+### Export from Twilio
+
+The `twilio` server library reads the Conversations REST API and loads every page of a list for you. Create an API key
+in the Twilio Console and use the Conversations Service your app uses. With `autoRetry`, the library waits and tries
+again when Twilio answers with HTTP 429.
+
+```js
+import twilio from 'twilio';
+
+const client = twilio(TWILIO_API_KEY, TWILIO_API_SECRET, {
+  accountSid: TWILIO_ACCOUNT_SID,
+  autoRetry: true,
+  maxRetries: 5,
+});
+const service = client.conversations.v1.services(TWILIO_CONVERSATIONS_SERVICE_SID);
+
+const twilioUsers = await service.users.list({ pageSize: 100 });
+const conversations = await service.conversations.list({ pageSize: 100 });
+for (const c of conversations) {
+  c.chatParticipants = (await service.conversations(c.sid).participants.list({ pageSize: 100 }))
+    .filter((p) => p.identity);                     // SMS and WhatsApp participants have no identity
+  c.messages = await service.conversations(c.sid).messages.list({ order: 'asc', pageSize: 100 });
+}
+```
+
+Twilio media files are not public. The message lists each file's `sid`, and the
+[Media Content Service](https://www.twilio.com/docs/conversations-classic/api/media-resource) gives a download link for it that
+expires within minutes. Download each file while you export, store it somewhere you control, and import that URL.
+`storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent
+URL; store each file under its `sid`, so running the import again replaces the file instead of adding a copy.
+
+```js
+const MEDIA_API = 'https://mcs.us1.twilio.com/v1';
+const twilioAuth = `Basic ${Buffer.from(`${TWILIO_API_KEY}:${TWILIO_API_SECRET}`).toString('base64')}`;
+
+async function copyTwilioMedia(media) {
+  const res = await fetch(`${MEDIA_API}/Services/${TWILIO_CONVERSATIONS_SERVICE_SID}/Media/${media.sid}`, {
+    headers: { Authorization: twilioAuth },
+  });
+  if (!res.ok) throw new Error(`Twilio media ${media.sid}: ${res.status}`);
+  const { links } = await res.json();
+  const file = await fetch(links.content_direct_temporary);  // short-lived link: download it straight away
+  if (!file.ok) throw new Error(`Twilio media ${media.sid}: download ${file.status}`);
+  return storeFile(media.sid, media.filename, media.content_type, Buffer.from(await file.arrayBuffer()));
+}
+```
+
+### Convert messages
+
+Each Twilio message becomes one or more CometChat messages:
+
+- The message's text becomes a text message. A message with no text, only media, has no text message.
+- Each media file becomes its own image, video, audio or file message, depending on its MIME type.
+- A conversation with exactly two chat participants becomes a one-to-one conversation, and its messages go to the
+  other user. It stays a group if its history has messages from another chat user (someone who left), so those
+  messages aren't lost, or if the same two users have more than one such conversation, so their histories don't merge.
+- Every other conversation becomes a group, including one that everyone has left, so its history isn't lost.
+- Messages from `system`, or from SMS and WhatsApp participants, have no CometChat user, so they're left out.
+- The message's `attributes` are kept in `metadata.twilioAttributes`, next to its `twilioMessageSid`, so an attribute can't
+  overwrite the sid. When they're too big, the largest are left out, as for users and conversations.
+
+```js
+const parseAttributes = (json) => { try { return JSON.parse(json || '{}'); } catch { return {}; } };
+
+// The conversations that become one-to-one conversations. `identities` holds every chat identity.
+function findDirectConversations(conversations, identities) {
+  const pairOf = (c) => c.chatParticipants.map((p) => p.identity).sort().join(' ');
+  const candidates = conversations.filter((c) => c.chatParticipants.length === 2);
+  const count = new Map();
+  for (const c of candidates) count.set(pairOf(c), (count.get(pairOf(c)) ?? 0) + 1);
+  const direct = new Set();
+  for (const c of candidates.filter((c) => count.get(pairOf(c)) === 1)) {
+    // A conversation whose history has another chat user in it (someone who left) stays a group, so nothing is lost.
+    const pair = c.chatParticipants.map((p) => p.identity);
+    if (!c.messages.some((m) => identities.has(m.author) && !pair.includes(m.author))) direct.add(c.sid);
+  }
+  return direct;
+}
+
+async function toCometChatMessages(m, c, direct) {
+  const sender = toCometChatId(m.author);
+  let receiver = toCometChatGroupId(c);
+  if (direct) {
+    const pair = c.chatParticipants.map((p) => toCometChatId(p.identity));
+    if (!pair.includes(sender)) throw new Error(`${c.sid}: ${m.author} isn't one of the two participants`);
+    receiver = pair.find((uid) => uid !== sender);
+  }
+  const base = {
+    sender,
+    receiverType: direct ? 'user' : 'group',
+    receiver,
+    category: 'message',
+    sentAt: Math.floor(m.dateCreated.getTime() / 1000),     // seconds, not milliseconds
+  };
+  const metadata = fitMetadata(parseAttributes(m.attributes), { twilioMessageSid: m.sid });
+  const messages = [];
+  if (m.body?.trim()) messages.push({ ...base, muid: m.sid, type: 'text', data: { text: m.body, metadata } });
+  for (const [i, media] of (m.media ?? []).entries()) {
+    const mimeType = media.content_type || 'application/octet-stream';
+    const name = media.filename || media.sid;
+    const attachment = {
+      url: await copyTwilioMedia(media),
+      name,
+      mimeType,
+      extension: name.includes('.') ? name.split('.').pop() : (mimeType.split('/')[1] ?? 'bin'),
+      size: String(media.size ?? 0),
+    };
+    const type = ['image', 'video', 'audio'].find((t) => mimeType.startsWith(`${t}/`)) ?? 'file';
+    messages.push({ ...base, muid: `${m.sid}-media-${i}`, type, data: { attachments: [attachment], metadata } });
+  }
+  return messages;
+}
+```
+
+### Import into CometChat
+
+Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
+60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
+failed, so you can fix them and run the import again safely. Copy it from
+[Migrating from Socket.IO or Firebase](/fundamentals/migrating-from-socketio-firebase#step-1-import-users-rooms-and-members),
+along with the `cometchat()`, `serverBytes()` and `fitMetadata()` helpers from
+[Replace the access-token endpoint](#replace-the-access-token-endpoint).
+
+Use a separate working folder for each source and destination app. Run one importer at a time in that folder.
+If an older `not-removed.json` contains pending removals, back it up and verify the original provider, CometChat App ID,
+region and source room IDs. Wrap the verified entries as
+`{ "provider": "twilio", "appId": "...", "region": "...", "entries": [...] }`. Preserve each saved `guid` and `uid`
+and set its `source` to the original provider room ID.
+
+```js
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+// CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
+// app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
+const ARCHIVAL_MONTHS = 6;
+const MARGIN_MS = 60 * 60 * 1000; // an hour, because the boundary moves while a request is on its way
+// The oldest message time CometChat accepts right now, plus the margin. CometChat works it out in UTC.
+function oldestAccepted() {
+  if (ARCHIVAL_MONTHS === null) return 0;
+  const d = new Date();
+  d.setUTCMonth(d.getUTCMonth() - ARCHIVAL_MONTHS);
+  return d.getTime() + MARGIN_MS;
+}
+
+// Removals that fail are saved in not-removed.json. Read it before changing the destination.
+const journalScope = { provider: 'twilio', appId: COMETCHAT_APP_ID, region: COMETCHAT_REGION };
+function loadRemovalJournal() {
+  if (!existsSync('not-removed.json')) return { entries: [] };
+  const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
+  if (Array.isArray(journal) && journal.length === 0) return { entries: [] }; // empty legacy file
+  if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
+      journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
+    throw new Error('Check the original provider, CometChat App ID and region for not-removed.json. Use a separate folder for each import.');
+  }
+  return journal;
+}
+const savedJournal = loadRemovalJournal();
+const toRetry = new Map(); // guid -> { source, uids } whose removal failed on an earlier run
+for (const { guid, source, uid } of savedJournal.entries) {
+  if (typeof guid !== 'string' || !guid || typeof uid !== 'string' || !uid) {
+    throw new Error('Check the saved guid and uid in not-removed.json before retrying');
+  }
+  if (typeof source !== 'string' || !source || (toRetry.has(guid) && toRetry.get(guid).source !== source)) {
+    throw new Error(`Check the original provider ID for ${guid} in your export and correct its source in not-removed.json before retrying`);
+  }
+  if (!toRetry.has(guid)) toRetry.set(guid, { source, uids: [] });
+  toRetry.get(guid).uids.push(uid);
+}
+
+const SYSTEM_UID = 'twilio-system'; // owns every group: Twilio conversations have no owner
+
+// Stops before anything is imported if two Twilio IDs would become the same CometChat ID.
+function assertNoClashes(ids, reserved = []) {
+  const seen = new Map(reserved.map((id) => [id, '(reserved)']));
+  for (const id of ids) {
+    const converted = toCometChatId(id);
+    if (seen.has(converted)) throw new Error(`${id} and ${seen.get(converted)} both become ${converted}`);
+    seen.set(converted, id);
+  }
+}
+
+// Stops before anything is imported if a GUID this import uses already belongs to a CometChat group it didn't make.
+// A group from an earlier run of the import is fine: its metadata has the same `key`. `made`: [guid, source ID] pairs.
+async function assertGroupsAreOurs(made, key) {
+  const source = new Map(made);
+  // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
+  // each of those goes in a different request.
+  const requests = [];
+  const seen = new Map(); // a number -> how many GUIDs so far read as it
+  for (const guid of source.keys()) {
+    const number = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/.test(guid) ? String(Number(guid)) : null;
+    const round = number === null ? 0 : (seen.get(number) ?? 0);
+    if (number !== null) seen.set(number, round + 1);
+    (requests[round] ??= []).push(guid);
+  }
+  for (const guids of requests) {
+    for (let i = 0; i < guids.length; i += 100) {
+      const batch = guids.slice(i, i + 100);
+      // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
+      const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
+      const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      const foreign = found.filter((g) => g.metadata?.[key] !== source.get(g.guid)).map((g) => g.guid);
+      if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
+    }
+  }
+}
+
+// Every chat identity: Twilio users (including people who have left a conversation), plus participants with no user.
+const identities = new Map(twilioUsers.map((u) => [u.identity, u]));
+for (const c of conversations) for (const p of c.chatParticipants) if (!identities.has(p.identity)) identities.set(p.identity, null);
+const direct = findDirectConversations(conversations, identities);
+// Every other conversation with chat participants or chat history becomes a group, even if everyone has left it.
+const groupConversations = conversations.filter((c) => !direct.has(c.sid)
+  && (c.chatParticipants.length > 0 || c.messages.some((m) => identities.has(m.author))));
+assertNoClashes([...identities.keys()], [SYSTEM_UID]);
+await assertGroupsAreOurs(groupConversations.map((c) => [toCometChatGroupId(c), c.sid]), 'twilioConversationSid');
+
+// Claim every uid in your table (see Before you start), and the system user's so no one can sign in as it.
+for (const [uid, id] of [[SYSTEM_UID, '(system user)'], ...[...identities.keys()].map((id) => [toCometChatId(id), id])]) {
+  const owner = await db.chatIds.claim(uid, id);
+  if (owner !== id) throw new Error(`${uid} belongs to ${owner || 'a CometChat user not from Twilio'}, not ${id}`);
+}
+
+const userEntries = [{ uid: SYSTEM_UID, name: 'System' }];
+for (const [identity, u] of identities) {
+  const attributes = parseAttributes(u?.attributes);
+  const name = u?.friendlyName || identity;
+  userEntries.push({
+    uid: toCometChatId(identity),
+    name: fitName(name),
+    avatar: typeof attributes.avatar === 'string' ? attributes.avatar : undefined,
+    metadata: fitMetadata(attributes, { twilioIdentity: identity, fullName: fitName(name) !== name ? name : undefined }),
+  });
+}
+await importAll('users', userEntries, (u) => u.uid);
+
+await importAll('groups', groupConversations.map((c) => {
+  const name = c.friendlyName || c.uniqueName || 'Group';
+  return {
+    guid: toCometChatGroupId(c),
+    name: fitName(name),
+    type: 'private',
+    owner: SYSTEM_UID,
+    metadata: fitMetadata(parseAttributes(c.attributes), { twilioConversationSid: c.sid,
+      twilioUniqueName: c.uniqueName || undefined, fullName: fitName(name) !== name ? name : undefined }),
+  };
+}), (g) => g.guid);
+
+for (const c of groupConversations) {
+  const guid = toCometChatGroupId(c);
+  await importAll('members', c.chatParticipants.map((p) => {
+    const uid = toCometChatId(p.identity);
+    return { memberId: `${guid}_member_${uid}`, guid, uid, scope: 'participant' };
+  }), (m) => m.memberId);
+}
+
+const DATA_LIMIT = 66560; // CometChat refuses message data of this many bytes or more, as its server measures them
+// With advanced moderation on, it also refuses text of 5,120 bytes or more. If your app doesn't use advanced
+// moderation, set this to false so long messages are kept.
+const ADVANCED_MODERATION = true;
+const TEXT_LIMIT = ADVANCED_MODERATION ? 5120 : Infinity;
+// Whether CometChat accepts a message's data, as its server measures it.
+const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata ?? {}) < 5120
+  && serverBytes(data.text ?? '') < TEXT_LIMIT;
+
+// Importing a message from someone who isn't in the group adds them to it. This removes them again: every sender
+// who isn't in `keep`. It tries every one and returns the removals that failed.
+async function removeFormerMembers(guid, keep, senders) {
+  const failed = [];
+  for (const uid of new Set(senders)) {
+    if (keep.has(uid)) continue;
+    try {
+      await cometchat('DELETE', `/groups/${guid}/members/${uid}`);
+    } catch (err) {
+      // Already removed on an earlier run.
+      if (err.code !== 'ERR_NOT_A_MEMBER' && err.code !== 'ERR_GUID_NOT_FOUND') failed.push({ guid, uid, error: err.message });
+    }
+  }
+  return failed;
+}
+const directMembers = new Map(); // original room ID -> current participants who keep access to its earlier group history
+const notRemoved = []; // former members whose removal failed on this run: the import stops with an error at the end
+// Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
+const saveNotRemoved = () => {
+  const entries = [...notRemoved,
+    ...[...toRetry].flatMap(([guid, { source, uids }]) => uids.map((uid) => ({ guid, source, uid })))];
+  writeFileSync('not-removed.json.tmp', JSON.stringify({ ...journalScope, entries }, null, 2));
+  renameSync('not-removed.json.tmp', 'not-removed.json');
+};
+// Removes a group's former members, with those whose removal failed last time, and saves the ones that failed.
+async function removeAndSave(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) {
+    console.log(`Not retried in ${guid}: the saved entries belong to another source group`, saved.uids);
+    toRetry.delete(guid);
+  }
+  const failed = await removeFormerMembers(guid, keep, [...senders, ...(toRetry.get(guid)?.uids ?? [])]);
+  toRetry.delete(guid);
+  if (failed.length) console.log(`${failed.length} former members could not be removed from ${guid}`, failed);
+  for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
+  saveNotRemoved();
+}
+
+const leftOut = []; // messages older than the archival period and its margin, per conversation
+const tooBig = []; // messages CometChat would refuse, and why
+const trimmedMessages = []; // messages imported without some of their attributes
+let nearCutoff = 0; // messages within MARGIN_MS of the limit, left out to be safe (not counted in leftOut)
+for (const c of [...conversations.filter((c) => direct.has(c.sid)), ...groupConversations]) {
+  const isDirect = direct.has(c.sid);
+  if (isDirect) directMembers.set(c.sid, new Set(c.chatParticipants.map((participant) => toCometChatId(participant.identity))));
+  // Authors with no CometChat user are left out: system, SMS and WhatsApp.
+  const chatMessages = c.messages.filter((m) => identities.has(m.author));
+  // The oldest accepted time moves on while the import runs, so check again just before importing.
+  const from = oldestAccepted();
+  const recent = chatMessages.filter((m) => m.dateCreated.getTime() >= from);
+  const near = chatMessages.filter((m) => m.dateCreated.getTime() < from && m.dateCreated.getTime() >= from - MARGIN_MS).length;
+  const tooOld = chatMessages.length - recent.length - near;
+  if (tooOld) leftOut.push({ conversation: c.sid, messages: tooOld });
+  nearCutoff += near;
+  const messages = [];
+  for (const m of recent) {
+    for (const message of await toCometChatMessages(m, c, isDirect)) {
+      if (!fits(message.data)) {
+        tooBig.push({ conversation: c.sid, id: message.muid, reason: "over CometChat's size limits" });
+        continue;
+      }
+      messages.push(message);
+      const { twilioAttributesOmitted: fields, omittedAttributeCount: count } = message.data.metadata;
+      if (fields || count) trimmedMessages.push({ conversation: c.sid, id: message.muid, fields, count });
+    }
+  }
+  try {
+    await importAll('messages', messages, (m) => m.muid);
+  } finally {
+    // Also when some messages failed, so nobody stays in a group they had left while you fix the import.
+    if (!isDirect) {
+      const current = new Set(c.chatParticipants.map((p) => toCometChatId(p.identity)));
+      await removeAndSave(toCometChatGroupId(c), c.sid, current, messages.map((m) => m.sender));
+    }
+  }
+}
+
+// Saved removals for groups this run didn't import as groups. Only in a group this import made: one deleted since, or
+// that is no longer the group made for that ID, is left alone and dropped from the file.
+for (const [guid, { source }] of [...toRetry]) {
+  const group = await cometchat('GET', `/groups/${encodeURIComponent(guid)}`).catch((err) => {
+    if (err.code === 'ERR_GUID_NOT_FOUND') return null;
+    throw err;
+  });
+  if (group?.metadata?.twilioConversationSid === source) await removeAndSave(guid, source, directMembers.get(source) ?? new Set(), []);
+  else {
+    console.log(`Not retried in ${guid}: the group was deleted, or isn't the one this import made`, toRetry.get(guid).uids);
+    toRetry.delete(guid);
+    saveNotRemoved();
+  }
+}
+
+const tooOldTotal = leftOut.reduce((sum, c) => sum + c.messages, 0);
+console.log(`${tooOldTotal} messages older than your app's archival period were left out`, leftOut);
+if (nearCutoff) {
+  console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
+}
+if (tooBig.length) console.log(`${tooBig.length} messages were over CometChat's size limits and were left out`, tooBig);
+if (trimmedMessages.length) {
+  console.log(`${trimmedMessages.length} messages were imported without some of their fields, which were too big`, trimmedMessages);
+}
+if (notRemoved.length) {
+  console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
+  throw new Error('Some former members are still in their groups: run the import again to remove them');
+}
+```
+
+Things to know about the import:
+
+- **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
+  once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
+  Deactivating users in CometChat doesn't free room.
+- **Messages older than your app's archival period are rejected.** The period is 6 months by default, and CometChat can
+  change it for your app: set `ARCHIVAL_MONTHS` to match, or to `null` if your app keeps all history. The import counts
+  the messages it leaves out for that reason, in each conversation and in total. CometChat counts the months in UTC,
+  and the limit moves while a request is on its way, so the import also leaves out messages within an hour of it and
+  says how many, separately: they aren't in the total. To bring older history, contact CometChat.
+- **Former participants stay out.** Importing a message from someone who has left a conversation adds them to the
+  group, so the import removes them again afterwards. If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry the entries
+  in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its current
+  participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay.
+- **Groups are owned by a system user.** Twilio conversations have no owner, so every group is owned by `twilio-system`
+  and every participant is imported as a participant. If you gave some participants a Twilio role with more rights,
+  map that role to the `admin` or `moderator` scope.
+- **Conversations everyone has left** become groups with no members but the system user, so their history is kept and
+  no one can read it until you add members. A conversation with no chat participants and no messages from chat users
+  has nothing to import and is left out.
+- **Long names and large attributes.** Names over 100 characters are cut, and the full name is kept in
+  `metadata.fullName`. A user's, conversation's or message's attributes are kept in `metadata.twilioAttributes`.
+  Twilio allows up to 16 KB of attributes on users and conversations and up to 4 KiB on messages, but CometChat
+  metadata must stay under 5 KB, measured as its server encodes it (an emoji takes 12 bytes), so even a message's
+  attributes can be too big. When it doesn't fit, the import leaves out the largest attributes and lists their names in
+  `twilioAttributesOmitted`. A full name too long to fit even without them is left out as well, and `fullNameOmitted`
+  is set. If the list doesn't fit, it lists as many names as fit and puts the number left out in
+  `omittedAttributeCount`.
+- **Large messages.** CometChat measures a message the same way. A message's attributes are fitted like a user's, and
+  the import lists the messages that lost some. Messages with 66,560 bytes of data or more are left out and listed.
+  With advanced moderation on, CometChat also refuses text of 5,120 bytes or more, as its server measures it, so those
+  messages are left out and listed too; set `ADVANCED_MODERATION` to `false` if your app doesn't use it.
+- **Closed conversations** become ordinary groups that members can post in. Leave a closed conversation out of the
+  import if no one should post in it.
+- **Reactions and read state.** Reactions have no import fields. An imported message can have one `deliveredAt` and one
+  `readAt` time, but not who received or read it, so per-participant receipts and Twilio read horizons
+  (`lastReadMessageIndex`) aren't imported. See [Import messages](/rest-api/data-import-apis/messages/import-messages)
+  for every field.
+- **Large services.** `list()` loads every item into memory. For very large services, use `each()` or
+  `page()` instead and import as you go.
+
+## Step 4: Switch over
+
+The simplest switch is a short maintenance window: stop sending to Twilio, run the import, release the CometChat
+version of your app, and require users to update. Rehearse the whole import first in a separate CometChat test app.
+Then run the real import once, in the window, into your production app: a second run into the same app doesn't pick up
+edits, deletions, participants who left, or changes to which conversations become one-to-one since the first run.
+
+If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new
+Twilio message to CometChat (with the `onMessageAdded` webhook), and each CometChat message back to Twilio. The
+[Socket.IO and Firebase guide](/fundamentals/migrating-from-socketio-firebase#step-2-mirror-new-messages-both-ways)
+shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
+
+Once everyone has moved, remove the Twilio webhooks, the access-token endpoint and the Twilio environment variables.
+
+## Related
+
+- [Data Import and Migration](/fundamentals/data-import-and-migration)
+- [Migrate with Agent Skills](/migrate-with-agent-skills)
+- [Webhooks](/fundamentals/webhooks)
+- [Properties and constraints](/articles/properties-and-constraints)
