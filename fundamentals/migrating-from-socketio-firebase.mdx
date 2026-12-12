@@ -1,0 +1,881 @@
+---
+title: "Migrating from Socket.IO or Firebase"
+sidebarTitle: "From Socket.IO or Firebase"
+description: "Move a chat built on Socket.IO or Firebase to CometChat without breaking older app versions: import users and rooms, mirror new messages both ways, import the history, then switch over."
+canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-socketio-firebase"
+---
+
+A chat built on Socket.IO or Firebase works well at first. Then come the features users expect from a chat app,
+such as unread counts, read receipts, threads, push notifications and moderation, and each one is more code for
+you to build and run.
+
+This guide shows what CometChat gives you in place of that code. It also shows how to move your users and
+messages to CometChat while older versions of your app keep working. Older versions stay on your current backend,
+new versions use CometChat, and both see the same conversations until everyone has upgraded.
+
+## What you no longer have to build
+
+| Feature | With Socket.IO or Firebase | With CometChat |
+| --- | --- | --- |
+| Message history and paging | Store messages, write paging queries | [Message history](/sdk/javascript/receive-message#message-history) |
+| Unread counts | Track the last message each user read in each room | [Unread message count](/sdk/javascript/receive-message#unread-message-count) |
+| Conversation list | Keep a last message and an unread count per room | [Retrieve conversations](/sdk/javascript/retrieve-conversations) |
+| Delivery and read receipts | Extra events, extra storage | [Delivery and read receipts](/sdk/javascript/delivery-read-receipts) |
+| Typing indicators | Extra events | [Typing indicators](/sdk/javascript/typing-indicators) |
+| Online status | Track connections across servers | [User presence](/sdk/javascript/user-presence) |
+| Threads and reactions | New data model and events | [Threaded messages](/sdk/javascript/threaded-messages), [Reactions](/sdk/javascript/reactions) |
+| Search | A search index | [Search messages](/sdk/javascript/receive-message#search-messages) |
+| Push notifications | FCM/APNs integration and muting rules | [Push notifications](/notifications/push-overview) |
+| Moderation | Filters, reports, a review queue | [Moderation](/moderation/overview) |
+| Chat screens | Build every screen | [UI Kits](/ui-kit/react/overview) |
+
+## How the migration works
+
+Your older app versions keep talking to your current backend until users upgrade. To keep everyone in the same
+conversations during that time, your backend copies each new message to CometChat, and CometChat sends each message
+from the new app back to your backend through a webhook.
+
+<Steps>
+  <Step title="Import users, rooms and members">
+    Create every user, room and room member in CometChat with the IDs you already use. CometChat only accepts a
+    message from a user who is a member of the group, so this comes first.
+  </Step>
+  <Step title="Mirror new messages both ways">
+    Your backend sends each new message to CometChat. A CometChat webhook sends each message from the new app to your
+    backend.
+  </Step>
+  <Step title="Import the message history">
+    Import the messages that were sent before mirroring started. Messages that were already mirrored are skipped.
+  </Step>
+  <Step title="Release the new app">
+    New app versions log in to CometChat with an auth token from your server.
+  </Step>
+  <Step title="Switch off the old backend">
+    Once nobody uses the older versions, remove the webhook and stop mirroring.
+  </Step>
+</Steps>
+
+## Before you start
+
+- Create a CometChat app and note its **App ID**, **Region** and a **REST API key** (Dashboard → Credentials). The REST
+  API key has full access to your app: keep it on your server and never ship it in an app.
+- Map your data to CometChat:
+
+  | Your app | CometChat |
+  | --- | --- |
+  | User | User, with your user ID as its `uid` |
+  | Room or channel | Group, with your room ID as its `guid` |
+  | One-to-one chat | A conversation between two users: send with `receiverType: 'user'` and the other user's `uid` as `receiver` |
+  | Message | Message, with your message ID as its `muid` |
+
+- Check your IDs. A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
+  [lowercased automatically](/articles/properties-and-constraints). Mixed-case IDs, like Firebase Auth UIDs and
+  Firestore document IDs, work as they are: send them unchanged and CometChat finds the same user or group. Messages
+  and webhooks return the lowercased ID, though, so keep a map on your server from the lowercased ID back to your own
+  (shown below). Two IDs that differ only in case would become the same CometChat user or group, and the map refuses
+  them. An ID with any other character, such as an email address, has to be mapped to a valid one first.
+
+All the server code below calls the CometChat REST API through this helper:
+
+```js
+const COMETCHAT_API = `https://${COMETCHAT_APP_ID}.api-${COMETCHAT_REGION}.cometchat.io/v3`;
+
+async function cometchat(method, path, body, onBehalfOf) {
+  const headers = { apikey: COMETCHAT_REST_API_KEY, 'content-type': 'application/json' };
+  if (onBehalfOf) headers.onBehalfOf = onBehalfOf; // act as this user
+  const res = await fetch(`${COMETCHAT_API}${path}`, { method, headers, body: body && JSON.stringify(body) });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status} ${JSON.stringify(json.error ?? json)}`), { code: json.error?.code, status: res.status });
+  return json.data;
+}
+```
+
+## Step 1: Import users, rooms and members
+
+Use the [Data Import API](/rest-api/data-import). It takes up to 50 entries per request and 60 requests per minute,
+and reports a result for each entry. Entries that already exist come back as `ERR_UID_ALREADY_EXISTS`,
+`ERR_GUID_ALREADY_EXISTS`, `ERR_ALREADY_JOINED` or `ERR_IMPORT_MUID_ALREADY_EXISTS`, so you can run an import again
+safely.
+
+<Note>
+How many users you can import depends on your CometChat plan. Users over the limit fail with
+`ERR_PLAN_QUOTA_RESTRICTION`, and once the app is full every user import request is refused with HTTP 402, so check
+your plan before a large import. Deactivating users doesn't free room.
+</Note>
+
+```js
+const ALREADY_IMPORTED = new Set([
+  'ERR_UID_ALREADY_EXISTS', 'ERR_GUID_ALREADY_EXISTS', 'ERR_ALREADY_JOINED', 'ERR_IMPORT_MUID_ALREADY_EXISTS',
+]);
+
+// kind is 'users', 'groups', 'members' or 'messages'; keyOf returns each entry's key.
+// Stops with an error, after trying every entry, if any entry failed.
+async function importAll(kind, entries, keyOf) {
+  // Two entries with the same key (CometChat lowercases it) would be sent as one, or the second skipped as already
+  // imported, without an error. Stop instead.
+  const keys = new Map();
+  for (const entry of entries) {
+    const key = String(keyOf(entry)).toLowerCase();
+    if (keys.has(key)) throw new Error(`${kind}: two entries have the key ${key}: ${JSON.stringify([keys.get(key), entry]).slice(0, 500)}`);
+    keys.set(key, entry);
+  }
+  const failed = [];
+  for (let i = 0; i < entries.length; i += 50) {
+    const batch = Object.fromEntries(entries.slice(i, i + 50).map((entry) => [keyOf(entry), entry]));
+    const res = await fetch(`${COMETCHAT_API}/data_import/${kind}`, {
+      method: 'POST',
+      headers: { apikey: COMETCHAT_REST_API_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ [kind]: batch }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!json.data) throw new Error(`${kind}: ${res.status} ${JSON.stringify(json.error ?? json)}`); // safe to re-run
+    for (const key of Object.keys(batch)) {
+      const result = json.data[key] ?? json.data[key.toLowerCase()]; // results come back under the lowercased ID
+      if (!result) failed.push({ key, error: 'no result returned' });
+      else if (!result.success && !ALREADY_IMPORTED.has(result.error?.code)) failed.push({ key, error: result.error });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000)); // stay under 60 requests per minute
+  }
+  if (failed.length) {
+    console.error(`${kind}: ${failed.length} failed`, failed);
+    throw new Error(`${kind}: ${failed.length} entries failed. Fix them and run the import again.`);
+  }
+}
+```
+
+`importAll` stops the import when an entry fails, so later steps don't run on missing users or groups. Fix the cause
+and run the import again: entries that already made it are skipped.
+
+An import that finds a group already there treats it as its own, so check first that no room ID is taken by a group
+something else made in your CometChat app. The groups this guide makes carry their room's ID in `metadata.roomId`:
+
+```js
+// Stops before anything is imported if a room's ID already belongs to a CometChat group this import didn't make.
+// `rooms`: your room IDs. CometChat lowercases GUIDs, so they are compared lowercased.
+async function assertGroupsAreOurs(rooms) {
+  const room = new Map(rooms.map((id) => [id.toLowerCase(), id]));
+  // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
+  // each of those goes in a different request.
+  const requests = [];
+  const seen = new Map(); // a number -> how many GUIDs so far read as it
+  for (const guid of room.keys()) {
+    const number = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/.test(guid) ? String(Number(guid)) : null;
+    const round = number === null ? 0 : (seen.get(number) ?? 0);
+    if (number !== null) seen.set(number, round + 1);
+    (requests[round] ??= []).push(guid);
+  }
+  for (const guids of requests) {
+    for (let i = 0; i < guids.length; i += 100) {
+      const batch = guids.slice(i, i + 100);
+      // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
+      const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
+      const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      const foreign = found.filter((g) => g.metadata?.roomId !== room.get(g.guid)).map((g) => g.guid);
+      if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
+    }
+  }
+}
+```
+
+Then read your users and rooms and import them. A group's owner becomes a member when the group is imported.
+
+<Tabs>
+  <Tab title="Firebase">
+    The ID map is a Firestore collection that only your server writes. The webhook in Step 2 uses it to turn a
+    lowercased CometChat ID back into your Firebase ID.
+
+    ```js
+    import { initializeApp } from 'firebase-admin/app';
+    import { getAuth } from 'firebase-admin/auth';
+    import { getFirestore } from 'firebase-admin/firestore';
+
+    initializeApp();
+    const idMap = getFirestore().collection('cometchatIds');
+
+    // Saves the lowercased ID -> your ID. Refuses two of your IDs that differ only in case, and the user ID
+    // app_system, which CometChat keeps for itself.
+    async function rememberId(kind, id) {
+      if (kind === 'user' && id.toLowerCase() === 'app_system') throw new Error('app_system is CometChat\'s own user ID');
+      const ref = idMap.doc(`${kind}_${id.toLowerCase()}`);
+      await getFirestore().runTransaction(async (tx) => {
+        const saved = await tx.get(ref);
+        if (saved.exists && saved.get('id') !== id) throw new Error(`${kind} ${id} clashes with ${saved.get('id')}`);
+        tx.set(ref, { id });
+      });
+    }
+    const originalId = async (kind, cometchatId) => (await idMap.doc(`${kind}_${cometchatId}`).get()).get('id');
+
+    const users = [];
+    let pageToken;
+    do {
+      const page = await getAuth().listUsers(1000, pageToken);
+      users.push(...page.users.map((u) => ({ uid: u.uid, name: u.displayName ?? u.uid })));
+      pageToken = page.pageToken;
+    } while (pageToken);
+
+    const rooms = (await getFirestore().collection('rooms').get()).docs;
+    const groups = rooms.map((room) => ({
+      guid: room.id,
+      name: room.get('name'),
+      type: 'private',
+      owner: room.get('createdBy'),
+      metadata: { roomId: room.id },
+    }));
+    const members = rooms.flatMap((room) => room.get('members')
+      .filter((uid) => uid !== room.get('createdBy'))
+      .map((uid) => ({ memberId: `${room.id}_member_${uid}`, guid: room.id, uid, scope: 'participant' })));
+
+    for (const u of users) await rememberId('user', u.uid);
+    for (const g of groups) await rememberId('group', g.guid);
+    await assertGroupsAreOurs(groups.map((g) => g.guid));
+    await importAll('users', users, (u) => u.uid);
+    await importAll('groups', groups, (g) => g.guid);
+    await importAll('members', members, (m) => m.memberId);
+    ```
+  </Tab>
+  <Tab title="Socket.IO">
+    Read the users and rooms from your own database, in the same shape. Keep the ID map in your database too: a table
+    from the lowercased ID to your ID, which refuses two IDs that differ only in case and the user ID `app_system`.
+
+    ```js
+    const users = (await db.users.findAll()).map((u) => ({ uid: u.id, name: u.name }));
+    const rooms = await db.rooms.findAll();
+    const groups = rooms.map((room) => ({
+      guid: room.id, name: room.name, type: 'private', owner: room.ownerId, metadata: { roomId: room.id },
+    }));
+    const members = rooms.flatMap((room) => room.memberIds
+      .filter((uid) => uid !== room.ownerId)
+      .map((uid) => ({ memberId: `${room.id}_member_${uid}`, guid: room.id, uid, scope: 'participant' })));
+
+    // The same name as on Firebase, so the code below works with both.
+    const rememberId = (kind, id) => db.cometchatIds.remember(kind, id);
+
+    for (const u of users) await rememberId('user', u.uid);
+    for (const g of groups) await rememberId('group', g.guid);
+    await assertGroupsAreOurs(groups.map((g) => g.guid));
+    await importAll('users', users, (u) => u.uid);
+    await importAll('groups', groups, (g) => g.guid);
+    await importAll('members', members, (m) => m.memberId);
+    ```
+  </Tab>
+</Tabs>
+
+From now on, also create users and rooms in CometChat when your backend creates them, and add or remove members when
+a room's members change. Otherwise messages in a new room can't be mirrored, because CometChat refuses a message from a
+user who isn't a member (`ERR_NOT_A_MEMBER`). Use [Create user](/rest-api/users/create),
+[Create group](/rest-api/groups/create) and [Add members](/rest-api/group-members/add-members), and add each new ID to
+the map:
+
+```js
+await rememberId('user', user.id);
+await cometchat('POST', '/users', { uid: user.id, name: user.name });
+
+await rememberId('group', room.id);
+await cometchat('POST', '/groups', { guid: room.id, name: room.name, type: 'private', owner: room.ownerId, metadata: { roomId: room.id } });
+await cometchat('POST', `/groups/${room.id}/members`, { participants: otherMemberIds });
+```
+
+Start doing this before you run the import above, so a change made while the import runs isn't missed. Adding a
+member who is already in the group, or creating a user who already exists, returns an error you can ignore. Someone who
+leaves a room while the import runs can be added back by the import; Step 3 makes each group's members match the room
+again after the history import.
+
+## Step 2: Mirror new messages both ways
+
+### From your backend to CometChat
+
+Wherever your backend stores a new message, send it to CometChat with [Send message](/rest-api/messages/send-message),
+on behalf of the user who wrote it. Use your own message ID as the `muid`, and mark the message so the webhook in the
+next section can recognise it. The mark signs the message's ID, group, sender and text with a server secret (here the
+REST API key), so a user can't put it on a message of their own.
+
+<Tabs>
+  <Tab title="Firebase">
+    A Cloud Function that runs for each new message in Firestore. In Cloud Functions, configuration is read when the
+    function runs, so the `cometchat()` helper reads it with `.value()`:
+
+    ```js
+    import { createHmac } from 'node:crypto';
+    import { initializeApp } from 'firebase-admin/app';
+    import { FieldValue, getFirestore } from 'firebase-admin/firestore';
+    import { onDocumentCreated } from 'firebase-functions/v2/firestore';
+    import { defineSecret, defineString } from 'firebase-functions/params';
+
+    initializeApp();
+    const COMETCHAT_APP_ID = defineString('COMETCHAT_APP_ID');
+    const COMETCHAT_REGION = defineString('COMETCHAT_REGION');
+    const COMETCHAT_REST_API_KEY = defineSecret('COMETCHAT_REST_API_KEY');
+    const MIRROR_STARTED_AT = defineString('MIRROR_STARTED_AT'); // when this function went live, e.g. 2026-12-01T09:00:00Z
+
+    async function cometchat(method, path, body, onBehalfOf) {
+      const headers = { apikey: COMETCHAT_REST_API_KEY.value(), 'content-type': 'application/json' };
+      if (onBehalfOf) headers.onBehalfOf = onBehalfOf; // act as this user
+      const api = `https://${COMETCHAT_APP_ID.value()}.api-${COMETCHAT_REGION.value()}.cometchat.io/v3`;
+      const res = await fetch(`${api}${path}`, { method, headers, body: body && JSON.stringify(body) });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status} ${JSON.stringify(json.error ?? json)}`), { code: json.error?.code, status: res.status });
+      return json.data;
+    }
+
+    // Marks a message as one this backend sent: signs its ID, group, sender and text, so a user can't put the mark on a
+    // message of their own. CometChat returns IDs lowercased, so the IDs are signed lowercased.
+    const legacyMark = (id, receiver, sender, text) => createHmac('sha256', COMETCHAT_REST_API_KEY.value())
+      .update([id, receiver.toLowerCase(), sender.toLowerCase(), text].join('\n')).digest('hex');
+    const CLAIM_TIMEOUT_MS = 5 * 60 * 1000; // longer than the function's timeout (60 seconds by default)
+
+    export const mirrorToCometChat = onDocumentCreated(
+      // retry: a failed run is tried again, so a send that CometChat refused for a moment isn't lost
+      { document: 'rooms/{roomId}/messages/{messageId}', secrets: [COMETCHAT_REST_API_KEY], retry: true },
+      async (event) => {
+        const message = event.data.data();
+        const { roomId, messageId } = event.params;
+        if (message.mirroredFrom === 'cometchat') return; // written by the webhook below
+        if (message.createdAt.toMillis() < Date.parse(MIRROR_STARTED_AT.value())) return; // Step 3 imports it
+        // Claim the message, so two deliveries of the same event can't both send it.
+        const claim = await getFirestore().runTransaction(async (tx) => {
+          const doc = await tx.get(event.data.ref);
+          if (doc.get('cometchatId') || doc.get('mirrorUncertain')) return 'done';   // mirrored, or being checked
+          const since = doc.get('mirroringAt');
+          if (since && Date.now() - since.toMillis() < CLAIM_TIMEOUT_MS) return 'busy'; // another run is sending it
+          // A claim older than that belongs to a run that stopped. It may have sent the message, so don't send it
+          // again: mark it for the check below.
+          if (since) { tx.update(event.data.ref, { mirrorUncertain: true, mirroringAt: FieldValue.delete() }); return 'done'; }
+          tx.update(event.data.ref, { mirroringAt: FieldValue.serverTimestamp() });
+          return 'claimed';
+        });
+        if (claim === 'done') return;
+        // Fail, so Firebase delivers the event again later. By then the other run has finished, or its claim has expired
+        // and the retry marks the message for the check below.
+        if (claim === 'busy') throw new Error(`${messageId} is being mirrored by another run`);
+        let sent;
+        try {
+          sent = await cometchat('POST', '/messages', {
+            receiver: roomId,                  // the room's ID is the CometChat group's GUID
+            receiverType: 'group',
+            category: 'message',
+            type: 'text',
+            muid: messageId,                   // keep your own message ID
+            data: {
+              text: message.text,
+              metadata: { legacyId: messageId, legacyMark: legacyMark(messageId, roomId, message.senderId, message.text) },
+            },
+          }, message.senderId);                // sent on behalf of the original sender
+        } catch (err) {
+          if (err.status >= 400 && err.status < 500) {
+            // CometChat refused it, so it wasn't sent: release the claim and fail, and the retry sends it.
+            await event.data.ref.update({ mirroringAt: FieldValue.delete() });
+            throw err;
+          }
+          // No answer, or a server error: it may have been sent. Mark it for the check below instead of sending again.
+          await event.data.ref.update({ mirrorUncertain: true, mirroringAt: FieldValue.delete() });
+          console.error('mirror uncertain', messageId, err.message);
+          return;
+        }
+        await event.data.ref.update({ cometchatId: sent.id, mirroringAt: FieldValue.delete() }); // mirrored
+      },
+    );
+    ```
+  </Tab>
+  <Tab title="Socket.IO">
+    ```js
+    import { createHmac } from 'node:crypto';
+
+    // Marks a message as one this backend sent: signs its ID, group, sender and text, so a user can't put the mark on a
+    // message of their own. CometChat returns IDs lowercased, so the IDs are signed lowercased.
+    const legacyMark = (id, receiver, sender, text) => createHmac('sha256', COMETCHAT_REST_API_KEY)
+      .update([id, receiver.toLowerCase(), sender.toLowerCase(), text].join('\n')).digest('hex');
+    // A time after this code went live, e.g. 2026-12-01T09:00:00Z. Step 3 imports the messages from before it.
+    const MIRROR_STARTED_AT = Date.parse(process.env.MIRROR_STARTED_AT);
+
+    async function mirrorToCometChat(message) {
+      const sent = await cometchat('POST', '/messages', {
+        receiver: message.roomId,          // the room's ID is the CometChat group's GUID
+        receiverType: 'group',
+        category: 'message',
+        type: 'text',
+        muid: message.id,                  // keep your own message ID
+        data: {
+          text: message.text,
+          metadata: { legacyId: message.id, legacyMark: legacyMark(message.id, message.roomId, message.senderId, message.text) },
+        },
+      }, message.senderId);                // sent on behalf of the original sender
+      return sent.id;                      // store it: a message with an ID is mirrored
+    }
+
+    io.on('connection', (socket) => {
+      const userId = socket.data.userId;                 // set by your auth middleware from a verified session
+      socket.on('message', async ({ roomId, text }) => {
+        if (!(await db.rooms.isMember(roomId, userId))) return; // your existing access check
+        const message = { id: randomUUID(), roomId, senderId: userId, text, sentAt: Date.now() };
+        await db.messages.save(message);               // your existing code
+        io.to(roomId).emit('message', message);        // your existing code
+        if (message.sentAt < MIRROR_STARTED_AT) return; // Step 3 imports it
+        try {
+          message.cometchatId = await mirrorToCometChat(message);
+          await db.messages.save(message);
+        } catch (err) {
+          // Refused (4xx): not sent, so retry it later. No answer or a server error: it may have been sent, so check first.
+          const refused = err.status >= 400 && err.status < 500;
+          console.error(refused ? 'mirror refused, retry later' : 'mirror uncertain, check before retrying', message.id, err.message);
+        }
+      });
+    });
+    ```
+  </Tab>
+</Tabs>
+
+The mirror sends messages on behalf of `senderId`, so make sure a user can only send as themselves: take the sender
+from a verified session, as above. With Firestore, use security rules that only let a user create a message whose
+`senderId` is their own `request.auth.uid` and whose `createdAt` is `request.time` (the server's clock), and never set
+`mirroredFrom`, `mirroringAt`, `mirrorUncertain` or `cometchatId`. Users must not read or write `cometchatDeferred`
+(Step 2's webhook) at all. Set `MIRROR_STARTED_AT` to a time after the mirror is
+live: messages created before it are left to the history import in Step 3, so no message is both mirrored and imported.
+
+<Warning>
+Send message does not reject a repeated `muid`, so sending the same message twice creates two messages. Store the
+CometChat message ID as soon as the send succeeds, and retry only the messages that CometChat refused. When you can't
+tell whether a send went through (no answer, a server error, or a run that stopped after claiming the message), don't
+send it again until you have checked: the Firebase mirror marks these messages `mirrorUncertain`. Check them with a
+scheduled job, together with any message whose `mirroringAt` is older than `CLAIM_TIMEOUT_MS` (a run that stopped after
+claiming it, if Firebase stopped retrying the event), using `findMirrored()` below. If it returns an ID, save it as
+`cometchatId`; if the message was not sent, send it again and save the ID. Then clear `mirrorUncertain` and
+`mirroringAt`. If it can't tell, change nothing: the next run checks again, and a message that stays unclear for a day
+is one to look at yourself.
+</Warning>
+
+`findMirrored()` reads the sender's messages in the group oldest first, every page from just before the message was
+created, and takes the first one whose `muid` is the message's ID. An edit can't change a message's `muid` or sender,
+and the mirror sent its message before anyone could copy it, so that first message is the only one that can be the
+mirror's. It is the mirror's if it still carries a valid mark, or if the webhook below kept its `message_sent` event:
+the webhook keeps an event only when the message carried a valid mark when it was sent, and a later edit doesn't change
+what it kept. Otherwise it can't tell. The message may have been edited before the webhook saw it, or the sender may
+have sent a message with that `muid` themselves. Leaving it unclear is safer than either guess: taking a message the
+mirror didn't send would hide it, and sending again would show the message twice. CometChat message IDs can be larger
+than JavaScript numbers hold exactly, so they are compared as strings, never with `Number()`. Messages imported later can have
+higher IDs but older send times, so after the first page the lookup pages by the last message's ID alone, which
+CometChat follows in send order.
+
+```js
+// What happened to `message` ({ id, roomId, senderId, sentAt } with sentAt in milliseconds): { id } of the mirror's
+// message, { notSent: true } if the mirror's message isn't there, or { unclear: true } if it can't tell.
+// keptIds: the CometChat IDs of the events the webhook kept for this message (cometchatDeferred entries whose legacyId
+// is message.id).
+async function findMirrored(message, keptIds) {
+  const sender = message.senderId.toLowerCase();                       // CometChat lowercases IDs
+  const from = Math.floor(message.sentAt / 1000) - 5 * 60;             // 5 minutes early, for clock differences
+  const query = `sender=${encodeURIComponent(sender)}&affix=append&limit=100`;
+  let first;
+  // Oldest first, every page. The first page starts at `from`; the next ones carry on after the last message seen and
+  // drop fromTimestamp, because with fromTimestamp CometChat compares the id cursor as a number but sorts by send time.
+  for (let after; ;) {
+    const page = await cometchat('GET', `/groups/${encodeURIComponent(message.roomId)}/messages?${query}&${after ? `id=${after}` : `fromTimestamp=${from}`}`);
+    first = page.find((c) => c.muid === message.id && c.sender === sender);
+    if (first || page.length < 100) break;
+    after = page.at(-1).id;
+  }
+  if (!first) return { notSent: true };
+  const meta = first.data?.metadata;
+  const signed = meta?.legacyId === message.id
+    && meta.legacyMark === legacyMark(message.id, first.receiver, first.sender, first.data.text);
+  if (signed || keptIds.map(String).includes(String(first.id))) return { id: first.id };
+  return { unclear: true };
+}
+```
+
+### From CometChat to your backend
+
+Create a webhook for the `message_sent` event in the CometChat Dashboard (see [Webhooks](/fundamentals/webhooks)) or
+with the [Create webhook](/rest-api/management-apis/webhooks/create-webhook) API. Point it at your backend, turn on
+Basic Auth, and turn on retries.
+
+`message_sent` fires for every message, including the ones your backend sent in the previous step, so the handler skips
+messages that carry a valid `legacyMark`. Messages the handler writes are marked `mirroredFrom: 'cometchat'`, and the
+mirror skips those. Messages never go round in a loop. The handler also names each message after its CometChat ID, so a
+retried delivery isn't stored twice. The mark is checked against the message's own ID, group, sender and text, and the
+handler then checks that the CometChat message is the one the mirror saved for that ID, so a user who copies the mark
+onto a new message doesn't hide it. If the mirror hasn't saved the CometChat ID yet, the handler can't tell the two
+apart. So it keeps the event in `cometchatDeferred` and answers 200. A scheduled job, `settleDeferredEvents`, checks
+every few minutes. Once the mirror (or the scheduled check in the warning above) has saved the ID, the job stores the
+message if it isn't the mirror's own, and then deletes the kept event. Answering 503 to wait for a retry instead would
+lose the message if the ID were still missing after CometChat's last retry, 30 seconds later.
+
+<Tabs>
+  <Tab title="Firebase">
+    An HTTPS function in the same file as the mirror. Its webhook URL is the function's URL.
+
+    ```js
+    import { Timestamp } from 'firebase-admin/firestore';
+    import { onRequest } from 'firebase-functions/v2/https';
+    import { onSchedule } from 'firebase-functions/v2/scheduler';
+
+    const WEBHOOK_PASSWORD = defineSecret('COMETCHAT_WEBHOOK_PASSWORD');
+
+    // Stores a message sent in CometChat, named after its CometChat ID so a repeated delivery isn't stored twice.
+    async function storeFromCometChat(m, roomId, senderId) {
+      if (!roomId || !senderId) {                // not in the map: a user or group your backend doesn't know
+        console.error('unknown CometChat ID', m.receiver, m.sender);
+        return;
+      }
+      try {
+        await getFirestore().doc(`rooms/${roomId}/messages/cometchat-${m.id}`).create({
+          senderId,
+          text: m.data.text,
+          createdAt: Timestamp.fromMillis(m.sentAt * 1000),
+          mirroredFrom: 'cometchat',           // mirrorToCometChat skips it
+        });
+      } catch (err) {
+        if (err.code !== 6) throw err;          // 6 = ALREADY_EXISTS: a repeated delivery
+      }
+    }
+
+    export const cometchatWebhook = onRequest({ secrets: [WEBHOOK_PASSWORD, COMETCHAT_REST_API_KEY] }, async (req, res) => {
+      const expected = 'Basic ' + Buffer.from(`cometchat:${WEBHOOK_PASSWORD.value()}`).toString('base64');
+      if (req.get('authorization') !== expected) { res.sendStatus(401); return; }
+      const { trigger, data } = req.body;
+      const m = data?.message;
+      if (trigger !== 'message_sent' || m.receiverType !== 'group' || m.type !== 'text') { res.sendStatus(200); return; }
+      const { legacyId, legacyMark: mark } = m.data.metadata ?? {};
+      // CometChat lowercases IDs. Map them back with originalId() from Step 1: copy it and idMap into your functions.
+      const roomId = await originalId('group', m.receiver);
+      const senderId = await originalId('user', m.sender);
+      if (roomId && legacyId && mark === legacyMark(legacyId, m.receiver, m.sender, m.data.text)) {
+        // Signed by the mirror. Skip it only if it is the message the mirror saved, not a copy of the mark.
+        const sentId = (await getFirestore().doc(`rooms/${roomId}/messages/${legacyId}`).get()).get('cometchatId');
+        if (String(sentId) === String(m.id)) { res.sendStatus(200); return; } // sent by the mirror
+        if (!sentId) {
+          // Not saved yet: keep the event for settleDeferredEvents, which decides once the ID is saved.
+          const kept = { id: m.id, receiver: m.receiver, sender: m.sender, sentAt: m.sentAt, data: { text: m.data.text } };
+          await getFirestore().doc(`cometchatDeferred/${m.id}`).set({ message: kept, legacyId, roomId, senderId });
+          res.sendStatus(200);
+          return;
+        }
+      }
+      await storeFromCometChat(m, roomId, senderId);
+      res.sendStatus(200);
+    });
+
+    // Settles the events the webhook kept. Runs after the mirror, or the check in the warning above, saved the ID.
+    export const settleDeferredEvents = onSchedule('every 5 minutes', async () => {
+      for (const doc of (await getFirestore().collection('cometchatDeferred').get()).docs) {
+        const { message: m, legacyId, roomId, senderId } = doc.data();
+        const sentId = (await getFirestore().doc(`rooms/${roomId}/messages/${legacyId}`).get()).get('cometchatId');
+        if (!sentId) continue;                                             // not settled yet: try again next time
+        if (String(sentId) !== String(m.id)) await storeFromCometChat(m, roomId, senderId); // not the mirror's own
+        await doc.ref.delete();
+      }
+    });
+    ```
+  </Tab>
+  <Tab title="Socket.IO">
+    ```js
+    // Stores a message sent in CometChat and broadcasts it to older app versions; never mirrored back.
+    async function storeFromCometChat(m, roomId, senderId) {
+      if (!roomId || !senderId) {                         // not a user or room you know
+        console.error('unknown CometChat ID', m.receiver, m.sender);
+        return;
+      }
+      const message = { id: `cometchat-${m.id}`, roomId, senderId, text: m.data.text, sentAt: m.sentAt * 1000, mirroredFrom: 'cometchat' };
+      // A unique key on the ID keeps a repeated delivery from being stored twice. insertIfNew returns the message if it
+      // was new. Broadcast until the message is marked as broadcast, so a delivery that stopped after saving still
+      // reaches older app versions when CometChat retries it.
+      const saved = (await db.messages.insertIfNew(message)) ?? (await db.messages.find(message.id));
+      if (!saved.broadcastAt) {
+        io.to(roomId).emit('message', message);
+        await db.messages.markBroadcast(message.id);
+      }
+    }
+
+    app.post('/cometchat-webhook', express.json(), async (req, res) => {
+      if (!authorized(req)) return res.sendStatus(401); // check the Basic Auth credentials you set on the webhook
+      const { trigger, data } = req.body;
+      const m = data?.message;
+      if (trigger !== 'message_sent' || m.receiverType !== 'group' || m.type !== 'text') return res.sendStatus(200);
+      const { legacyId, legacyMark: mark } = m.data.metadata ?? {};
+      const roomId = await db.cometchatIds.original('group', m.receiver);          // CometChat lowercases IDs
+      const senderId = await db.cometchatIds.original('user', m.sender);
+      if (legacyId && mark === legacyMark(legacyId, m.receiver, m.sender, m.data.text)) {
+        // Signed by the mirror. Skip it only if it is the message the mirror saved, not a copy of the mark.
+        const sentId = (await db.messages.find(legacyId))?.cometchatId;
+        if (String(sentId) === String(m.id)) return res.sendStatus(200);  // sent by the mirror
+        if (!sentId) {
+          // Not saved yet: keep the event for settleDeferredEvents, which decides once the ID is saved.
+          const kept = { id: m.id, receiver: m.receiver, sender: m.sender, sentAt: m.sentAt, data: { text: m.data.text } };
+          await db.cometchatDeferred.save({ id: m.id, message: kept, legacyId, roomId, senderId });
+          return res.sendStatus(200);
+        }
+      }
+      await storeFromCometChat(m, roomId, senderId);
+      res.sendStatus(200);
+    });
+
+    // Run it every few minutes, with the check in the warning above: settles the events the webhook kept.
+    async function settleDeferredEvents() {
+      for (const { id, message: m, legacyId, roomId, senderId } of await db.cometchatDeferred.all()) {
+        const sentId = (await db.messages.find(legacyId))?.cometchatId;
+        if (!sentId) continue;                                             // not settled yet: try again next time
+        if (String(sentId) !== String(m.id)) await storeFromCometChat(m, roomId, senderId); // not the mirror's own
+        await db.cometchatDeferred.delete(id);
+      }
+    }
+    ```
+  </Tab>
+</Tabs>
+
+If a delivery stops after the broadcast and before `markBroadcast`, CometChat's retry broadcasts the message again. Make
+older app versions ignore a message whose `id` they already show: the ID stays the same (`cometchat-` and the CometChat
+message ID) on every delivery.
+
+This example mirrors text messages in groups. Handle one-to-one chats (`receiverType: 'user'`) and other message types
+the same way if your app has them.
+
+## Step 3: Import the message history
+
+Once mirroring runs, import every message that was sent before it started. Use the same `importAll` helper with
+[Import messages](/rest-api/data-import-apis/messages/import-messages). Set `MIRROR_STARTED_AT` to the time the mirror
+from Step 2 went live: messages from then on are mirrored, and the import takes everything before. Leave out messages
+that started in CometChat, since they're already there.
+
+```js
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+
+// When Step 2 went live: the MIRROR_STARTED_AT you set on the function, for example 2026-12-01T09:00:00Z.
+const MIRROR_STARTED_AT = Timestamp.fromDate(new Date(process.env.MIRROR_STARTED_AT));
+// CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
+// app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
+const ARCHIVAL_MONTHS = 6;
+const MARGIN_MS = 60 * 60 * 1000; // an hour, because the boundary moves while a request is on its way
+// The oldest message time CometChat accepts right now, plus the margin. CometChat works it out in UTC. Checked again
+// for each page, because the boundary moves while the import runs.
+function oldestAccepted() {
+  if (ARCHIVAL_MONTHS === null) return Timestamp.fromMillis(0);
+  const d = new Date();
+  d.setUTCMonth(d.getUTCMonth() - ARCHIVAL_MONTHS);
+  return Timestamp.fromMillis(d.getTime() + MARGIN_MS);
+}
+
+// Every member of a CometChat group, read a page at a time.
+async function groupMembers(guid) {
+  const members = [];
+  for (let page = 1; ; page++) {
+    const batch = await cometchat('GET', `/groups/${guid}/members?perPage=100&page=${page}`);
+    members.push(...batch);
+    if (batch.length < 100) return members;
+  }
+}
+
+let leftOut = 0;
+const notRemoved = []; // former members whose removal failed: the import stops with an error at the end
+for (const room of rooms) {
+  const messages = room.ref.collection('messages');
+  const start = oldestAccepted();
+  const marginStart = Timestamp.fromMillis(start.toMillis() - MARGIN_MS);
+  let tooOld = (await messages.where('createdAt', '<', marginStart).count().get()).data().count;
+  let nearCutoff = (await messages.where('createdAt', '>=', marginStart).where('createdAt', '<', start).count().get()).data().count;
+  let last;
+  try {
+    for (;;) {                                                           // 500 messages at a time
+      let query = messages
+        .where('createdAt', '>=', start)                                  // older messages are rejected
+        .where('createdAt', '<', MIRROR_STARTED_AT)                       // newer ones are mirrored
+        .orderBy('createdAt')
+        .limit(500);
+      if (last) query = query.startAfter(last);
+      const page = await query.get();
+      if (page.empty) break;
+      last = page.docs.at(-1);
+      const oldest = oldestAccepted();                                    // the boundary now
+      const docs = [];
+      for (const doc of page.docs) {
+        const at = doc.get('createdAt').toMillis();
+        if (at >= oldest.toMillis()) docs.push(doc);
+        else if (at >= oldest.toMillis() - MARGIN_MS) nearCutoff++;
+        else tooOld++;
+      }
+      await importAll('messages', docs
+        .filter((doc) => doc.get('mirroredFrom') !== 'cometchat')        // already in CometChat
+        .filter((doc) => doc.get('text')?.trim())                         // empty text is rejected
+        .map((doc) => ({
+          muid: doc.id,
+          sender: doc.get('senderId'),
+          receiverType: 'group',
+          receiver: room.id,
+          category: 'message',
+          type: 'text',
+          data: { text: doc.get('text') },
+          sentAt: doc.get('createdAt').seconds,                           // seconds, not milliseconds
+        })), (m) => m.muid);
+    }
+  } finally {
+    // Make the group's members match the room's members now, also when the import stopped in this room. Importing a
+    // message from someone who has left adds them to the group, and someone may have left while the import ran. Joins
+    // and leaves are paused for the room meanwhile, so nobody who joins is removed by mistake. CometChat IDs are
+    // lowercase.
+    await room.ref.update({ membersLocked: true });                     // your join and leave code waits while it's set
+    try {
+      const current = new Set((await room.ref.get()).get('members').map((uid) => uid.toLowerCase()));
+      current.add(room.get('createdBy').toLowerCase());                  // the group's owner stays
+      for (const member of await groupMembers(room.id)) {
+        if (current.has(member.uid)) continue;
+        try {
+          await cometchat('DELETE', `/groups/${room.id}/members/${member.uid}`);
+        } catch (err) {
+          // Already removed on an earlier run. Any other failure is logged now, so you see it even if the import
+          // stops with its own error; the others are still tried, and the failures are listed again at the end.
+          if (err.code === 'ERR_NOT_A_MEMBER') continue;
+          console.log(`${room.id}: ${member.uid} could not be removed`, err.message);
+          notRemoved.push({ guid: room.id, uid: member.uid, error: err.message });
+        }
+      }
+    } finally {
+      await room.ref.update({ membersLocked: FieldValue.delete() });
+    }
+  }
+  if (tooOld) console.log(`${room.id}: ${tooOld} messages are older than the archival period and were not imported`);
+  if (nearCutoff) console.log(`${room.id}: ${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them`);
+  leftOut += tooOld + nearCutoff;
+}
+console.log(`${leftOut} messages in all were left out: older than the archival period, or within an hour of it`);
+if (notRemoved.length) {
+  console.log(`${notRemoved.length} former members could not be removed from their groups`, notRemoved);
+  throw new Error('Some former members are still in their groups: run the import again to remove them');
+}
+```
+
+The member clean-up is only safe if a join or leave can't happen between reading the room's members and removing
+someone. With Firebase, change a room's members in a
+[transaction](https://firebase.google.com/docs/firestore/manage-data/transactions) that reads the room and refuses the
+change (try again later) while `membersLocked` is set, and have your security rules refuse the change too. Joins and leaves wait a few seconds per room while the clean-up runs. If the
+import stops in the middle of a room, delete that room's `membersLocked` field.
+
+With Socket.IO, read the messages from your database the same way, a page at a time, and remove former members while
+holding the lock your join and leave code uses.
+
+- **Mirrored messages are skipped.** If a message from before `MIRROR_STARTED_AT` was mirrored anyway, it has the same
+  `muid` and comes back as `ERR_IMPORT_MUID_ALREADY_EXISTS`. The copy that was sent live stays.
+- **Message IDs must be unique across the app.** The `muid` is the message's document ID. Firestore's generated IDs
+  are; if you set your own message IDs and they can repeat between rooms, use the room ID and message ID together, in
+  the mirror and here.
+- **Former members are removed again.** Importing a message from someone who has left the room adds them to the group,
+  so the loop compares the group's members with the room's current members afterwards, and removes anyone who isn't
+  in the room any more with [Kick member](/rest-api/group-members/kick). If a removal fails, the import logs it at once,
+  so you see it even if the import then stops with another error, and still tries the others. It lists the failures
+  again at the end and stops with an error: run it again.
+- **The import doesn't fire webhooks**, so older app versions don't receive the history again.
+- **History is ordered by `sentAt`**, so imported and mirrored messages appear in the order they were sent.
+- **Messages older than your app's archival period are rejected.** The period is 6 months unless CometChat changed it
+  for your app; set `ARCHIVAL_MONTHS` to match. CometChat counts the months in UTC, and the loop does the same. It
+  leaves out messages within an hour of the boundary too, because the boundary moves while a request is on its way, and
+  logs those separately from the ones that are too old. It checks the boundary again for each page. To bring older
+  history, contact CometChat.
+- **Attachments are imported as URLs** (`data.attachments`). Keep those files available after you switch off the old
+  backend.
+- **Threads and reactions:** the import has no fields for a reply's parent message or for reactions, so replies come in
+  as ordinary messages. See [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
+
+## Step 4: Release the new app
+
+The new app logs in with an [auth token](/rest-api/auth-tokens/create) that your server creates for the signed-in user.
+
+<Tabs>
+  <Tab title="Firebase">
+    A callable function. The new app calls it after Firebase sign-in.
+
+    ```js
+    import { onCall, HttpsError } from 'firebase-functions/v2/https';
+
+    export const cometchatAuthToken = onCall({ secrets: [COMETCHAT_REST_API_KEY] }, async (request) => {
+      if (!request.auth) throw new HttpsError('unauthenticated', 'Sign in first.');
+      // CometChat lowercases IDs: check that this CometChat user is this Firebase user, using the ID map from Step 1.
+      if (await originalId('user', request.auth.uid.toLowerCase()) !== request.auth.uid) {
+        throw new HttpsError('failed-precondition', 'This user has no CometChat account.');
+      }
+      const uid = request.auth.uid.toLowerCase();                       // the CometChat UID, lowercased
+      // Make a token only if the app isn't still logged in as this user: each user keeps only their 100 newest tokens,
+      // and older ones stop working, so a token made at every start would end that login.
+      if (request.data?.loggedInAs === uid) return { uid };
+      const { authToken } = await cometchat('POST', `/users/${request.auth.uid}/auth_tokens`, {});
+      return { authToken, uid };
+    });
+    ```
+  </Tab>
+  <Tab title="Socket.IO">
+    An endpoint behind your existing session check:
+
+    ```js
+    app.post('/cometchat-token', requireSession, async (req, res) => {
+      // CometChat lowercases IDs: check that this CometChat user is this user, using the ID map from Step 1.
+      if (await db.cometchatIds.original('user', req.user.id.toLowerCase()) !== req.user.id) return res.sendStatus(409);
+      const uid = req.user.id.toLowerCase();                            // the CometChat UID, lowercased
+      if (req.query.loggedInAs === uid) return res.json({ uid });     // still logged in: no new token (see Firebase)
+      const { authToken } = await cometchat('POST', `/users/${req.user.id}/auth_tokens`, {});
+      res.json({ authToken, uid });
+    });
+    ```
+  </Tab>
+</Tabs>
+
+In the app, initialise the [JavaScript SDK](/sdk/javascript/overview), log in with the token, and use the SDK in place of
+your socket or Firestore listeners. The SDK keeps its login in the browser, so check that it belongs to the user who is
+signed in now, and call `CometChat.logout()` when someone signs out of your app:
+
+```js
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+
+const settings = new CometChat.AppSettingsBuilder()
+  .subscribePresenceForAllUsers()
+  .setRegion(COMETCHAT_REGION)
+  .autoEstablishSocketConnection(true)
+  .build();
+await CometChat.init(COMETCHAT_APP_ID, settings);
+const current = await CometChat.getLoggedinUser();
+// The function or endpoint above. Pass the user the SDK is still logged in as, if any, as loggedInAs: in the
+// callable's data, or in the endpoint's query string.
+const { authToken, uid } = await getCometChatToken(current?.getUid());
+if (!uid) throw new Error('No CometChat login for this user'); // never open the chat without one
+if (current?.getUid() !== uid) {
+  if (!authToken) throw new Error(`No CometChat token for ${uid}`); // keep the saved login
+  if (current) await CometChat.logout();                    // someone else's login, kept from before
+  await CometChat.login(authToken);
+}
+
+// Replaces socket.on('message') or a Firestore onSnapshot listener
+CometChat.addMessageListener('chat', new CometChat.MessageListener({
+  onTextMessageReceived: (message) => showMessage(message),
+}));
+
+// Replaces socket.emit('message') or a Firestore add()
+await CometChat.sendMessage(new CometChat.TextMessage(roomId, text, CometChat.RECEIVER_TYPE.GROUP));
+
+// Replaces your history query; call fetchPrevious() on the same request for older pages
+const history = new CometChat.MessagesRequestBuilder().setGUID(roomId).setLimit(50).build();
+const messages = await history.fetchPrevious();
+```
+
+Remove the listener with `CometChat.removeMessageListener('chat')` when the screen closes. To skip building the chat
+screens, use a [UI Kit](/ui-kit/react/overview) instead.
+
+## Step 5: Switch off the old backend
+
+When nobody uses the older app versions any more (or you require an upgrade), delete the webhook, remove the mirroring
+code, and switch off the old chat backend. If messages have attachments, move the files somewhere permanent first.
+
+## Limits to plan for
+
+| Limit | Value |
+| --- | --- |
+| Data Import API | 50 entries per request, 60 requests per minute |
+| Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
+| Imported messages | Within your app's archival period (6 months by default); empty text is rejected |
+| Sending to a group | The sender must be a member |
+| Repeated `muid` on Send message | Not rejected: retry only messages without a CometChat ID |
+| User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
+| Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
+
+See [Properties and constraints](/articles/properties-and-constraints) for every limit.
+
+## Other ways to migrate
+
+- **Let your coding agent do it.** With [CometChat Agent Skills](/agent-skills), your agent can write and run the import
+  for you. See [Migrate with Agent Skills](/migrate-with-agent-skills).
+- **Get help with a live migration.** [Contact sales](https://www.cometchat.com/contact-sales) and CometChat's team will
+  set up the migration with you. See [Data Import and Migration](/fundamentals/data-import-and-migration).
