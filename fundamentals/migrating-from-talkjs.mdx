@@ -1,0 +1,1122 @@
+---
+title: "Migrating from TalkJS"
+sidebarTitle: "From TalkJS"
+description: "Move a TalkJS app to CometChat: replace the Inbox, Chatbox and Popup with CometChat UI Kit components, replace the token endpoint and SDK calls, and import your users, conversations and messages."
+canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-talkjs"
+---
+
+This guide covers moving an in-app chat built on TalkJS to CometChat:
+
+- how TalkJS concepts map to CometChat
+- how to replace the TalkJS UI (Inbox, Chatbox and Popup), the token endpoint and the SDK calls
+- how to bring your users, conversations and messages across
+
+The examples use React and JavaScript, with the `talkjs` and `@talkjs/react` packages on the TalkJS side and the
+[React UI Kit](/ui-kit/react/overview) and [JavaScript SDK](/sdk/javascript/overview) on the CometChat side. The same
+steps apply on every platform.
+
+<Tip>
+**Using a coding agent?** [CometChat Agent Skills](/agent-skills) don't have a TalkJS migration yet: the automated
+migration in [Migrate with Agent Skills](/migrate-with-agent-skills) covers Sendbird, Stream and Twilio. The skills can
+still add the CometChat UI Kit to your app. Give your agent this page for the TalkJS steps, and review its changes
+against it.
+</Tip>
+
+## How TalkJS maps to CometChat
+
+| TalkJS | CometChat |
+| --- | --- |
+| App ID and secret key | App ID and Region (in the app), REST API key (on your server) |
+| `new Talk.Session({ appId, userId, token })` | `CometChat.init()`, then `CometChat.login(authToken)` |
+| User token (a JWT signed with your secret key) or signature (legacy) | [Auth token](/rest-api/auth-tokens/create) (`POST /v3/users/{uid}/auth_tokens`) |
+| User (`id`, `name`, `photoUrl`, `role`, `custom`) | User (`uid`, `name`, `avatar`, `metadata`), with `custom` in `metadata.talkjsCustom` |
+| Conversation with exactly two participants, such as one made with `Talk.oneOnOneId()` | A one-to-one conversation between two users (no group), if it meets the rules in [Step 3](#step-3-import-your-users-conversations-and-messages); otherwise a private group |
+| Other conversations | Private group |
+| Participant with `access: "ReadWrite"` | Group member |
+| Participant with `access: "Read"` | No read-only access for one member, only for a whole scope of a group: see [Step 3](#step-3-import-your-users-conversations-and-messages) |
+| `Inbox`, `Chatbox`, `Popup` and `ConversationList` | [CometChat UI Kit](/ui-kit/react/overview) components: see [Step 1](#step-1-replace-the-ui-components) |
+| `conversation.send()` | `CometChat.sendMessage()` |
+| `conversation.subscribeMessages()` | `MessagesRequestBuilder` for history, `MessageListener` for new messages |
+| `session.subscribeConversations()` | `ConversationsRequestBuilder` |
+| File attachments | Media messages (image, video, audio or file) |
+| Thread replies (the `threadId` custom field of TalkJS's threads guide) | [Threaded messages](/sdk/javascript/threaded-messages) |
+| Webhooks (`message.sent`) | [CometChat webhooks](/fundamentals/webhooks) |
+
+### Convert IDs first
+
+A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
+[lowercased automatically](/articles/properties-and-constraints). TalkJS user and conversation IDs are strings your
+app chose, so they can have upper-case letters or characters CometChat doesn't allow, such as an email address used as
+a user ID. Convert every TalkJS ID with one function, and use that same function in the app, on the server and in the
+import, so the same TalkJS ID always becomes the same CometChat ID:
+
+```js title="chat-ids.js"
+export function toCometChatId(id) {
+  const raw = String(id);
+  let out = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
+  // app_system is CometChat's own user, so it is treated as changed.
+  if (out !== raw || out.length > 100 || out === 'app_system') {
+    let h = 0;
+    for (const c of raw) h = (Math.imul(31, h) + c.codePointAt(0)) >>> 0;
+    out = `${out.slice(0, 90)}_${h.toString(36)}`;
+  }
+  return out;
+}
+```
+
+An ID that is already valid comes back unchanged, except `app_system`, which CometChat keeps for itself. Keep this
+function exactly the same on every platform you port it to.
+
+## Before you start
+
+Create a CometChat app and note its **App ID**, **Region** and a **REST API key** (Dashboard → Credentials). The REST
+API key has full access to your app: keep it on your server and never ship it in an app.
+
+### Replace the token endpoint
+
+Your server proved who the user was to TalkJS: it signed a user token (a JWT) with your TalkJS secret key, or, on older
+integrations, computed a signature of the user ID. Replace that endpoint with one that creates the CometChat user on
+first login and returns a CometChat auth token. It uses the CometChat REST API key, which must stay on your server.
+
+```js
+const COMETCHAT_API = `https://${COMETCHAT_APP_ID}.api-${COMETCHAT_REGION}.cometchat.io/v3`;
+
+async function cometchat(method, path, body) {
+  const res = await fetch(`${COMETCHAT_API}${path}`, {
+    method,
+    headers: { apikey: COMETCHAT_REST_API_KEY, 'content-type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status}`), { code: json.error?.code });
+  return json.data;
+}
+
+// CometChat names are up to 100 characters: cut a longer one by character, so an emoji isn't cut in half.
+const fitName = (name) => Array.from(name).slice(0, 100).join('');
+
+// The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
+// \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.2233720368547758e+18).
+// PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
+const serverBytes = (value) => {
+  let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
+  const json = JSON.stringify(value, (k, v) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const keys = Object.keys(v); // an object keyed "0", "1", ... in order reaches the server as a list: [...]
+      return keys.every((key, i) => key === String(i)) ? Object.values(v) : v;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) || (Number.isInteger(v) && Math.abs(v) < 2 ** 63)) return v;
+    const [digits, exponent] = v.toExponential().split('e');
+    if (Number(exponent) >= -4 && Number(exponent) <= 16) return v; // PHP writes these as JavaScript does
+    quoted += 1;
+    return `${digits.includes('.') ? digits : `${digits}.0`}e${exponent}`; // as PHP writes it
+  });
+  return json.replace(/[\u0080-\uffff]/g, '\\uXXXX').replace(/\//g, '\\/').length - 2 * quoted;
+};
+const METADATA_LIMIT = 5120; // CometChat refuses user, group and message metadata of this many bytes or more
+
+// A user's, group's or message's metadata: your own fields, and the TalkJS custom data under `talkjsCustom`, so
+// neither can overwrite the other. CometChat refuses metadata of 5 KB or more. If it doesn't fit, the largest custom
+// fields are left out, and the full name too if it can't fit even without them. The left-out names are listed, as many
+// as fit, with a count when the list is cut.
+function fitMetadata(custom, fields) {
+  const extra = { ...fields };
+  const kept = { ...custom };
+  const omitted = [];
+  let listed = 0; // how many omitted names are listed
+  const metadata = () => ({
+    ...extra,
+    talkjsCustom: Object.keys(kept).length ? kept : undefined,
+    talkjsCustomOmitted: listed ? omitted.slice(0, listed) : undefined,
+    omittedCustomCount: omitted.length > listed ? omitted.length : undefined,
+  });
+  if (serverBytes(metadata()) < METADATA_LIMIT) return metadata(); // it all fits: nothing to work out
+  const n = Object.keys(kept).length; // if every custom field is left out, only their count is kept
+  if (extra.fullName !== undefined && serverBytes({ ...extra, omittedCustomCount: n || undefined }) >= METADATA_LIMIT) {
+    delete extra.fullName;
+    extra.fullNameOmitted = true;
+  }
+  // The size each field adds, measured as [key, value]: {"0": …} alone would be measured as a list
+  const size = Object.fromEntries(Object.keys(kept).map((key) => [key, serverBytes([key, kept[key]])]));
+  const largestFirst = Object.keys(kept).sort((a, b) => size[b] - size[a]); // worked out once
+  while (serverBytes(metadata()) >= METADATA_LIMIT && largestFirst.length) {
+    const largest = largestFirst.shift();
+    omitted.push(largest);
+    delete kept[largest];
+  }
+  listed = omitted.length; // the whole list, which needs no count, if it fits
+  if (serverBytes(metadata()) >= METADATA_LIMIT) {
+    listed = 0;
+    while (listed < omitted.length - 1) {
+      listed += 1;
+      if (serverBytes(metadata()) >= METADATA_LIMIT) { listed -= 1; break; }
+    }
+  }
+  if (serverBytes(metadata()) >= METADATA_LIMIT) throw new Error(`metadata is 5 KB or more without custom data: ${Object.keys(extra)}`);
+  return metadata();
+}
+
+// A user's or group's name and metadata. A name that was cut is kept whole in metadata.fullName if the metadata still
+// fits; otherwise metadata.fullNameOmitted is set.
+const named = (name, fields, custom = {}) =>
+  ({ name: fitName(name), metadata: fitMetadata(custom, { ...fields, fullName: fitName(name) !== name ? name : undefined }) });
+
+// Replaces the endpoint that returned a TalkJS user token or signature
+app.post('/chat-token', requireSession, async (req, res) => {
+  const talkjsUserId = req.user.id;              // the user ID you put in the TalkJS token (its `sub`)
+  const uid = toCometChatId(talkjsUserId);
+  // Your table: CometChat uid -> the TalkJS user it was made from. Only your server writes it.
+  const owner = await db.chatIds.claim(uid, talkjsUserId); // saves the pair if uid is new, returns the saved user
+  if (owner !== talkjsUserId) return res.status(409).json({ error: 'chat account conflict' });
+  // The app says which CometChat user its SDK is still logged in as. Make a token only if it needs one: each user keeps
+  // only their 100 newest tokens, and older ones stop working, so a token made at every start would end that login.
+  if (req.query.loggedInAs === uid) return res.json({ uid });
+  try {
+    await cometchat('POST', '/users', { uid, ...named(req.user.name || talkjsUserId, { talkjsUserId }) });
+  } catch (err) {
+    if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
+  }
+  const { authToken } = await cometchat('POST', `/users/${uid}/auth_tokens`, {});
+  res.json({ authToken, uid }); // the app checks uid against the login the SDK kept
+});
+```
+
+`db.chatIds` stands for a table in your own database. Two TalkJS IDs can become the same CometChat ID (for example
+`Ana.Lee` and `ana_lee_…`), so the route only hands out a token for the CometChat user that was made from this TalkJS
+user. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from the app.
+`claim()` must be atomic: insert the pair only if the uid is new (for example with `INSERT … ON CONFLICT DO NOTHING`),
+then return the TalkJS user saved for that uid. The import in Step 3 claims every user it imports. If your CometChat
+app already has users that didn't come from TalkJS, save their uids in the table first with an empty TalkJS user ID (no
+TalkJS user has one), so the route refuses them.
+
+Each claim of the TalkJS token has a counterpart:
+
+| TalkJS user token | What it did | In CometChat |
+| --- | --- | --- |
+| `tokenType: "user"` | Marked a token for one user, not an admin token | An auth token is always for one user. The REST API key, like an admin token, stays on your server |
+| `iss` (your TalkJS App ID) | Named the TalkJS app | The App ID and Region you pass to `CometChat.init()` or `UIKitSettingsBuilder` |
+| `sub` (the user ID) | Named the user | The `uid` in `POST /users/{uid}/auth_tokens`: `toCometChatId(userId)`, checked against `db.chatIds` |
+| `exp` (expiry), renewed by `tokenFetcher` | Limited how long the token worked | A CometChat auth token has no expiry, so the app no longer renews it. It works until you revoke it, or until the user has 100 newer active tokens: each user keeps at most 100, and the oldest are archived. The SDK keeps the login, and the route makes a new token only when the app isn't still logged in as that user (see [Step 1](#step-1-replace-the-ui-components)) |
+| `signature` (legacy HMAC-SHA256 of the user ID) | Proved the user ID, with no expiry | Replaced by the same route |
+
+## Step 1: Replace the UI components
+
+TalkJS's UI components map to these [React UI Kit](/ui-kit/react/overview) components. The Classic SDKs
+(`@talkjs/react`, and the Classic JavaScript SDK's `createInbox()`, `createChatbox()` and `createPopup()`) have an
+`Inbox`, a `Chatbox` and a `Popup`. The newer Components SDK (`@talkjs/react-components`, or `@talkjs/web-components`
+with `<t-inbox>`, `<t-chatbox>` and `<t-conversation-list>`) has an `Inbox`, a `Chatbox` and a `ConversationList`, and
+no popup: you put its `Chatbox` in your own launcher.
+
+| TalkJS | CometChat UI Kit |
+| --- | --- |
+| `Inbox` (conversation list and chat) | `CometChatConversations` next to `CometChatMessageHeader`, `CometChatMessageList` and `CometChatMessageComposer` |
+| `ConversationList` (Components SDK) | `CometChatConversations` |
+| `Chatbox` (one conversation) | `CometChatMessageHeader`, `CometChatMessageList` and `CometChatMessageComposer` for one user or group |
+| `Popup` (Classic SDKs), or a `Chatbox` in your own launcher | The same three components in your own floating panel and launcher button, or the [CometChat Widget](/widget/html/overview) |
+| Unread count (`useUnreads()`) | `CometChatConversations` shows each conversation's unread count; `CometChat.getUnreadMessageCount()` gives the totals |
+| Thread panel (TalkJS's threads guide) | [Threaded messages](/ui-kit/react/guide-threaded-messages) |
+| TalkJS themes | [UI Kit theming](/ui-kit/react/theming) |
+
+The UI Kit needs the CometChat SDK to be initialised and logged in before it renders. Do that once, at startup, with
+the auth token from your `/chat-token` route. The SDK keeps the last login in the browser, and that may be another
+account's: someone else may have used your app in the same browser. So reuse it only if it is the CometChat user your
+server returns for the person signed in to your app now, and log it out otherwise:
+
+```tsx title="src/main.tsx"
+import { createRoot } from 'react-dom/client';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatUIKit, UIKitSettingsBuilder } from '@cometchat/chat-uikit-react';
+import App from './App';
+
+const settings = new UIKitSettingsBuilder()
+  .setAppId(COMETCHAT_APP_ID)
+  .setRegion(COMETCHAT_REGION)
+  .subscribePresenceForAllUsers()
+  .build();
+
+CometChatUIKit.init(settings)
+  .then(async () => {
+    // The SDK keeps its login in the browser, so it can belong to someone who used this browser before. Your server
+    // says which CometChat user goes with the person signed in now: if it's someone else, log in again.
+    const user = await CometChat.getLoggedinUser();
+    const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(user?.getUid() ?? '')}`, { method: 'POST' });
+    const { authToken, uid } = res.ok ? await res.json() : {};
+    if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+    if (user?.getUid() !== uid) {
+      if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+      if (user) await CometChatUIKit.logout();
+      await CometChatUIKit.loginWithAuthToken(authToken);
+    }
+    createRoot(document.getElementById('root')!).render(<App />);
+  });
+```
+
+When a user signs out of your app, call `CometChatUIKit.logout()` as well.
+
+The import creates two custom message types. Register them with the UI Kit so both the inbox and a standalone
+chatbox can display them. The example shows location coordinates and a label for messages containing only custom
+data. Replace that label with your app's renderer for fields you intend participants to see.
+
+```tsx title="src/talkjs-messages.tsx"
+import type { CustomMessage } from '@cometchat/chat-sdk-javascript';
+import type { CometChatMessagePlugin } from '@cometchat/chat-uikit-react';
+
+export const talkjsMessages: CometChatMessagePlugin = {
+  id: 'talkjs-import',
+  messageCategories: ['custom'],
+  messageTypes: ['location', 'talkjs'],
+  renderBubble(message) {
+    if (message.getType() !== 'location') return <span>Custom message</span>;
+    const { latitude, longitude } = (message as CustomMessage).getCustomData() as {
+      latitude?: number; longitude?: number;
+    };
+    if (typeof latitude !== 'number' || typeof longitude !== 'number') return <span>Location</span>;
+    return <span>Location: {latitude}, {longitude}</span>;
+  },
+  getLastMessagePreview: (message) => message.getType() === 'location' ? 'Location' : 'Custom message',
+};
+```
+
+Then replace the TalkJS `Session` and `Inbox` with the conversation list and the message view:
+
+<CodeGroup>
+```tsx TalkJS
+import { Session, Inbox } from '@talkjs/react';
+
+export function Chat({ me, conversationId }: { me: string; conversationId: string }) {
+  return (
+    <Session appId={TALKJS_APP_ID} userId={me} tokenFetcher={fetchTalkJSToken}>
+      <Inbox conversationId={conversationId} style={{ width: '100%', height: '600px' }} />
+    </Session>
+  );
+}
+```
+
+```tsx CometChat
+import { talkjsMessages } from './talkjs-messages';
+import { useState } from 'react';
+import type { User, Group, Conversation } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatProvider,
+  CometChatConversations,
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+} from '@cometchat/chat-uikit-react';
+
+export function Chat() {
+  const [user, setUser] = useState<User>();
+  const [group, setGroup] = useState<Group>();
+  const open = (conversation: Conversation) => {
+    const withWhom = conversation.getConversationWith();
+    if (conversation.getConversationType() === 'user') { setUser(withWhom as User); setGroup(undefined); }
+    else { setGroup(withWhom as Group); setUser(undefined); }
+  };
+  return (
+    <CometChatProvider plugins={[talkjsMessages]}>
+      <div style={{ display: 'flex', height: '600px' }}>
+        <div style={{ width: 360 }}>
+          <CometChatConversations onItemClick={open} />
+        </div>
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+          {(user || group) && (
+            <>
+              <CometChatMessageHeader user={user} group={group} />
+              <CometChatMessageList user={user} group={group} />
+              <CometChatMessageComposer user={user} group={group} />
+            </>
+          )}
+        </div>
+      </div>
+    </CometChatProvider>
+  );
+}
+```
+</CodeGroup>
+
+A `Chatbox` or `Popup` showed one conversation by its TalkJS ID. In CometChat that conversation is either a group,
+whose ID is `toCometChatId(conversationId)`, or a one-to-one conversation with the other user, if the import in Step 3
+made it one. The import writes the list of those to `direct-conversations.json`: keep it on your server, and give each
+user the other user's uid for their own conversations.
+
+```tsx
+import { talkjsMessages } from './talkjs-messages';
+import { useEffect, useState } from 'react';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatProvider,
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+} from '@cometchat/chat-uikit-react';
+import { toCometChatId } from './chat-ids';
+
+// Replaces <Chatbox conversationId={…} />. otherUid is set when the import made the conversation one-to-one.
+export function Chatbox({ conversationId, otherUid }: { conversationId: string; otherUid?: string }) {
+  const [chat, setChat] = useState<{ user?: CometChat.User; group?: CometChat.Group }>();
+  useEffect(() => {
+    let current = true; // false once the conversation changes: a slower, older lookup must not replace the new one
+    setChat(undefined); // show nothing, not the previous conversation, until this one is found
+    const found = otherUid
+      ? CometChat.getUser(otherUid).then((user) => ({ user }))
+      : CometChat.getGroup(toCometChatId(conversationId)).then((group) => ({ group }));
+    found.then((chat) => { if (current) setChat(chat); }, console.error);
+    return () => { current = false; };
+  }, [conversationId, otherUid]);
+  if (!chat) return null;
+  return (
+    <CometChatProvider plugins={[talkjsMessages]}>
+      <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+        <CometChatMessageHeader {...chat} />
+        <CometChatMessageList {...chat} />
+        <CometChatMessageComposer {...chat} />
+      </div>
+    </CometChatProvider>
+  );
+}
+
+// Replaces <Popup conversationId={…} />: a launcher button and a floating panel around the Chatbox.
+export function Popup({ conversationId, otherUid }: { conversationId: string; otherUid?: string }) {
+  const [show, setShow] = useState(false);
+  return (
+    <>
+      {show && (
+        <div style={{ position: 'fixed', right: 24, bottom: 88, width: 380, height: 560, background: '#fff' }}>
+          <Chatbox conversationId={conversationId} otherUid={otherUid} />
+        </div>
+      )}
+      <button style={{ position: 'fixed', right: 24, bottom: 24 }} onClick={() => setShow(!show)}>Chat</button>
+    </>
+  );
+}
+```
+
+Keep your routes. A route like `/chat/:conversationId` can stay as it is: convert the parameter as above and existing
+links keep working after the import. TalkJS's Classic SDKs render the chat in an iframe styled by a TalkJS theme, and
+the Components SDK renders into your page with its own theme components and CSS. The UI Kit renders into your page:
+remove the TalkJS theme or styles and apply your colours and fonts with the UI Kit's
+[theming](/ui-kit/react/theming).
+
+On other platforms, use the matching UI Kit: [React Native](/ui-kit/react-native/overview),
+[Flutter](/ui-kit/flutter/overview), [iOS](/ui-kit/ios/overview), [Android](/ui-kit/android/overview),
+[Angular](/ui-kit/angular/overview) or [Vue](/ui-kit/vue/overview). They have the same components. For a chat that
+you add to a website without a build, use the [CometChat Widget](/widget/html/overview).
+
+## Step 2: Replace the SDK calls
+
+If your app draws its own chat screens on the TalkJS SDK, keep them and replace the SDK calls. Install
+`@cometchat/chat-sdk-javascript` (see the [JavaScript SDK](/sdk/javascript/overview)) and remove `talkjs`.
+
+<CodeGroup>
+```js TalkJS
+import Talk from 'talkjs';
+
+await Talk.ready;
+const session = new Talk.Session({ appId: TALKJS_APP_ID, userId, tokenFetcher: fetchTalkJSToken });
+
+const conversation = session.conversation(conversationId);
+const subscription = conversation.subscribeMessages((messages) => showMessages(messages)); // the latest messages
+await subscription.loadMore(); // older messages
+
+await conversation.send(text);
+await conversation.markAsRead();
+await conversation.markAsTyping();
+
+const inbox = session.subscribeConversations((conversations) => showConversations(conversations));
+
+subscription.unsubscribe();
+inbox.unsubscribe();
+session.destroy();
+```
+
+```js CometChat
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { toCometChatId } from './chat-ids';
+
+const settings = new CometChat.AppSettingsBuilder()
+  .setRegion(COMETCHAT_REGION)
+  .autoEstablishSocketConnection(true)
+  .build();
+await CometChat.init(COMETCHAT_APP_ID, settings);
+const current = await CometChat.getLoggedinUser(); // kept in the browser: it may be the previous user's
+const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(current?.getUid() ?? '')}`, { method: 'POST' });
+const { authToken, uid } = res.ok ? await res.json() : {};
+if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+if (current?.getUid() !== uid) {
+  if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+  if (current) await CometChat.logout();
+  await CometChat.login(authToken);
+}
+
+// The TalkJS conversation is a group, or a one-to-one conversation with otherUid (see Step 3).
+const receiver = otherUid ?? toCometChatId(conversationId);
+const receiverType = otherUid ? CometChat.RECEIVER_TYPE.USER : CometChat.RECEIVER_TYPE.GROUP;
+// The listener gets the messages of every conversation the user is in: show only this conversation's.
+const inConversation = (message) => message.getReceiverType() === receiverType
+  && (otherUid ? message.getSender().getUid() === otherUid : message.getReceiverId() === receiver);
+CometChat.addMessageListener('chat', new CometChat.MessageListener({
+  onTextMessageReceived: (message) => { if (inConversation(message)) showMessage(message); },
+  onMediaMessageReceived: (message) => { if (inConversation(message)) showMessage(message); },
+  onCustomMessageReceived: (message) => { if (inConversation(message)) showMessage(message); },
+}));
+
+const builder = new CometChat.MessagesRequestBuilder().setLimit(50);
+const request = (otherUid ? builder.setUID(otherUid) : builder.setGUID(receiver)).build();
+const messages = await request.fetchPrevious(); // call it again for each older page
+
+const sent = await CometChat.sendMessage(new CometChat.TextMessage(receiver, text, receiverType));
+showMessage(sent);
+if (messages.length) CometChat.markAsRead(messages.at(-1));
+CometChat.startTyping(new CometChat.TypingIndicator(receiver, receiverType));
+
+const conversations = await new CometChat.ConversationsRequestBuilder().setLimit(30).build().fetchNext();
+
+CometChat.removeMessageListener('chat');
+await CometChat.logout();
+```
+</CodeGroup>
+
+The two SDKs behave differently in a few places:
+
+- **Sending.** CometChat's listener isn't called for your own messages, so show the message from the promise that
+  `CometChat.sendMessage()` returns. See [Send a message](/sdk/javascript/send-message).
+- **History and new messages.** TalkJS's `subscribeMessages()` gave you one list that kept itself up to date.
+  In CometChat you fetch history with a `MessagesRequestBuilder` request (keep one per conversation and call
+  `fetchPrevious()` for each older page, where TalkJS used `loadMore()`), and you add new messages from the listener.
+  See [Message history](/sdk/javascript/receive-message#message-history).
+- **Listeners.** Add each listener with a unique ID and remove it when the screen closes, or messages show up twice.
+- **Read state and typing.** `markAsRead()` and `markAsTyping()` become read receipts and typing indicators. See
+  [Delivery and read receipts](/sdk/javascript/delivery-read-receipts) and
+  [Typing indicators](/sdk/javascript/typing-indicators).
+- **Conversation list.** Instead of `subscribeConversations()`, fetch the user's recent conversations with
+  [`ConversationsRequestBuilder`](/sdk/javascript/retrieve-conversations).
+- **Creating conversations.** TalkJS created a conversation from the client with `getOrCreateConversation()` and
+  `setParticipant()`. In CometChat, a one-to-one conversation needs nothing created: send to the other user's uid. For
+  a group, [create the group](/sdk/javascript/create-group) and [add its members](/sdk/javascript/group-add-members),
+  or do it from your server with the REST API.
+
+## Step 3: Import your users, conversations and messages
+
+Export your data with the [TalkJS REST API](https://talkjs.com/docs/REST_API/) and import it with the CometChat
+[Data Import API](/rest-api/data-import). Run the import before you release the CometChat version of the app.
+
+### Export from TalkJS
+
+The TalkJS REST API takes an admin token: a JWT with `tokenType: "admin"`, signed with your secret key. TalkJS
+recommends a new token with a short expiry for each request, and the `talkjs()` helper below does that with the
+`jsonwebtoken` package. Lists come in pages, and each page starts after the last ID of the one before: users and
+messages up to 100 at a time, conversations up to 30. Users and messages come newest first, and conversations are read
+in order of creation, because the default order (latest activity) changes while you read it. When you go over the
+rate limit, TalkJS answers with HTTP 429, and the helper waits and tries again.
+
+The TalkJS REST API documents no limit on how far back it lists messages, so the export reads every conversation's
+whole history. Deleted messages can't be exported: TalkJS deletes them permanently.
+
+```js
+import jwt from 'jsonwebtoken';
+
+const TALKJS_API = `https://api.talkjs.com/v1/${TALKJS_APP_ID}`;
+
+async function talkjs(path) {
+  for (let attempt = 0; ; attempt++) {
+    // A new admin token for each request, valid for 30 seconds.
+    const token = jwt.sign({ tokenType: 'admin' }, TALKJS_SECRET_KEY, { issuer: TALKJS_APP_ID, expiresIn: '30s' });
+    const res = await fetch(`${TALKJS_API}${path}`, { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status === 429 && attempt < 5) {
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt)); // rate limited: wait, then try again
+      continue;
+    }
+    if (!res.ok) throw new Error(`TalkJS ${path}: ${res.status}`);
+    return (await res.json()).data;
+  }
+}
+
+// Every page of a list: each page starts after the last ID of the page before.
+async function listAll(path, limit) {
+  const items = [];
+  for (;;) {
+    const after = items.length ? `&startingAfter=${encodeURIComponent(items.at(-1).id)}` : '';
+    const page = await talkjs(`${path}${path.includes('?') ? '&' : '?'}limit=${limit}${after}`);
+    items.push(...page);
+    if (page.length < limit) return items;
+  }
+}
+```
+
+Files that users sent are stored by TalkJS, and a message has a link to each one. Download each file while you export,
+store it somewhere you control, and import that URL, so your history doesn't depend on your TalkJS account. `storeFile()`
+stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent URL; store each
+file under a fixed key, so running the import again replaces the file instead of adding a copy.
+
+```js
+// Copies a file that a user sent through TalkJS to your storage.
+async function keepFile(url, key, name) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${key}: download ${res.status}`);
+  const buffer = Buffer.from(await res.arrayBuffer());
+  const mimeType = res.headers.get('content-type')?.split(';')[0] || 'application/octet-stream';
+  return { url: await storeFile(key, name, mimeType, buffer), mimeType, size: buffer.length };
+}
+```
+
+### Convert messages
+
+A TalkJS message has a `content` list of text, file and location blocks. Each message becomes one or more CometChat
+messages:
+
+- Its text blocks become one text message. Formatting is dropped, a mention becomes `@name`, and a link, typed or
+  detected (`autoLink`), keeps its URL in brackets unless the URL only adds `https://`, `http://`, `mailto:` or `tel:`
+  to the text: a detected `talkjs.com` can link to a page on that site. Your masking rules are applied to the text (see
+  [Masked content](#import-into-cometchat) below).
+- Each file becomes its own media message. Its MIME type decides which kind; when the MIME type isn't known, the
+  TalkJS file type (`image`, `video`, `audio` or `voice`) does.
+- Each location becomes a [custom message](/sdk/javascript/send-message#custom-message) of type `location`, with the
+  latitude and longitude in `customData`.
+- A message with no content, only custom data, becomes a custom message of type `talkjs` with the custom data in
+  `customData.custom`, not in its metadata.
+- System messages become text messages from a system user in groups. One-to-one conversations have no system user, so
+  they're left out there, and listed.
+- A conversation with exactly two participants, both with `ReadWrite` access, and no subject, photo or custom data,
+  becomes a one-to-one conversation, and its messages go to the other user. It stays a group if its history has
+  messages from anyone else (a participant who left, or a guest), so those messages aren't lost, or if the same two
+  users have more than one such conversation, so their histories don't merge. A subject, photo or custom data (such as
+  an order ID) would be lost in a one-to-one conversation, so a conversation with any of them stays a group, which keeps
+  them.
+- The message's custom fields (including the `threadId` of TalkJS's threads guide) are kept in `metadata.talkjsCustom`,
+  beside the TalkJS message ID, the ID of the message it replied to (`referencedMessageId`), when it was last edited, and
+  the uids of the users it mentions, each once. If they don't fit in CometChat's 5 KB of metadata, the largest custom
+  fields are left out and named, as for users. If the mentioned uids don't fit even then, only their number is kept, in
+  `mentionedUidsOmitted`.
+- Each CometChat message gets a `muid` made from SHA-256 hashes of the TalkJS conversation and message IDs, so it stays
+  within 100 characters and two TalkJS messages never share one.
+- A message that has nothing to import is left out and listed. The import also leaves out, and lists, any message that
+  is over CometChat's size limits.
+
+```js
+import { createHash } from 'node:crypto';
+
+const SYSTEM_UID = 'talkjs-system'; // owns every group (TalkJS conversations have no owner) and sends system messages
+const MEDIA_TYPES = { image: 'image', video: 'video', audio: 'audio', voice: 'audio' }; // TalkJS file types
+
+// A MUID is up to 100 characters. The SHA-256 of the conversation and of the message ID (32 hex characters each) keep
+// it short and unique, even if a message ID is reused in another conversation.
+const sha = (id) => createHash('sha256').update(id).digest('hex').slice(0, 32);
+const muidOf = (conversationId, messageId, suffix = '') => `tj-${sha(conversationId)}-${sha(messageId)}${suffix}`;
+
+// CometChat can make a whole scope of a group read-only, not one member. Participants with "Read" access are left out
+// and listed, unless you set this to true: then they're imported as members, who can also send messages.
+const READ_ONLY_AS_MEMBERS = false;
+const isMember = (p) => p.access === 'ReadWrite' || (READ_ONLY_AS_MEMBERS && p.access === 'Read');
+
+// TalkJS masks content where it shows it (its chat UI, and its email and SMS notifications); the REST API returns the
+// original text. Put your TalkJS roles' masking rules here, the strictest that any reader had. Empty: nothing is masked.
+// Your custom patterns, as the regular expressions you gave TalkJS, such as /\+?\d[\d -]{7,}\d/ for phone numbers
+const MASKING_PATTERNS = [];
+// Your forbidden words and phrases, one per entry as in your TalkJS list. TalkJS skips empty entries and those that
+// start with #, trims and lowercases the rest, and matches them in any case, in the list's order, between \b word
+// boundaries, where only A-Z, 0-9 and _ count as letters: "café" on its own isn't masked, but "test" in "étest" is.
+const FORBIDDEN_WORDS = [];
+// What TalkJS shows instead: this is its default English text. Use yours if you changed it or your readers saw it
+// in another language.
+const MASK_TEXT = '(hidden information)';
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const forbidden = FORBIDDEN_WORDS.map((w) => w.trim().toLowerCase()).filter((w) => w && !w.startsWith('#'));
+// TalkJS replaces every match, so every rule here is global.
+const MASKING_RULES = [
+  ...MASKING_PATTERNS.map((r) => new RegExp(r.source, r.flags.replace(/[gy]/g, '') + 'g')),
+  ...(forbidden.length ? [new RegExp(`\\b(${forbidden.map(escapeRegExp).join('|')})\\b`, 'gi')] : []),
+];
+const mask = (text) => MASKING_RULES.reduce((out, rule) => out.replace(rule, () => MASK_TEXT), text);
+
+// The plain text of a TalkJS text node. Every node is a string, or has `text` or `children`.
+function plainText(node, mentions) {
+  if (typeof node === 'string') return node;
+  if (node.type === 'mention') { mentions.push(node.id); return `@${node.text}`; }
+  const inner = node.text ?? (node.children ?? []).map((child) => plainText(child, mentions)).join('');
+  // A detected link (autoLink) can link to more than its text shows, such as a page of the site it names.
+  const sameAsText = [inner, `https://${inner}`, `http://${inner}`, `mailto:${inner}`, `tel:${inner}`]
+    .includes(node.url);
+  if ((node.type === 'link' || node.type === 'autoLink') && !sameAsText) return `${inner} (${node.url})`;
+  if (node.type === 'bulletPoint') return `\n• ${inner}`;
+  return inner;
+}
+
+// The conversations that become one-to-one conversations. Needs each conversation's messages.
+function findDirectConversations(conversations) {
+  const pairOf = (c) => JSON.stringify(Object.keys(c.participants).sort());
+  const candidates = conversations.filter((c) => {
+    const participants = Object.values(c.participants ?? {});
+    return participants.length === 2 && participants.every((p) => p.access === 'ReadWrite') && !c.subject && !c.photoUrl
+      && !Object.keys(c.custom ?? {}).length; // a one-to-one conversation has nowhere to keep them
+  });
+  const count = new Map();
+  for (const c of candidates) count.set(pairOf(c), (count.get(pairOf(c)) ?? 0) + 1);
+  const direct = new Set();
+  for (const c of candidates.filter((c) => count.get(pairOf(c)) === 1)) {
+    // A conversation whose history has someone else in it (a participant who left, or a guest) stays a group.
+    const pair = Object.keys(c.participants);
+    if (!c.messages.some((m) => m.type === 'UserMessage' && !pair.includes(m.senderId))) direct.add(c.id);
+  }
+  return direct;
+}
+
+// `notImported` collects the messages that are left out on purpose, and why.
+async function toCometChatMessages(m, c, direct, notImported) {
+  const system = m.type === 'SystemMessage' || !m.senderId;
+  if (system && direct) {
+    notImported.push({ conversation: c.id, id: m.id, reason: 'system message in a one-to-one conversation' });
+    return [];
+  }
+  const sender = system ? SYSTEM_UID : toCometChatId(m.senderId);
+  let receiver = toCometChatId(c.id);
+  if (direct) {
+    const pair = Object.keys(c.participants).map(toCometChatId);
+    if (!pair.includes(sender)) throw new Error(`${c.id}: ${sender} sent a message after the check`);
+    receiver = pair.find((uid) => uid !== sender);
+  }
+  const base = {
+    sender,
+    receiverType: direct ? 'user' : 'group',
+    receiver,
+    category: 'message',
+    sentAt: Math.floor(m.createdAt / 1000),            // seconds, not milliseconds
+  };
+  const blocks = m.content ?? [];
+  const mentions = [];
+  const text = mask(blocks.filter((b) => b.type === 'text').map((b) => plainText(b, mentions).trim())
+    .filter(Boolean).join('\n'));
+  const files = blocks.filter((b) => b.type === 'file');
+  const locations = blocks.filter((b) => b.type === 'location');
+  // Only custom data: a custom message keeps it in customData, not in the metadata.
+  const customOnly = !text && !files.length && !locations.length && Object.keys(m.custom ?? {}).length > 0;
+  const custom = customOnly ? {} : m.custom; // includes threadId if you used TalkJS's threads guide
+  const fields = {
+    talkjsMessageId: m.id,
+    referencedMessageId: m.referencedMessageId || undefined, // the message this one replied to
+    editedAt: m.editedAt || undefined,
+  };
+  const mentioned = [...new Set(mentions.map(toCometChatId))]; // each mentioned user once
+  let metadata;
+  try {
+    metadata = fitMetadata(custom, { ...fields, mentionedUids: mentioned.length ? mentioned : undefined });
+  } catch { // too many mentions to list in 5 KB, even without the custom data: keep their number
+    metadata = fitMetadata(custom, { ...fields, mentionedUidsOmitted: mentioned.length });
+  }
+  const messages = [];
+  if (text) messages.push({ ...base, muid: muidOf(c.id, m.id), type: 'text', data: { text, metadata } });
+  for (const [i, b] of files.entries()) {
+    const muid = muidOf(c.id, m.id, `-file-${i}`);
+    const name = b.filename || 'file';
+    const file = await keepFile(b.url, `files/${muid}`, name);
+    const attachment = {
+      url: file.url,
+      name,
+      mimeType: file.mimeType,
+      extension: name.includes('.') ? name.split('.').pop() : (file.mimeType.split('/')[1] ?? 'bin'),
+      size: String(file.size),
+    };
+    // Without a known MIME type, the TalkJS file type says what kind of file it is.
+    const type = file.mimeType === 'application/octet-stream'
+      ? MEDIA_TYPES[b.subtype] ?? 'file'
+      : ['image', 'video', 'audio'].find((t) => file.mimeType.startsWith(`${t}/`)) ?? 'file';
+    messages.push({ ...base, muid, type, data: { attachments: [attachment], metadata } });
+  }
+  for (const [i, b] of locations.entries()) {
+    messages.push({ ...base, muid: muidOf(c.id, m.id, `-location-${i}`), category: 'custom', type: 'location',
+      data: { customData: { latitude: b.latitude, longitude: b.longitude }, metadata } });
+  }
+  if (customOnly) {
+    messages.push({ ...base, muid: muidOf(c.id, m.id), category: 'custom', type: 'talkjs',
+      data: { customData: { custom: m.custom }, metadata } });
+  }
+  if (!messages.length) notImported.push({ conversation: c.id, id: m.id, reason: 'nothing to import' });
+  return messages;
+}
+```
+
+### Import into CometChat
+
+Use a separate working directory for each TalkJS source and CometChat destination. The retry file records the provider, destination App ID and region. A mismatch stops the import and leaves the file intact. For an older nonempty file, verify its original app, region and TalkJS conversation IDs before restoring its entries in a matching journal. Run one importer there at a time, and pause other changes to destination groups and memberships until the import finishes.
+
+Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
+60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
+failed, so you can fix them and run the import again safely. Copy it from
+[Migrating from Socket.IO or Firebase](/fundamentals/migrating-from-socketio-firebase#step-1-import-users-rooms-and-members),
+along with the `cometchat()`, `fitName()`, `serverBytes()`, `fitMetadata()` and `named()` helpers and your `db.chatIds`
+table from [Before you start](#replace-the-token-endpoint).
+
+```js
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+
+// CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
+// app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
+const ARCHIVAL_MONTHS = 6;
+const MARGIN_MS = 60 * 60 * 1000; // an hour, because the boundary moves while a request is on its way
+// The oldest message time CometChat accepts right now, plus the margin. CometChat works it out in UTC.
+function oldestAccepted() {
+  if (ARCHIVAL_MONTHS === null) return 0;
+  const d = new Date();
+  d.setUTCMonth(d.getUTCMonth() - ARCHIVAL_MONTHS);
+  return d.getTime() + MARGIN_MS;
+}
+
+// Removals that fail are saved in not-removed.json. Read it before changing the destination.
+const journalScope = { provider: 'talkjs', appId: COMETCHAT_APP_ID, region: COMETCHAT_REGION };
+function loadRemovalJournal() {
+  if (!existsSync('not-removed.json')) return { entries: [] };
+  const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
+  if (Array.isArray(journal) && journal.length === 0) return { entries: [] }; // empty legacy file
+  if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
+      journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
+    throw new Error('Check the original provider, CometChat App ID and region for not-removed.json. Use a separate folder for each import.');
+  }
+  return journal;
+}
+const savedJournal = loadRemovalJournal();
+const toRetry = new Map(); // guid -> { source, uids } whose removal failed on an earlier run
+for (const { guid, source, uid } of savedJournal.entries) {
+  if (typeof guid !== 'string' || !guid || typeof uid !== 'string' || !uid) {
+    throw new Error('Check the saved guid and uid in not-removed.json before retrying');
+  }
+  if (typeof source !== 'string' || !source || (toRetry.has(guid) && toRetry.get(guid).source !== source)) {
+    throw new Error(`Check the original provider ID for ${guid} in your export and correct its source in not-removed.json before retrying`);
+  }
+  if (!toRetry.has(guid)) toRetry.set(guid, { source, uids: [] });
+  toRetry.get(guid).uids.push(uid);
+}
+
+// Stops before anything is imported if two TalkJS IDs would become the same CometChat ID.
+function assertNoClashes(ids, reserved = []) {
+  const seen = new Map(reserved.map((id) => [id, '(reserved)']));
+  for (const id of ids) {
+    const converted = toCometChatId(id);
+    if (seen.has(converted)) throw new Error(`${id} and ${seen.get(converted)} both become ${converted}`);
+    seen.set(converted, id);
+  }
+}
+
+// Stops before anything is imported if a GUID this import uses already belongs to a CometChat group it didn't make.
+// A group from an earlier run of the import is fine: its metadata has the same `key`. `made`: [guid, source ID] pairs.
+async function assertGroupsAreOurs(made, key, requireExisting = false) {
+  const source = new Map(made);
+  // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
+  // each of those goes in a different request.
+  const requests = [];
+  const seen = new Map(); // a number -> how many GUIDs so far read as it
+  for (const guid of source.keys()) {
+    const number = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/.test(guid) ? String(Number(guid)) : null;
+    const round = number === null ? 0 : (seen.get(number) ?? 0);
+    if (number !== null) seen.set(number, round + 1);
+    (requests[round] ??= []).push(guid);
+  }
+  for (const guids of requests) {
+    for (let i = 0; i < guids.length; i += 100) {
+      const batch = guids.slice(i, i + 100);
+      // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
+      const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
+      const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      if (requireExisting) {
+        const returned = new Set(found.map((g) => g.guid));
+        const missing = batch.filter((guid) => !returned.has(guid));
+        if (missing.length) throw new Error(`CometChat groups missing after import: ${missing.join(', ')}`);
+      }
+      const foreign = found.filter((g) => g.metadata?.[key] !== source.get(g.guid)).map((g) => g.guid);
+      if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
+    }
+  }
+}
+
+// Importing a message from someone who isn't in the group adds them to it. This removes them again: every sender
+// who isn't in `keep`. It tries every one and returns the removals that failed.
+async function removeFormerMembers(guid, keep, senders) {
+  const failed = [];
+  for (const uid of new Set(senders)) {
+    if (keep.has(uid)) continue;
+    try {
+      await cometchat('DELETE', `/groups/${guid}/members/${uid}`);
+    } catch (err) {
+      // Already removed, or deactivated, on an earlier run.
+      if (err.code !== 'ERR_NOT_A_MEMBER' && err.code !== 'ERR_UID_NOT_FOUND' && err.code !== 'ERR_GUID_NOT_FOUND') failed.push({ guid, uid, error: err.message });
+    }
+  }
+  return failed;
+}
+const directMembers = new Map(); // original room ID -> current participants who keep access to its earlier group history
+const notRemoved = []; // former members whose removal failed on this run: the import stops with an error at the end
+// Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
+const saveNotRemoved = () => {
+  const entries = [...notRemoved,
+    ...[...toRetry].flatMap(([guid, { source, uids }]) => uids.map((uid) => ({ guid, source, uid })))];
+  writeFileSync('not-removed.json.tmp', JSON.stringify({ ...journalScope, entries }, null, 2));
+  renameSync('not-removed.json.tmp', 'not-removed.json');
+};
+// Removes a group's former members, with those whose removal failed last time, and saves the ones that failed.
+async function removeAndSave(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) {
+    console.log(`Not retried in ${guid}: the saved entries belong to another source group`, saved.uids);
+    toRetry.delete(guid);
+  }
+  const failed = await removeFormerMembers(guid, keep, [...senders, ...(toRetry.get(guid)?.uids ?? [])]);
+  toRetry.delete(guid);
+  if (failed.length) console.log(`${failed.length} former members could not be removed from ${guid}`, failed);
+  for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
+  saveNotRemoved();
+}
+
+const talkjsUsers = await listAll('/users', 100);
+const conversations = await listAll('/conversations?orderBy=createdAt&orderDirection=ASC', 30);
+for (const c of conversations) {
+  // TalkJS lists messages newest first: reverse them so the oldest comes first.
+  c.messages = (await listAll(`/conversations/${encodeURIComponent(c.id)}/messages`, 100)).reverse();
+}
+
+// Every participant and sender needs a user, including anyone who isn't in the user list.
+const users = new Map(talkjsUsers.map((u) => [u.id, u]));
+for (const c of conversations) {
+  for (const id of Object.keys(c.participants ?? {})) if (!users.has(id)) users.set(id, { id });
+  for (const m of c.messages) if (m.senderId && !users.has(m.senderId)) users.set(m.senderId, { id: m.senderId });
+}
+const direct = findDirectConversations(conversations);
+// Every other conversation becomes a group, even one that everyone has left, so its history is kept.
+const groupConversations = conversations.filter((c) => !direct.has(c.id)
+  && (Object.keys(c.participants ?? {}).length > 0 || c.messages.length > 0));
+assertNoClashes([...users.keys()], [SYSTEM_UID]);
+assertNoClashes(groupConversations.map((c) => c.id));
+const expectedGroups = groupConversations.map((c) => [toCometChatId(c.id), c.id]);
+await assertGroupsAreOurs(expectedGroups, 'talkjsConversationId');
+
+// Claim every uid in your table (see Before you start), so the token route never hands it to someone else. The system
+// user is saved as '(system user)', so the route refuses it. An empty TalkJS user ID is an account that didn't come
+// from TalkJS.
+for (const [uid, talkjsUserId] of [[SYSTEM_UID, '(system user)'], ...[...users.keys()].map((id) => [toCometChatId(id), id])]) {
+  const owner = await db.chatIds.claim(uid, talkjsUserId);
+  if (owner !== talkjsUserId) throw new Error(`${uid} already belongs to TalkJS user "${owner}"`);
+}
+
+const userEntries = [{ uid: SYSTEM_UID, name: 'System' }];
+for (const u of users.values()) {
+  userEntries.push({
+    uid: toCometChatId(u.id),
+    ...named(u.name || u.id, { talkjsUserId: u.id, talkjsRole: u.role || undefined }, u.custom),
+    avatar: u.photoUrl || undefined,
+  });
+}
+await importAll('users', userEntries, (u) => u.uid);
+
+// A conversation with no subject is named after its first participants, as TalkJS shows it.
+const nameOf = (c) => c.subject
+  || Object.keys(c.participants ?? {}).slice(0, 3).map((id) => users.get(id).name || id).join(', ')
+  || 'Conversation';
+await importAll('groups', groupConversations.map((c) => ({
+  guid: toCometChatId(c.id),
+  ...named(nameOf(c), { talkjsConversationId: c.id }, c.custom),
+  icon: c.photoUrl || undefined,
+  type: 'private',
+  owner: SYSTEM_UID,
+})), (g) => g.guid);
+// A duplicate GUID can appear after the initial check. Verify all imported groups before adding members or messages.
+await assertGroupsAreOurs(expectedGroups, 'talkjsConversationId', true);
+
+const readersLeftOut = []; // participants with "Read" access, when READ_ONLY_AS_MEMBERS is false
+for (const c of groupConversations) {
+  const guid = toCometChatId(c.id);
+  const entries = [];
+  for (const [id, p] of Object.entries(c.participants ?? {})) {
+    const uid = toCometChatId(id);
+    if (isMember(p)) entries.push({ memberId: `${guid}_member_${uid}`, guid, uid, scope: 'participant' });
+    else if (p.access === 'Read') readersLeftOut.push({ conversation: c.id, user: id });
+  }
+  await importAll('members', entries, (e) => e.memberId);
+}
+
+const DATA_LIMIT = 66560; // CometChat refuses message data of this many bytes or more, as its server measures them
+// With advanced moderation on, it also refuses text of 5,120 bytes or more. If your app doesn't use advanced
+// moderation, set this to false so long messages are kept.
+const ADVANCED_MODERATION = true;
+const TEXT_LIMIT = ADVANCED_MODERATION ? 5120 : Infinity;
+// Whether CometChat accepts a message's data, as its server measures it.
+const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata ?? {}) < METADATA_LIMIT
+  && serverBytes(data.text ?? '') < TEXT_LIMIT;
+
+const notImported = []; // messages left out on purpose, and why
+const tooOld = [];      // messages older than the archival period and its margin, per conversation
+let nearCutoff = 0;     // messages within MARGIN_MS of the limit, left out to be safe (not counted in tooOld)
+const tooBig = [];      // messages CometChat would refuse, and why
+const trimmedMessages = []; // messages imported without some of their custom fields
+const muids = new Map(); // MUID -> the TalkJS message it was made from
+for (const c of [...conversations.filter((c) => direct.has(c.id)), ...groupConversations]) {
+  const isDirect = direct.has(c.id);
+  if (isDirect) directMembers.set(c.id, new Set(Object.keys(c.participants ?? {}).map(toCometChatId)));
+  const since = oldestAccepted(); // again, just before importing: the cutoff moves on while the import runs
+  const recent = c.messages.filter((m) => m.createdAt >= since);
+  const near = c.messages.filter((m) => m.createdAt < since && m.createdAt >= since - MARGIN_MS).length;
+  const older = c.messages.length - recent.length - near;
+  if (older) tooOld.push({ conversation: c.id, messages: older });
+  nearCutoff += near;
+  const messages = [];
+  for (const m of recent) {
+    const rows = await toCometChatMessages(m, c, isDirect, notImported);
+    const kept = rows.filter((row) => fits(row.data)); // a row CometChat would refuse is never sent
+    for (const row of rows.filter((row) => !kept.includes(row))) {
+      tooBig.push({ conversation: c.id, id: m.id, muid: row.muid, reason: "over CometChat's size limits" });
+    }
+    messages.push(...kept);
+    const metadata = kept[0]?.data.metadata ?? {};
+    const { talkjsCustomOmitted: fields, omittedCustomCount: count, mentionedUidsOmitted: mentions } = metadata;
+    if (fields || count || mentions) trimmedMessages.push({ conversation: c.id, id: m.id, fields, count, mentions });
+  }
+  for (const m of messages) { // two TalkJS messages with one MUID would import as one: stop instead
+    const source = `${c.id} ${m.data.metadata.talkjsMessageId}`;
+    const other = muids.get(m.muid.toLowerCase());
+    if (other) throw new Error(`${other} and ${source} both get the MUID ${m.muid}`);
+    muids.set(m.muid.toLowerCase(), source);
+  }
+  try {
+    await importAll('messages', messages, (m) => m.muid);
+  } finally {
+    // Also when some messages failed, so nobody stays in a group they had left while you fix the import.
+    if (!isDirect) {
+      const keep = new Set([SYSTEM_UID,
+        ...Object.entries(c.participants ?? {}).filter(([, p]) => isMember(p)).map(([id]) => toCometChatId(id))]);
+      await removeAndSave(toCometChatId(c.id), c.id, keep, messages.map((m) => m.sender));
+    }
+  }
+}
+
+// Saved removals for groups this run didn't import as groups. Only in a group this import made: one deleted since, or
+// that is no longer the group made for that ID, is left alone and dropped from the file.
+for (const [guid, { source }] of [...toRetry]) {
+  const group = await cometchat('GET', `/groups/${encodeURIComponent(guid)}`).catch((err) => {
+    if (err.code === 'ERR_GUID_NOT_FOUND') return null;
+    throw err;
+  });
+  if (group?.metadata?.talkjsConversationId === source) await removeAndSave(guid, source, directMembers.get(source) ?? new Set(), []);
+  else {
+    console.log(`Not retried in ${guid}: the group was deleted, or isn't the one this import made`, toRetry.get(guid).uids);
+    toRetry.delete(guid);
+    saveNotRemoved();
+  }
+}
+
+// For your app (Step 1): each TalkJS conversation that became one-to-one, with its two CometChat uids.
+writeFileSync('direct-conversations.json', JSON.stringify(Object.fromEntries(conversations
+  .filter((c) => direct.has(c.id)).map((c) => [c.id, Object.keys(c.participants).map(toCometChatId)])), null, 2));
+const tooOldCount = tooOld.reduce((sum, c) => sum + c.messages, 0);
+console.log(`${tooOldCount} messages older than your app's archival period were left out`, tooOld);
+if (nearCutoff > 0) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
+console.log(`${notImported.length} messages were left out on purpose`, notImported);
+if (tooBig.length) console.log(`${tooBig.length} messages were over CometChat's size limits and were left out`, tooBig);
+if (trimmedMessages.length) {
+  console.log(`${trimmedMessages.length} messages were imported without some of their fields, which were too big`, trimmedMessages);
+}
+console.log(`${readersLeftOut.length} read-only participants were left out`, readersLeftOut);
+if (notRemoved.length) {
+  console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
+  throw new Error('Some former members are still in their groups: run the import again to remove them');
+}
+```
+
+Things to know about the import:
+
+- **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
+  once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
+  Deactivating users in CometChat doesn't free room.
+- **Messages older than your app's archival period are rejected.** The period is 6 months by default, and CometChat can
+  change it for your app: set `ARCHIVAL_MONTHS` to match, or to `null` if your app keeps all history. The import counts
+  the messages it leaves out for that reason, in each conversation and in total, and how many of them were within the
+  hour of margin it keeps. To bring older history, contact CometChat before you import.
+- **History that TalkJS no longer has can't be imported.** Deleted messages are gone from TalkJS. If you need history
+  that isn't in TalkJS any more, import it from your own copy, such as an archive you kept from TalkJS webhooks, with the
+  same message conversion.
+- **Messages left out on purpose** are listed in `notImported` with their ID and reason: messages with nothing to
+  import, and system messages in one-to-one conversations.
+- **Read-only participants.** TalkJS sets access per participant. CometChat sets what members may do per scope (`admin`,
+  `moderator` or `participant`) in each group: with [scope-based permissions](/rest-api/rbac-overview#sbac-scope-based-access-control)
+  you can deny `sendMessage` to a scope of a group, so its members can read but not post. A single member can't be
+  read-only while others in the same scope post, and moving the writers to another scope would give them its rights (a
+  moderator can kick and ban participants). So participants with `Read` access are left out and listed in
+  `readersLeftOut`. Set `READ_ONLY_AS_MEMBERS` to `true` to import them as members instead; they can then post, unless
+  you deny `sendMessage` to the `participant` scope of a conversation where no participant should post. Participants
+  with `access: "None"` are left out.
+- **Masked content.** TalkJS can mask links, email addresses, phone numbers, forbidden words and your own patterns,
+  for each role and for single participants, in old messages too. It masks them where it shows them, in its chat UI
+  and in its email and SMS notifications: its REST API returns the original text ([content
+  suppression](https://talkjs.com/docs/Guides/Content_Suppression/), [content
+  masking](https://talkjs.com/docs/Guides/Control_Content_Masking/), [masking per
+  conversation](https://talkjs.com/resources/per-conversation-content-masking/)). CometChat shows an imported message
+  to every reader as it was imported, so put the strictest masking rules your readers had in `MASKING_PATTERNS` and
+  `FORBIDDEN_WORDS`, or readers who saw `(hidden information)` in TalkJS see the original in CometChat. The rules
+  apply to message text: mask custom data and file names yourself if they can hold the same content. If you set
+  exception patterns in TalkJS to let some matches through, these rules mask those matches too.
+- **Guests** aren't participants in TalkJS, so they aren't imported as members. Their messages are kept, and a
+  conversation a guest wrote in stays a group.
+- **Former participants stay out.** Importing a message from someone who has left a conversation adds them to the
+  group, so the import removes them again afterwards. If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. It saves them in `not-removed.json`: run it again from the same folder and it retries them, even once those messages are past the archival period. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay.
+- **Groups are owned by a system user.** TalkJS conversations have no owner, so every group is owned by `talkjs-system`
+  and every participant is a participant. Give the right people the `admin` or `moderator` scope afterwards if you need
+  to.
+- **Conversations everyone has left** become groups with no members but the system user, so their history is kept and
+  no one can read it until you add members. A conversation with no participants and no messages is left out. A
+  one-to-one conversation with no messages has nothing to import: its two users can start chatting at any time.
+- **Long names and large custom data.** Names over 100 characters are cut, and the full name is kept in
+  `metadata.fullName`. A user's, conversation's or message's custom data is kept in `metadata.talkjsCustom`, so it
+  can't overwrite the import's own fields. CometChat metadata must stay under 5 KB, measured as its server encodes it
+  (an emoji takes 12 bytes). When it doesn't fit, the import leaves out the largest custom fields and lists their names
+  in `talkjsCustomOmitted`. A full name too long to fit even without them is left out as well, and `fullNameOmitted` is
+  set. If the list doesn't fit, it lists as many names as fit and puts the number left out in `omittedCustomCount`.
+- **Large messages.** CometChat measures a message the same way. A message's custom data is fitted like a user's, and
+  the import lists the messages that lost some in `trimmedMessages`. Messages over 66,560 bytes of data, or, with
+  advanced moderation on, 5,120 bytes of text, are left out and listed in `tooBig`. If your app doesn't use advanced
+  moderation, set `ADVANCED_MODERATION` to `false` so long messages are kept.
+- **Not imported:** reactions, read state (`readBy`, `readUntil`), notification settings, welcome messages, and user
+  email addresses, phone numbers, locales and availability text. Thread replies and inline replies come in as ordinary
+  messages, with the parent message's TalkJS ID in `metadata.talkjsCustom.threadId` or `metadata.referencedMessageId`. See
+  [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
+- **Locations and custom-only messages** use the two message types registered by the UI Kit plugin in [Step 1](#step-1-replace-the-ui-components).
+- **Mentions** come in as `@name` text, with the mentioned uids in `metadata.mentionedUids`, each once. A message that
+  mentions more users than fit in its metadata keeps only their number, in `metadata.mentionedUidsOmitted`, and is
+  listed in `trimmedMessages`. To show mentions as CometChat mentions, rewrite them in the text as `<@uid:UID>`.
+- **Large apps.** The export keeps every conversation's messages in memory. For a very large app, import each
+  conversation's messages as soon as you've read them.
+
+## Step 4: Switch over
+
+The simplest switch is a short maintenance window: stop sending to TalkJS, run the import, release the CometChat
+version of your app, and require users to update. Rehearse the whole import first in a separate CometChat test app.
+Then run the real import once, in the window, into your production app: a second run into the same app doesn't pick up
+messages that were edited or deleted, participants who left, or conversations that changed between a group and a
+one-to-one conversation, after the first.
+
+If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new
+TalkJS message to CometChat (with the TalkJS `message.sent` webhook), and each CometChat message back to TalkJS. The
+[Socket.IO and Firebase guide](/fundamentals/migrating-from-socketio-firebase#step-2-mirror-new-messages-both-ways)
+shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
+
+Once everyone has moved, remove the TalkJS webhooks, the token endpoint and the TalkJS secret key from your server.
+
+## Limits to plan for
+
+| Limit | Value |
+| --- | --- |
+| TalkJS REST API | Up to 100 users or messages, or 30 conversations, per request; 9 requests per second sustained, then HTTP 429 |
+| Data Import API | 50 entries per request, 60 requests per minute |
+| Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
+| Imported messages | Within your app's archival period (6 months by default); message data under 66,560 bytes, and text under 5,120 bytes with advanced moderation on |
+| Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
+| Message `muid` | Up to 100 characters |
+| User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
+| Repeated `muid` on Send message | Not rejected: retry only messages without a CometChat ID |
+| Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
+
+See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit, and TalkJS's
+[rate limits](https://talkjs.com/docs/REST_API/Rate_Limits/) for theirs.
+
+## Related
+
+- [Data Import and Migration](/fundamentals/data-import-and-migration)
+- [Migrate with Agent Skills](/migrate-with-agent-skills)
+- [Webhooks](/fundamentals/webhooks)
+- [Properties and constraints](/articles/properties-and-constraints)
