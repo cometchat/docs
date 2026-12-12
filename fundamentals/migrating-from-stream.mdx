@@ -1,0 +1,1158 @@
+---
+title: "Migrating from Stream Chat"
+sidebarTitle: "From Stream"
+description: "Move a Stream Chat app to CometChat: map Stream concepts to CometChat, replace Stream's React components with CometChat UI Kit components, replace the user-token endpoint and SDK calls, and import your users, channels and messages."
+canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-stream"
+---
+
+This guide covers moving an in-app chat built on Stream Chat (GetStream) to CometChat:
+
+- how Stream concepts map to CometChat
+- how to replace Stream's UI components, the user-token endpoint and the SDK calls
+- how to bring your users, channels and messages across
+
+The examples use React and JavaScript, with Stream's v10 client and Node SDKs and `stream-chat-react` on the Stream
+side and the [React UI Kit](/ui-kit/react/overview) and [JavaScript SDK](/sdk/javascript/overview) on the CometChat side.
+The same steps apply on every platform.
+
+<Tip>
+**Let your coding agent do it.** With [CometChat Agent Skills](/agent-skills) installed, open your project and say
+*"Migrate my app to CometChat."* The agent detects Stream, replaces it in your code, checks the build and runs the data
+import. See [Migrate with Agent Skills](/migrate-with-agent-skills). The rest of this page explains what that migration
+does, so you can do it by hand or review the agent's changes.
+</Tip>
+
+## How Stream maps to CometChat
+
+| Stream Chat | CometChat |
+| --- | --- |
+| API key and secret | App ID and Region (in the app), REST API key (on your server) |
+| `StreamChat.getInstance(apiKey)`, then `connectUser(user, token)` | `CometChat.init()`, then `CometChat.login(authToken)` |
+| User token (`generateUserToken()` or `createToken()` on your server) | [Auth token](/rest-api/auth-tokens/create) (`POST /v3/users/{uid}/auth_tokens`) |
+| User (`id`, `name`, `image`, custom fields) | User (`uid`, `name`, `avatar`, custom fields in `metadata.streamCustom`) |
+| Channel made from two members (its ID starts with `!members-`) | A one-to-one conversation between two users (no group) |
+| Other channels (`messaging`, `team` and custom types) | Private group |
+| `livestream` channel | Private group, or a public group if anyone may read and join it |
+| Channel member and `channel_role` | Group member and scope |
+| `channel.sendMessage()` | `CometChat.sendMessage()` |
+| Attachments | Media messages (image, video, audio or file) |
+| Thread replies (`parent_id`) | [Threaded messages](/sdk/javascript/threaded-messages) |
+| `channel.query()` | `MessagesRequestBuilder` |
+| `channel.on('message.new')` | `MessageListener` |
+| `client.queryChannels()` for the channel list | `ConversationsRequestBuilder` |
+| Webhooks (`message.new`) | [CometChat webhooks](/fundamentals/webhooks) |
+| Stream UI components (`stream-chat-react` and others) | [CometChat UI Kit](/ui-kit/react/overview) components: see [Step 1](#step-1-replace-the-ui-components) |
+
+### Convert IDs first
+
+A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
+[lowercased automatically](/articles/properties-and-constraints). Stream user IDs can contain `@` and `.`, and a
+channel is identified by its `cid` (`type:id`, such as `messaging:general`), which contains `:`. Convert every Stream ID
+with one function, and use that same function in the app, on the server and in the import, so the same Stream ID
+always becomes the same CometChat ID. Always convert the full `cid`, so `messaging:general` and `team:general` stay two
+groups:
+
+```js title="chat-ids.js"
+export function toCometChatId(id) {
+  const raw = String(id);
+  let out = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
+  // app_system is CometChat's own user, so it is treated as changed.
+  if (out !== raw || out.length > 100 || out === 'app_system') {
+    let h = 0;
+    for (const c of raw) h = (Math.imul(31, h) + c.codePointAt(0)) >>> 0;
+    out = `${out.slice(0, 90)}_${h.toString(36)}`;
+  }
+  return out;
+}
+```
+
+An ID that is already valid comes back unchanged, except `app_system`, which CometChat keeps for itself. Keep this function exactly the same on every platform you port it
+to.
+
+## Before you start
+
+Create a CometChat app and note its **App ID**, **Region** and a **REST API key** (Dashboard → Credentials). The REST
+API key has full access to your app: keep it on your server and never ship it in an app.
+
+### Replace the user-token endpoint
+
+Your server created Stream user tokens with your API secret. Replace that endpoint with one that creates the CometChat
+user on first login and returns a CometChat auth token. It uses the CometChat REST API key, which must stay on your
+server.
+
+```js
+const COMETCHAT_API = `https://${COMETCHAT_APP_ID}.api-${COMETCHAT_REGION}.cometchat.io/v3`;
+
+async function cometchat(method, path, body) {
+  const res = await fetch(`${COMETCHAT_API}${path}`, {
+    method,
+    headers: { apikey: COMETCHAT_REST_API_KEY, 'content-type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status}`), { code: json.error?.code });
+  return json.data;
+}
+
+// CometChat names are up to 100 characters: cut a longer one by character, so an emoji isn't cut in half.
+const fitName = (name) => Array.from(name).slice(0, 100).join('');
+
+// The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
+// \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.2233720368547758e+18).
+// PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
+const serverBytes = (value) => {
+  let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
+  const json = JSON.stringify(value, (k, v) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const keys = Object.keys(v); // an object keyed "0", "1", ... in order reaches the server as a list: [...]
+      return keys.every((key, i) => key === String(i)) ? Object.values(v) : v;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) || (Number.isInteger(v) && Math.abs(v) < 2 ** 63)) return v;
+    const [digits, exponent] = v.toExponential().split('e');
+    if (Number(exponent) >= -4 && Number(exponent) <= 16) return v; // PHP writes these as JavaScript does
+    quoted += 1;
+    return `${digits.includes('.') ? digits : `${digits}.0`}e${exponent}`; // as PHP writes it
+  });
+  return json.replace(/[\u0080-\uffff]/g, '\\uXXXX').replace(/\//g, '\\/').length - 2 * quoted;
+};
+const METADATA_LIMIT = 5120; // CometChat refuses user, group and message metadata of this many bytes or more
+
+// A user's, group's or message's metadata: your own `fields`, and the Stream custom fields under `streamCustom`, so
+// neither can overwrite the other. If it's too big, the largest custom fields are left out, and the full name too if
+// it can't fit even without them. The left-out names are listed in `streamCustomOmitted`, as many as fit, with the
+// number left out in `omittedCustomCount` when the list is cut.
+function fitMetadata(fields, custom = {}) {
+  const own = { ...fields };
+  const kept = { ...custom };
+  const omitted = [];
+  let listed = 0; // how many left-out names are listed
+  const metadata = () => ({
+    ...own,
+    streamCustom: Object.keys(kept).length ? kept : undefined,
+    streamCustomOmitted: listed ? omitted.slice(0, listed) : undefined,
+    omittedCustomCount: omitted.length > listed ? omitted.length : undefined,
+  });
+  if (serverBytes(metadata()) < METADATA_LIMIT) return metadata(); // it all fits: nothing to work out
+  const n = Object.keys(kept).length;
+  if (own.fullName !== undefined && serverBytes({ ...own, omittedCustomCount: n || undefined }) >= METADATA_LIMIT) {
+    delete own.fullName;
+    own.fullNameOmitted = true;
+  }
+  // The size each field adds, measured as [key, value]: {"0": …} alone would be measured as a list
+  const size = Object.fromEntries(Object.keys(kept).map((key) => [key, serverBytes([key, kept[key]])]));
+  const largestFirst = Object.keys(kept).sort((a, b) => size[b] - size[a]); // worked out once
+  while (serverBytes(metadata()) >= METADATA_LIMIT && largestFirst.length) {
+    const largest = largestFirst.shift();
+    omitted.push(largest);
+    delete kept[largest];
+  }
+  listed = omitted.length; // the whole list, which needs no count, if it fits
+  if (serverBytes(metadata()) >= METADATA_LIMIT) {
+    listed = 0;
+    while (listed < omitted.length - 1) {
+      listed += 1;
+      if (serverBytes(metadata()) >= METADATA_LIMIT) { listed -= 1; break; }
+    }
+  }
+  if (serverBytes(metadata()) >= METADATA_LIMIT) throw new Error(`Metadata too big for CometChat: ${JSON.stringify(fields)}`);
+  return metadata();
+}
+
+// A user's or group's name and metadata. A name that was cut is kept whole in metadata.fullName if it fits even
+// without the custom fields; otherwise metadata.fullNameOmitted is set.
+function named(name, ids, custom = {}) {
+  const fullName = fitName(name) !== name ? name : undefined;
+  return { name: fitName(name), metadata: fitMetadata({ ...ids, fullName }, custom) };
+}
+
+// Replaces the endpoint that returned a Stream user token
+app.post('/chat-token', requireSession, async (req, res) => {
+  const streamUserId = req.user.id;              // the user ID you put in the Stream token
+  const uid = toCometChatId(streamUserId);
+  // Your table: CometChat uid -> the Stream user it was made from. Only your server writes it.
+  const owner = await db.chatIds.claim(uid, streamUserId); // saves the pair if uid is new, returns the saved user
+  if (owner !== streamUserId) return res.status(409).json({ error: 'chat account conflict' });
+  // The app says which CometChat user its SDK is still logged in as. Make a token only if it needs one: each user keeps
+  // only their 100 newest tokens, and older ones stop working, so a token made at every start would end that login.
+  if (req.query.loggedInAs === uid) return res.json({ uid });
+  try {
+    await cometchat('POST', '/users', { uid, ...named(req.user.name || streamUserId, { streamUserId }) });
+  } catch (err) {
+    if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
+  }
+  const { authToken } = await cometchat('POST', `/users/${uid}/auth_tokens`, {});
+  res.json({ authToken, uid }); // the app checks uid against the login the SDK kept
+});
+```
+
+`db.chatIds` stands for a table in your own database. Two Stream IDs can become the same CometChat ID (for example
+`Ana.Lee` and `ana_lee_…`), so the route only hands out a token for the CometChat user that was made from this Stream
+user. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from the app.
+`claim()` must be atomic: insert the pair only if the uid is new (for example with `INSERT … ON CONFLICT DO NOTHING`),
+then return the Stream user saved for that uid. The import below claims every user it imports. If your CometChat app
+already has users that didn't come from Stream, save their uids in the table first with an empty Stream user ID (no
+Stream user has one), so the route refuses them.
+
+If your Stream tokens expired and the app renewed them with a token provider, it no longer needs to: a CometChat auth
+token stays valid until you revoke it or the user has 100 newer ones (CometChat keeps only the 100 most recent active), and the SDK keeps the user logged in.
+
+## Step 1: Replace the UI components
+
+If your app uses Stream's React components (`stream-chat-react`), replace them with these
+[React UI Kit](/ui-kit/react/overview) components. Stream renamed some of them between versions, so the table gives
+each name with the versions that use it.
+
+| Stream (`stream-chat-react`) | CometChat UI Kit |
+| --- | --- |
+| `Chat` (the connected client) | `CometChatProvider`, after `CometChatUIKit.init()` and login |
+| `ChannelList` (`filters` and `sort` up to v14; a `ChannelPaginator` and `ChannelNavigation` from v15) | `CometChatConversations` |
+| `ChannelPreview` (v13), `ChannelListItem` (v14 and later), with its unread badge | A row of `CometChatConversations`, with the conversation's unread count. `CometChat.getUnreadMessageCount()` gives the count for each conversation (`{ users: { [uid]: count }, groups: { [guid]: count } }`): add them up for a total badge |
+| `Channel` | The `user` or `group` you pass to the message components |
+| `Window` (up to v14), `ChatView` and `Slot` (v15) | Your own layout around the components, as below |
+| `ChannelHeader` | `CometChatMessageHeader` |
+| `MessageList` or `VirtualizedMessageList` | `CometChatMessageList`. To open at the first unread message, set `startFromUnreadMessages` |
+| `MessageInput` (v13), `MessageComposer` (v14 and later) | `CometChatMessageComposer` |
+| `Thread` and `ThreadHeader` | `CometChatThreadHeader`, with a `CometChatMessageList` (`parentMessage`) and a `CometChatMessageComposer` (`parentMessageId`) for the thread. See [Threaded messages](/ui-kit/react/guide-threaded-messages) |
+| `TypingIndicator` | Shown in `CometChatMessageHeader` and `CometChatConversations` |
+| `Search` (`ChannelSearch` in v13) | `CometChatSearch` |
+| Stream's CSS theme | [UI Kit theming](/ui-kit/react/theming) |
+
+The UI Kit needs the CometChat SDK to be initialised and logged in before it renders. Do that once, at startup, with
+the auth token from your `/chat-token` route:
+
+```tsx title="src/main.tsx"
+import { createRoot } from 'react-dom/client';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatUIKit, UIKitSettingsBuilder } from '@cometchat/chat-uikit-react';
+import App from './App';
+
+const settings = new UIKitSettingsBuilder()
+  .setAppId(COMETCHAT_APP_ID)
+  .setRegion(COMETCHAT_REGION)
+  .subscribePresenceForAllUsers()
+  .build();
+
+CometChatUIKit.init(settings)
+  .then(async () => {
+    // The SDK keeps its login in the browser, so it can belong to someone who used this browser before. Your server
+    // says which CometChat user goes with the person signed in now: if it's someone else, log in again.
+    const user = await CometChat.getLoggedinUser();
+    const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(user?.getUid() ?? '')}`, { method: 'POST' });
+    const { authToken, uid } = res.ok ? await res.json() : {};
+    if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+    if (user?.getUid() !== uid) {
+      if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+      if (user) await CometChatUIKit.logout();
+      await CometChatUIKit.loginWithAuthToken(authToken);
+    }
+    createRoot(document.getElementById('root')!).render(<App />);
+  });
+```
+
+When someone signs out of your app, call `CometChatUIKit.logout()` too.
+
+Then replace Stream's `Chat`, channel list and channel with the conversation list and the message view. Replies in a
+thread open in a panel beside it. The v15 tab uses the `stream-chat` v10 client this page uses elsewhere; the v13 tab
+is the classic layout, on the v9 client:
+
+<CodeGroup>
+```tsx Stream v15
+import { useEffect } from 'react';
+import { ChannelPaginator, type StreamChat } from 'stream-chat';
+import {
+  Chat,
+  Channel,
+  ChannelHeader,
+  ChannelNavigation,
+  MessageList,
+  MessageComposer,
+  Thread,
+  ThreadHeader,
+} from 'stream-chat-react';
+import { ChatView, Slot, type ChatViewSlotRenderers } from 'stream-chat-react/slot-layout';
+import 'stream-chat-react/dist/css/index.css';
+
+const layouts = [{ id: 'channels' as const, slots: ['left', 'right'] }];
+const slotRenderers: ChatViewSlotRenderers = {
+  channel: ({ source }) => (
+    <Channel channel={source}>
+      <ChannelHeader />
+      <MessageList />
+      <MessageComposer />
+    </Channel>
+  ),
+  thread: ({ source }) => (
+    <Thread thread={source}>
+      <ThreadHeader />
+      <MessageList />
+      <MessageComposer />
+    </Thread>
+  ),
+};
+
+export function ChatScreen({ client }: { client: StreamChat }) {
+  useEffect(() => {
+    const paginator = new ChannelPaginator({
+      client,
+      id: 'channels',
+      filters: { type: 'messaging', members: { $in: [client.userID!] } },
+      sort: [{ field: 'last_message_at', direction: -1 }],
+    });
+    client.channelManager.insertPaginator({ paginator });
+    return () => {
+      client.channelManager.removePaginator(paginator);
+    };
+  }, [client]);
+  return (
+    <Chat client={client}>
+      <ChatView
+        layouts={layouts}
+        slotRenderers={slotRenderers}
+        views={{ channels: <><ChannelNavigation /><Slot slot='left' /><Slot slot='right' /></> }}
+      />
+    </Chat>
+  );
+}
+```
+
+```tsx Stream v13
+import type { ChannelFilters, ChannelSort, StreamChat } from 'stream-chat';
+import {
+  Chat,
+  ChannelList,
+  Channel,
+  Window,
+  ChannelHeader,
+  MessageList,
+  MessageInput,
+  Thread,
+} from 'stream-chat-react';
+import 'stream-chat-react/dist/css/v2/index.css';
+
+export function ChatScreen({ client }: { client: StreamChat }) {
+  const filters: ChannelFilters = { type: 'messaging', members: { $in: [client.userID!] } };
+  const sort: ChannelSort = { last_message_at: -1 };
+  return (
+    <Chat client={client}>
+      <ChannelList filters={filters} sort={sort} />
+      <Channel>
+        <Window>
+          <ChannelHeader />
+          <MessageList />
+          <MessageInput />
+        </Window>
+        <Thread />
+      </Channel>
+    </Chat>
+  );
+}
+```
+
+```tsx CometChat
+import { useState } from 'react';
+import type { BaseMessage, Conversation, Group, User } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatProvider,
+  CometChatConversations,
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+  CometChatThreadHeader,
+} from '@cometchat/chat-uikit-react';
+
+export function ChatScreen() {
+  const [user, setUser] = useState<User>();
+  const [group, setGroup] = useState<Group>();
+  const [thread, setThread] = useState<BaseMessage>(); // the parent message of the open thread
+  const open = (conversation: Conversation) => {
+    const withWhom = conversation.getConversationWith();
+    if (conversation.getConversationType() === 'user') { setUser(withWhom as User); setGroup(undefined); }
+    else { setGroup(withWhom as Group); setUser(undefined); }
+    setThread(undefined);
+  };
+  return (
+    <CometChatProvider>
+      <div style={{ display: 'flex', height: '600px' }}>
+        <div style={{ width: 360 }}>
+          <CometChatConversations onItemClick={open} />
+        </div>
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+          {(user || group) && (
+            <>
+              <CometChatMessageHeader user={user} group={group} />
+              <CometChatMessageList user={user} group={group} onThreadRepliesClick={setThread} />
+              <CometChatMessageComposer user={user} group={group} />
+            </>
+          )}
+        </div>
+        {thread && (
+          <div style={{ width: 400, display: 'flex', flexDirection: 'column' }}>
+            <CometChatThreadHeader parentMessage={thread} onClose={() => setThread(undefined)} />
+            <CometChatMessageList user={user} group={group} parentMessage={thread} />
+            <CometChatMessageComposer user={user} group={group} parentMessageId={thread.getId()} />
+          </div>
+        )}
+      </div>
+    </CometChatProvider>
+  );
+}
+```
+</CodeGroup>
+
+Keep your routes. A route like `/chat/:cid` can stay as it is: convert the full `cid` with `toCometChatId()` and
+existing links keep working after the import. A channel made from two members has no group, so keep the list of those
+channels from the import on your server and open the conversation with the other member instead. Remove Stream's
+stylesheet and apply your colours and fonts with the UI Kit's [theming](/ui-kit/react/theming).
+
+Stream's channel list could show channels the user belongs to that have no messages yet. `CometChatConversations` lists a
+conversation only once it has a message, so a group with imported members and no messages isn't there until someone
+writes in it. To reach those groups, add a list of the groups the user is in, for example in a second tab beside the
+conversations, and open a group from it the same way, closing any open thread:
+`onOpen={(g) => { setGroup(g); setUser(undefined); setThread(undefined); }}`.
+
+```tsx title="src/RoomList.tsx"
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatGroups } from '@cometchat/chat-uikit-react';
+
+// Every group the user is in, including groups with no messages yet.
+const joinedGroups = new CometChat.GroupsRequestBuilder().joinedOnly(true).setLimit(30);
+
+export function RoomList({ onOpen }: { onOpen: (group: CometChat.Group) => void }) {
+  return <CometChatGroups groupsRequestBuilder={joinedGroups} onItemClick={onOpen} />;
+}
+```
+
+On other platforms, use the matching UI Kit: [React Native](/ui-kit/react-native/overview),
+[Flutter](/ui-kit/flutter/overview), [iOS](/ui-kit/ios/overview), [Android](/ui-kit/android/overview),
+[Angular](/ui-kit/angular/overview) or [Vue](/ui-kit/vue/overview). Each has its own set of
+components, so the names and how they fit together differ: look up the equivalent of each React component above in
+that UI Kit's docs.
+
+## Step 2: Replace the SDK calls
+
+If your app draws its own screens on the `stream-chat` client, keep them and replace the SDK calls. Install
+`@cometchat/chat-sdk-javascript` (see the [JavaScript SDK](/sdk/javascript/overview)) and remove `stream-chat`.
+
+<CodeGroup>
+```js Stream
+import { StreamChat } from 'stream-chat';
+
+const client = StreamChat.getInstance(STREAM_API_KEY);
+await client.connectUser({ id: userId }, streamToken);
+
+const channel = client.channel('messaging', channelId);
+await channel.watch();
+const subscription = channel.on('message.new', (event) => showMessage(event.message));
+
+await channel.sendMessage({ message: { text } });
+
+const { messages } = await channel.query({ messages: { limit: 50 } });
+
+subscription.unsubscribe();
+await client.disconnectUser();
+```
+
+```js CometChat
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { toCometChatId } from './chat-ids';
+
+const settings = new CometChat.AppSettingsBuilder()
+  .setRegion(COMETCHAT_REGION)
+  .autoEstablishSocketConnection(true)
+  .build();
+await CometChat.init(COMETCHAT_APP_ID, settings);
+const current = await CometChat.getLoggedinUser(); // kept in the browser: it may be the previous user's
+const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(current?.getUid() ?? '')}`, { method: 'POST' });
+const { authToken, uid } = res.ok ? await res.json() : {};
+if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+if (current?.getUid() !== uid) {
+  if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+  if (current) await CometChat.logout();
+  await CometChat.login(authToken);
+}
+
+const guid = toCometChatId(`messaging:${channelId}`); // the channel's cid
+// The listener gets the messages of every conversation the user is in: show only this channel's.
+const inChannel = (message) => message.getReceiverType() === CometChat.RECEIVER_TYPE.GROUP && message.getReceiverId() === guid;
+CometChat.addMessageListener('chat', new CometChat.MessageListener({
+  onTextMessageReceived: (message) => { if (inChannel(message)) showMessage(message); },
+  onMediaMessageReceived: (message) => { if (inChannel(message)) showMessage(message); },
+}));
+
+const sent = await CometChat.sendMessage(new CometChat.TextMessage(guid, text, CometChat.RECEIVER_TYPE.GROUP));
+showMessage(sent);
+
+const request = new CometChat.MessagesRequestBuilder().setGUID(guid).setLimit(50).build();
+const messages = await request.fetchPrevious();
+
+CometChat.removeMessageListener('chat');
+await CometChat.logout();
+```
+</CodeGroup>
+
+For a one-to-one conversation (a channel made from two members), use the other user's ID:
+`new CometChat.TextMessage(otherUid, text, CometChat.RECEIVER_TYPE.USER)` and
+`new CometChat.MessagesRequestBuilder().setUID(otherUid)`, and in the listener show a message whose receiver type is
+`CometChat.RECEIVER_TYPE.USER` and whose sender (`message.getSender().getUid()`) is the other user. Those channels have
+no group, so open the conversation with the other member instead. Keep the list of them from the import on your server if your app links to channels by `cid`.
+
+The two SDKs behave differently in a few places:
+
+- **Sending.** Stream sends `message.new` for your own messages too. CometChat's listener isn't called for your own
+  messages, so show the message from the promise that `CometChat.sendMessage()` returns. To make messages appear
+  instantly, show a placeholder when the user sends and replace it when the promise resolves. See
+  [Send a message](/sdk/javascript/send-message).
+- **Paging.** Keep one `MessagesRequestBuilder` request per conversation and call `fetchPrevious()` on it for each older
+  page, where Stream used `channel.query()` with `id_lt`. See
+  [Message history](/sdk/javascript/receive-message#message-history).
+- **Listeners.** Add each listener with a unique ID and remove it when the screen closes, or messages show up twice.
+- **Read state and typing.** `markRead()` and `channel.keystroke()` become delivery and read receipts and typing
+  indicators. See [Delivery and read receipts](/sdk/javascript/delivery-read-receipts) and
+  [Typing indicators](/sdk/javascript/typing-indicators).
+- **Channel list.** Instead of `client.queryChannels()`, fetch the user's recent conversations with
+  [`ConversationsRequestBuilder`](/sdk/javascript/retrieve-conversations).
+
+## Step 3: Import your users, channels and messages
+
+Export your data with Stream's Node SDK (`@stream-io/node-sdk`) and import it with the CometChat
+[Data Import API](/rest-api/data-import). Run the import before you release the CometChat version of the app.
+
+### Export from Stream
+
+The Node SDK reads with your API key and secret. Its times are Unix nanoseconds; `nsToMs()` turns them into
+milliseconds. Lists come in pages: users and members are read in ID order, channels in order of creation, and messages
+from the newest back to the first, 100 at a time. Messages older than the cutoff are counted, not kept. Channels are
+paged by creation time, because Stream's offset can't go past 1,000; if more than 1,000 channels were created in the
+same millisecond, the export stops and says so. Thread replies aren't in a channel's message list, so they're read for
+each message that has replies. When you go over the
+rate limit, Stream answers with HTTP 429, and the `stream()` helper waits and tries again.
+
+```js
+import { StreamClient, StreamError, nsToMs } from '@stream-io/node-sdk';
+
+const client = new StreamClient(STREAM_API_KEY, STREAM_API_SECRET, { timeout: 30000 });
+
+async function stream(call) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await call();
+    } catch (err) {
+      const limited = err instanceof StreamError && err.metadata?.responseCode === 429;
+      if (!limited || attempt >= 5) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt)); // rate limited: wait, then try again
+    }
+  }
+}
+
+// Every user, deactivated users included: their old messages need a sender.
+async function listUsers() {
+  const users = [];
+  let last;
+  for (;;) {
+    const { users: page } = await stream(() => client.queryUsers({ payload: {
+      filter_conditions: last ? { id: { $gt: last } } : {},
+      sort: [{ field: 'id', direction: 1 }],
+      limit: 100,
+      include_deactivated_users: true,
+    } }));
+    users.push(...page);
+    if (page.length < 100) return users;
+    last = page.at(-1).id;
+  }
+}
+
+// Every channel, oldest first.
+async function listChannels() {
+  const channels = new Map();
+  let after = 0;    // creation time (ms) of the last channel read
+  let sameTime = 0; // how many channels already read were created in that millisecond
+  for (;;) {
+    if (sameTime > 1000) { // Stream's largest offset is 1,000
+      throw new Error(`Over 1,000 channels were created at ${new Date(after).toISOString()}, so they can't be read page by page. Read them from Stream's channel export instead.`);
+    }
+    const { channels: page } = await stream(() => client.chat.queryChannels({
+      filter_conditions: { created_at: { $gte: new Date(after) } },
+      sort: [{ field: 'created_at', direction: 1 }],
+      limit: 30,
+      offset: sameTime,
+      member_limit: 0,
+      message_limit: 0,
+    }));
+    for (const { channel } of page) {
+      const createdAt = nsToMs(channel.created_at);
+      sameTime = createdAt === after ? sameTime + 1 : 1;
+      after = createdAt;
+      channels.set(channel.cid, channel);
+    }
+    if (page.length < 30) return [...channels.values()];
+  }
+}
+
+async function listMembers(c) {
+  const members = [];
+  let last;
+  for (;;) {
+    const { members: page } = await stream(() => client.chat.channel(c.type, c.id).queryMembers({ payload: {
+      filter_conditions: {},
+      sort: [{ field: 'user_id', direction: 1 }],
+      limit: 100,
+      user_id_gt: last,
+    } }));
+    members.push(...page);
+    if (page.length < 100) return members;
+    last = page.at(-1).user_id;
+  }
+}
+
+// A channel's messages and thread replies from `since` onwards, oldest first. Messages before `since` are left out and
+// counted: `nearCutoff` those within MARGIN_MS of it, and `older` the rest. Replies left out with their parent are
+// counted with it.
+async function listMessages(c, since) {
+  const channel = client.chat.channel(c.type, c.id);
+  const messages = [];
+  const counts = { older: 0, nearCutoff: 0 };
+  const bucketOf = (m) => (nsToMs(m.created_at) >= since - MARGIN_MS ? 'nearCutoff' : 'older');
+  const oldParents = new Map(); // old parent's ID -> the count it and its replies went into
+  const oldReplies = []; // old replies sent "also to the channel"
+  let before;
+  for (;;) {
+    const { messages: page } = await stream(() => channel.getOrCreate({ messages: { limit: 100, id_lt: before } }));
+    for (const m of page) {
+      if (nsToMs(m.created_at) >= since) messages.push(m);
+      else if (m.type !== 'deleted') {
+        const bucket = bucketOf(m);
+        counts[bucket] += 1 + (m.reply_count ?? 0); // counted, not kept, with its replies
+        if (m.reply_count) oldParents.set(m.id, bucket);
+        if (m.parent_id) oldReplies.push(m);
+      }
+    }
+    if (page.length < 100) break;
+    before = page[0].id;
+  }
+  // A reply sent "also to the channel" is in the channel's list too, and is already counted with its old parent. If it's
+  // recent enough, it's imported from there; if it's old, it was also counted on its own. Either way, take one off.
+  for (const m of messages) if (oldParents.has(m.parent_id)) counts[oldParents.get(m.parent_id)] -= 1;
+  for (const m of oldReplies) if (oldParents.has(m.parent_id)) counts[bucketOf(m)] -= 1;
+  const seen = new Set(messages.map((m) => m.id)); // a reply sent "also to the channel" is in both lists
+  for (const parent of messages.filter((m) => m.reply_count > 0)) {
+    let replyBefore;
+    for (;;) {
+      const { messages: page } = await stream(() => client.chat.getReplies({ parent_id: parent.id, limit: 100, id_lt: replyBefore }));
+      for (const r of page) {
+        if (!seen.has(r.id) && nsToMs(r.created_at) >= since) { seen.add(r.id); messages.push(r); }
+      }
+      if (page.length < 100) break;
+      replyBefore = page[0].id;
+    }
+  }
+  return { messages: messages.sort((a, b) => a.created_at - b.created_at), ...counts };
+}
+```
+
+Files uploaded to Stream are served from signed links on `stream-io-cdn.com` that
+[expire after 14 days](https://getstream.io/chat/docs/node/file-uploads/), and that includes user avatars and channel
+images. Download each of those files while you export, store it somewhere you control, and import that URL.
+`storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent
+URL; store each file under a fixed key, so running the import again replaces the file instead of adding a copy.
+
+```js
+// Copies a file from Stream's CDN to your storage. A URL somewhere else is kept as it is.
+async function keepFile(url, key, name) {
+  if (!url || !new URL(url).hostname.endsWith('.stream-io-cdn.com')) return { url };
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${key}: download ${res.status}`);
+  const buffer = Buffer.from(await res.arrayBuffer());
+  const mimeType = res.headers.get('content-type')?.split(';')[0] || 'application/octet-stream';
+  return { url: await storeFile(key, name, mimeType, buffer), mimeType, size: buffer.length };
+}
+```
+
+### Convert messages
+
+Each Stream message becomes one or more CometChat messages:
+
+- The message's text becomes a text message. A message with no text, only attachments, has no text message.
+- Each uploaded file (an attachment of Stream's own types `image`, `video`, `audio`, `voiceRecording` or `file`) becomes
+  its own media message. Its MIME type decides which kind; when the MIME type isn't known, the attachment type does.
+- Giphy, link-preview and custom attachments have no CometChat equivalent, so they're kept in the message `metadata`. A
+  message that has only those, with no text and no file, becomes a
+  [custom message](/sdk/javascript/send-message#custom-message) with the attachments in `customData.attachments`.
+- A message that only some members could see (Stream's `restricted_visibility`) is left out and listed, because every
+  member of a CometChat group sees its messages. So is a message CometChat would refuse for its size, as its server
+  measures it (`serverBytes()`): 66,560 bytes of data or more, or, with advanced moderation on (`ADVANCED_MODERATION`),
+  5,120 bytes of text or more. When a message's metadata would be 5,120 bytes or more, its largest custom fields are
+  left out and listed, and the message is imported without them.
+- System messages become text messages from a system user in groups. One-to-one conversations have no system user, so
+  they're left out there. Deleted, error and ephemeral messages are left out.
+- A channel made from two members (its ID starts with `!members-`), with both of them still in it and no pending
+  invitation or ban, becomes a one-to-one conversation, and its messages go to the other user. It stays a group if its
+  history has messages from anyone else (a member who left), so those messages aren't lost, or if the same two users
+  have more than one such channel, so their histories don't merge.
+- The message's custom fields are kept in `metadata.streamCustom`, and Stream's message ID, the parent message ID of a
+  thread reply and the giphy, link-preview and custom attachments are kept in `metadata` beside it.
+
+```js
+const SYSTEM_UID = 'stream-system'; // sends the old system messages and owns groups whose creator isn't a member
+const SKIPPED = new Set(['deleted', 'error', 'ephemeral']);
+const FILE_TYPES = new Set(['image', 'video', 'audio', 'voiceRecording', 'file']); // Stream's own types for uploaded files
+const MEDIA_TYPES = { image: 'image', video: 'video', audio: 'audio', voiceRecording: 'audio' };
+const DATA_LIMIT = 66560; // CometChat refuses message data of this many bytes or more, as its server measures them
+// With advanced moderation on, it also refuses text of 5,120 bytes or more. If your app doesn't use advanced
+// moderation, set this to false so long messages are kept.
+const ADVANCED_MODERATION = true;
+const TEXT_LIMIT = ADVANCED_MODERATION ? 5120 : Infinity;
+
+const isBanned = (m) => m.banned && (!m.ban_expires || nsToMs(m.ban_expires) > Date.now()); // ban still in force
+const isJoined = (m) => !isBanned(m) && (!m.invited || Boolean(m.invite_accepted_at));       // not a pending invitation
+
+// The channels that become one-to-one conversations. Needs each channel's members and messages.
+function findDirectChannels(channels) {
+  const pairOf = (c) => c.members.map((m) => m.user_id).sort().join(' ');
+  const candidates = channels.filter((c) => c.id.startsWith('!members-')
+    && c.members.length === 2 && c.members.every(isJoined));
+  const count = new Map();
+  for (const c of candidates) count.set(pairOf(c), (count.get(pairOf(c)) ?? 0) + 1);
+  const direct = new Set();
+  for (const c of candidates.filter((c) => count.get(pairOf(c)) === 1)) {
+    // A channel whose history has someone else in it (a member who left) stays a group, so no message is lost.
+    const pair = c.members.map((m) => m.user_id);
+    if (!c.messages.some((m) => m.type !== 'system' && !SKIPPED.has(m.type) && !pair.includes(m.user?.id))) direct.add(c.cid);
+  }
+  return direct;
+}
+
+// Uploaded files are copied; giphy, link previews and custom attachments go to the metadata.
+const isFile = (a) => FILE_TYPES.has(a.type) && !a.og_scrape_url && Boolean(a.asset_url || a.image_url);
+
+// `notImported` collects the messages, or parts of them, that are left out on purpose, and why.
+async function toCometChatMessages(m, c, direct, notImported) {
+  if (SKIPPED.has(m.type) || m.deleted_at) return [];
+  if (m.type === 'system' && direct) return [];
+  if (m.restricted_visibility?.length) {
+    notImported.push({ cid: c.cid, id: m.id, reason: 'only some members could see it' });
+    return [];
+  }
+  const sender = m.type === 'system' ? SYSTEM_UID : toCometChatId(m.user.id);
+  let receiver = toCometChatId(c.cid);
+  if (direct) {
+    const pair = c.members.map((member) => toCometChatId(member.user_id));
+    if (!pair.includes(sender)) throw new Error(`${c.cid}: ${sender} sent a message after the check`);
+    receiver = pair.find((uid) => uid !== sender);
+  }
+  const base = {
+    sender,
+    receiverType: direct ? 'user' : 'group',
+    receiver,
+    category: 'message',
+    sentAt: Math.floor(nsToMs(m.created_at) / 1000),   // seconds, not milliseconds
+  };
+  const attachments = m.attachments ?? [];
+  const files = attachments.filter(isFile);
+  const others = attachments.filter((a) => !isFile(a));
+  // Only giphy, link-preview or custom attachments: a custom message keeps them in customData, not in the metadata.
+  const customOnly = !m.text?.trim() && !files.length && others.length > 0;
+  const ids = {
+    streamMessageId: m.id,
+    parentMessageId: m.parent_id || undefined,         // set on thread replies
+    quotedMessageId: m.quoted_message_id || undefined,
+  };
+  // Giphy, link-preview and custom attachments are kept before the custom fields, unless they can't fit on their own.
+  const attached = others.length && !customOnly ? { ...ids, streamAttachments: others } : ids;
+  const n = Object.keys(m.custom ?? {}).length; // room for the count of custom fields left out, if any
+  const attachmentsFit = serverBytes({ ...attached, omittedCustomCount: n || undefined }) < METADATA_LIMIT;
+  const metadata = fitMetadata(attachmentsFit ? attached : ids, m.custom);
+  if (!attachmentsFit) notImported.push({ cid: c.cid, id: m.id, reason: 'attachments over 5,120 bytes: left out of the metadata' });
+  if (metadata.streamCustomOmitted || metadata.omittedCustomCount) {
+    notImported.push({ cid: c.cid, id: m.id, reason: 'metadata over 5,120 bytes: custom fields left out',
+      fields: metadata.streamCustomOmitted ?? [], count: metadata.omittedCustomCount ?? metadata.streamCustomOmitted.length });
+  }
+  const messages = [];
+  if (m.text?.trim()) {
+    messages.push({ ...base, muid: toCometChatId(m.id), type: 'text', data: { text: m.text, metadata } });
+  } else if (customOnly) {
+    messages.push({ ...base, muid: toCometChatId(m.id), category: 'custom', type: 'stream',
+      data: { customData: { attachments: others }, metadata } });
+  }
+  for (const [i, a] of files.entries()) {
+    const name = a.title || a.custom?.name || 'file';
+    const file = await keepFile(a.asset_url || a.image_url, `${m.id}-${i}`, name);
+    const mimeType = file.mimeType || a.custom?.mime_type || 'application/octet-stream';
+    const attachment = {
+      url: file.url,
+      name,
+      mimeType,
+      extension: name.includes('.') ? name.split('.').pop() : (mimeType.split('/')[1] ?? 'bin'),
+      size: String(file.size ?? a.custom?.file_size ?? 0),
+    };
+    // Without a known MIME type, the attachment type says what kind of file it is.
+    const type = mimeType === 'application/octet-stream'
+      ? MEDIA_TYPES[a.type] ?? 'file'
+      : ['image', 'video', 'audio'].find((t) => mimeType.startsWith(`${t}/`)) ?? 'file';
+    messages.push({ ...base, muid: toCometChatId(`${m.id}-file-${i}`), type, data: { attachments: [attachment], metadata } });
+  }
+  const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata) < METADATA_LIMIT
+    && serverBytes(data.text ?? '') < TEXT_LIMIT;
+  const fit = messages.filter((x) => fits(x.data));
+  if (fit.length < messages.length) notImported.push({ cid: c.cid, id: m.id, reason: "over CometChat's size limits" });
+  return fit;
+}
+```
+
+### Import into CometChat
+
+Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
+60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
+failed, so you can fix them and run the import again safely. Copy it from
+[Migrating from Socket.IO or Firebase](/fundamentals/migrating-from-socketio-firebase#step-1-import-users-rooms-and-members),
+along with the `cometchat()`, `fitName()`, `serverBytes()`, `fitMetadata()` and `named()` helpers and your
+`db.chatIds` table from
+[Replace the user-token endpoint](#replace-the-user-token-endpoint).
+
+Use a separate working folder for each source and destination app. Run one importer at a time in that folder.
+If an older `not-removed.json` contains pending removals, back it up and verify the original provider, CometChat App ID,
+region and source room IDs. Wrap the verified entries as
+`{ "provider": "stream", "appId": "...", "region": "...", "entries": [...] }`. Preserve each saved `guid` and `uid`
+and set its `source` to the original provider room ID.
+
+```js
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+
+// CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
+// app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
+const ARCHIVAL_MONTHS = 6;
+const MARGIN_MS = 60 * 60 * 1000; // an hour, because the boundary moves while a request is on its way
+// The oldest message time CometChat accepts right now, plus the margin. CometChat works it out in UTC.
+function oldestAccepted() {
+  if (ARCHIVAL_MONTHS === null) return 0;
+  const d = new Date();
+  d.setUTCMonth(d.getUTCMonth() - ARCHIVAL_MONTHS);
+  return d.getTime() + MARGIN_MS;
+}
+
+// Removals that fail are saved in not-removed.json. Read it before changing the destination.
+const journalScope = { provider: 'stream', appId: COMETCHAT_APP_ID, region: COMETCHAT_REGION };
+function loadRemovalJournal() {
+  if (!existsSync('not-removed.json')) return { entries: [] };
+  const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
+  if (Array.isArray(journal) && journal.length === 0) return { entries: [] }; // empty legacy file
+  if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
+      journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
+    throw new Error('Check the original provider, CometChat App ID and region for not-removed.json. Use a separate folder for each import.');
+  }
+  return journal;
+}
+const savedJournal = loadRemovalJournal();
+const toRetry = new Map(); // guid -> { source, uids } whose removal failed on an earlier run
+for (const { guid, source, uid } of savedJournal.entries) {
+  if (typeof guid !== 'string' || !guid || typeof uid !== 'string' || !uid) {
+    throw new Error('Check the saved guid and uid in not-removed.json before retrying');
+  }
+  if (typeof source !== 'string' || !source || (toRetry.has(guid) && toRetry.get(guid).source !== source)) {
+    throw new Error(`Check the original provider ID for ${guid} in your export and correct its source in not-removed.json before retrying`);
+  }
+  if (!toRetry.has(guid)) toRetry.set(guid, { source, uids: [] });
+  toRetry.get(guid).uids.push(uid);
+}
+
+// Channels of these types become public groups, which anyone can find and join. Every other channel becomes a
+// private group.
+const PUBLIC_CHANNEL_TYPES = new Set([]); // e.g. 'livestream', if anyone may read and join it
+
+// Stops before anything is imported if two Stream IDs would become the same CometChat ID.
+function assertNoClashes(ids, reserved = []) {
+  const seen = new Map(reserved.map((id) => [id, '(reserved)']));
+  for (const id of ids) {
+    const converted = toCometChatId(id);
+    if (seen.has(converted)) throw new Error(`${id} and ${seen.get(converted)} both become ${converted}`);
+    seen.set(converted, id);
+  }
+}
+
+// Stops before anything is imported if a GUID this import uses already belongs to a CometChat group it didn't make.
+// A group from an earlier run of the import is fine: its metadata has the same `key`. `made`: [guid, source ID] pairs.
+async function assertGroupsAreOurs(made, key) {
+  const source = new Map(made);
+  // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
+  // each of those goes in a different request.
+  const requests = [];
+  const seen = new Map(); // a number -> how many GUIDs so far read as it
+  for (const guid of source.keys()) {
+    const number = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/.test(guid) ? String(Number(guid)) : null;
+    const round = number === null ? 0 : (seen.get(number) ?? 0);
+    if (number !== null) seen.set(number, round + 1);
+    (requests[round] ??= []).push(guid);
+  }
+  for (const guids of requests) {
+    for (let i = 0; i < guids.length; i += 100) {
+      const batch = guids.slice(i, i + 100);
+      // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
+      const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
+      const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      const foreign = found.filter((g) => g.metadata?.[key] !== source.get(g.guid)).map((g) => g.guid);
+      if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
+    }
+  }
+}
+
+// The creator owns the group if still a member, otherwise the system user. The owner gets admin rights in CometChat,
+// so an ordinary member never becomes the owner.
+function ownerOf(c) {
+  const creator = c.members.find((m) => m.user_id === c.created_by?.id && isJoined(m));
+  return creator ? toCometChatId(creator.user_id) : SYSTEM_UID;
+}
+
+const streamUsers = await listUsers();
+const channels = await listChannels();
+for (const c of channels) {
+  c.members = await listMembers(c);
+  Object.assign(c, await listMessages(c, oldestAccepted()));
+}
+
+// Every member and sender needs a user, including deleted users who are no longer in the user list.
+const users = new Map(streamUsers.map((u) => [u.id, u]));
+for (const c of channels) {
+  for (const m of c.members) if (!users.has(m.user_id)) users.set(m.user_id, m.user ?? { id: m.user_id });
+  for (const m of c.messages) if (m.user && m.type !== 'system' && !users.has(m.user.id)) users.set(m.user.id, m.user);
+}
+const direct = findDirectChannels(channels);
+const groupChannels = channels.filter((c) => !direct.has(c.cid));
+assertNoClashes([...users.keys()], [SYSTEM_UID]);
+assertNoClashes(groupChannels.map((c) => c.cid));
+await assertGroupsAreOurs(groupChannels.map((c) => [toCometChatId(c.cid), c.cid]), 'streamCid');
+
+// Claim every uid in your table (see Before you start), so the token route never hands it to someone else. The system user is
+// saved as '(system user)', so the route refuses it. An empty Stream user ID is an account that didn't come from Stream.
+for (const [uid, streamUserId] of [[SYSTEM_UID, '(system user)'], ...[...users.keys()].map((id) => [toCometChatId(id), id])]) {
+  const owner = await db.chatIds.claim(uid, streamUserId);
+  if (owner !== streamUserId) throw new Error(`${uid} already belongs to Stream user "${owner}"`);
+}
+
+const userEntries = [{ uid: SYSTEM_UID, name: 'System' }];
+for (const u of users.values()) {
+  const uid = toCometChatId(u.id);
+  const avatar = await keepFile(u.image, `avatars/${uid}`, 'avatar');
+  userEntries.push({ uid, ...named(u.name || u.id, { streamUserId: u.id }, u.custom), avatar: avatar.url });
+}
+await importAll('users', userEntries, (u) => u.uid);
+
+const groupEntries = [];
+for (const c of groupChannels) {
+  const guid = toCometChatId(c.cid);
+  const { name, image, ...custom } = c.custom ?? {};
+  groupEntries.push({
+    guid,
+    ...named(name || c.id, { streamCid: c.cid }, custom),
+    icon: (await keepFile(image, `channels/${guid}`, 'image')).url,
+    type: PUBLIC_CHANNEL_TYPES.has(c.type) ? 'public' : 'private',
+    owner: ownerOf(c),
+  });
+}
+await importAll('groups', groupEntries, (g) => g.guid);
+
+const temporaryBans = []; // CometChat bans don't expire: lift these yourself when they end
+for (const c of groupChannels) {
+  const guid = toCometChatId(c.cid);
+  const member = (uid, fields) => ({ memberId: `${guid}_member_${uid}`, guid, uid, ...fields });
+  const entries = [];
+  for (const m of c.members) {
+    const uid = toCometChatId(m.user_id);
+    if (isBanned(m)) {
+      entries.push(member(uid, { scope: 'participant', isBanned: true }));
+      if (m.ban_expires) temporaryBans.push({ guid, uid, endsAt: nsToMs(m.ban_expires) });
+    } else if (isJoined(m)) {
+      const moderator = m.channel_role === 'channel_moderator' || m.is_moderator;
+      entries.push(member(uid, { scope: moderator ? 'moderator' : 'participant' }));
+    }
+  }
+  await importAll('members', entries, (e) => e.memberId);
+}
+
+// Importing a message from someone who isn't in the group adds them to it. This removes them again: every sender
+// who isn't in `keep`. It tries every one and returns the removals that failed.
+async function removeFormerMembers(guid, keep, senders) {
+  const failed = [];
+  for (const uid of new Set(senders)) {
+    if (keep.has(uid)) continue;
+    try {
+      await cometchat('DELETE', `/groups/${guid}/members/${uid}`);
+    } catch (err) {
+      // Already removed, or deactivated, on an earlier run.
+      if (err.code !== 'ERR_NOT_A_MEMBER' && err.code !== 'ERR_UID_NOT_FOUND' && err.code !== 'ERR_GUID_NOT_FOUND') failed.push({ guid, uid, error: err.message });
+    }
+  }
+  return failed;
+}
+const directMembers = new Map(); // original room ID -> current participants who keep access to its earlier group history
+const notRemoved = []; // former members whose removal failed on this run: the import stops with an error at the end
+// Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
+const saveNotRemoved = () => {
+  const entries = [...notRemoved,
+    ...[...toRetry].flatMap(([guid, { source, uids }]) => uids.map((uid) => ({ guid, source, uid })))];
+  writeFileSync('not-removed.json.tmp', JSON.stringify({ ...journalScope, entries }, null, 2));
+  renameSync('not-removed.json.tmp', 'not-removed.json');
+};
+// Removes a group's former members, with those whose removal failed last time, and saves the ones that failed.
+async function removeAndSave(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) {
+    console.log(`Not retried in ${guid}: the saved entries belong to another source group`, saved.uids);
+    toRetry.delete(guid);
+  }
+  const failed = await removeFormerMembers(guid, keep, [...senders, ...(toRetry.get(guid)?.uids ?? [])]);
+  toRetry.delete(guid);
+  if (failed.length) console.log(`${failed.length} former members could not be removed from ${guid}`, failed);
+  for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
+  saveNotRemoved();
+}
+
+const notImported = []; // messages left out on purpose, and why
+for (const c of channels) {
+  const isDirect = direct.has(c.cid);
+  if (isDirect) directMembers.set(c.cid, new Set(c.members.map((member) => toCometChatId(member.user_id))));
+  const since = oldestAccepted(); // again: messages near the cutoff may have become too old since the export
+  const messages = [];
+  for (const m of c.messages) {
+    if (nsToMs(m.created_at) >= since) messages.push(...await toCometChatMessages(m, c, isDirect, notImported));
+    else if (m.type !== 'deleted') {
+      if (nsToMs(m.created_at) >= since - MARGIN_MS) c.nearCutoff += 1;
+      else c.older += 1;
+    }
+  }
+  try {
+    await importAll('messages', messages, (m) => m.muid);
+  } finally {
+    // Also when some messages failed, so nobody stays in a group they had left while you fix the import.
+    if (!isDirect) {
+      const guid = toCometChatId(c.cid);
+      const keep = new Set([ownerOf(c), ...c.members.filter((m) => isJoined(m) || isBanned(m)).map((m) => toCometChatId(m.user_id))]);
+      await removeAndSave(guid, c.cid, keep, messages.map((m) => m.sender));
+    }
+  }
+}
+
+// Saved removals for groups this run didn't import as groups. Only in a group this import made: one deleted since, or
+// that is no longer the group made for that ID, is left alone and dropped from the file.
+for (const [guid, { source }] of [...toRetry]) {
+  const group = await cometchat('GET', `/groups/${encodeURIComponent(guid)}`).catch((err) => {
+    if (err.code === 'ERR_GUID_NOT_FOUND') return null;
+    throw err;
+  });
+  if (group?.metadata?.streamCid === source) await removeAndSave(guid, source, directMembers.get(source) ?? new Set(), []);
+  else {
+    console.log(`Not retried in ${guid}: the group was deleted, or isn't the one this import made`, toRetry.get(guid).uids);
+    toRetry.delete(guid);
+    saveNotRemoved();
+  }
+}
+
+// Users who are deactivated or deleted on Stream are deactivated in CometChat.
+const inactive = [...users.values()].filter((u) => u.deactivated_at || u.deleted_at).map((u) => toCometChatId(u.id));
+if (inactive.length) await cometchat('DELETE', '/users', { uidsToDeactivate: inactive });
+
+const tooOld = channels.filter((c) => c.older > 0).map((c) => ({ cid: c.cid, messages: c.older }));
+const tooOldCount = tooOld.reduce((sum, c) => sum + c.messages, 0);
+console.log(`${tooOldCount} messages older than your app's archival period were left out`, tooOld);
+const nearCutoff = channels.reduce((sum, c) => sum + c.nearCutoff, 0);
+if (nearCutoff > 0) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
+console.log(`${notImported.length} messages, or parts of them, were left out on purpose`, notImported);
+const trimmed = [...userEntries, ...groupEntries].filter((e) => e.metadata?.streamCustomOmitted || e.metadata?.omittedCustomCount)
+  .map((e) => e.uid ?? e.guid);
+console.log(`${trimmed.length} users and groups had custom fields left out (see metadata.streamCustomOmitted)`, trimmed);
+writeFileSync('temporary-bans.json', JSON.stringify(temporaryBans, null, 2));
+if (notRemoved.length) {
+  console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
+  throw new Error('Some former members are still in their groups: run the import again to remove them');
+}
+```
+
+Stream bans can end on their own; CometChat bans last until someone lifts them. The import saves the temporary bans in
+`temporary-bans.json`. Run this once a day (or from your scheduler) until the file is empty. It saves the file after
+each ban, and a ban it can't lift stays in the file for the next run without holding up the others. A user whose ban is
+lifted is no longer in the group and can join it again (a private group needs them added back):
+
+```js
+import { readFileSync, writeFileSync } from 'node:fs';
+
+const DONE = new Set(['ERR_NOT_A_BANNED_USER', 'ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND']); // already lifted, or deactivated
+const bans = JSON.parse(readFileSync('temporary-bans.json', 'utf8'));
+const failed = [];
+for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
+  try {
+    await cometchat('DELETE', `/groups/${b.guid}/bannedusers/${b.uid}`);
+  } catch (err) {
+    if (!DONE.has(err.code)) { failed.push(`${b.guid}/${b.uid}: ${err.message}`); continue; } // tried again next run
+  }
+  bans.splice(bans.indexOf(b), 1);
+  writeFileSync('temporary-bans.json', JSON.stringify(bans, null, 2));
+}
+if (failed.length) throw new Error(`${failed.length} bans could not be lifted: ${failed.join(', ')}`);
+```
+
+Things to know about the import:
+
+- **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
+  once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
+  Deactivated and deleted Stream users count too, because their old messages need a sender, and deactivating users in
+  CometChat doesn't free room.
+- **Messages older than your app's archival period are rejected.** The period is 6 months by default; CometChat can
+  change it for your app, so set `ARCHIVAL_MONTHS` to match (or to `null` if your app keeps all history). The import
+  counts the messages it left out for this, per channel and in total. Replies to a message older than that are left out
+  and counted with it. It leaves out messages within an hour of the limit too, to be safe, and counts those separately.
+  To bring older history, contact CometChat.
+- **Messages left out on purpose** are listed with their ID and reason: messages only some members could see, and
+  messages CometChat would refuse for their size, as its server measures them: 66,560 bytes of data or more, or, with
+  advanced moderation on, 5,120 bytes of text or more (set `ADVANCED_MODERATION` to `false` if your app doesn't use
+  it). A message whose metadata would be 5,120 bytes or more is imported without its largest custom fields, and the
+  list names them.
+- **Former members stay out.** Importing a message from someone who has left a channel adds them to the group, so the
+  import removes them again afterwards. If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry the entries
+  in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its current
+  participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. Pending invitations aren't imported; invite
+  those users again in CometChat if you still want them.
+- **Roles.** Channel moderators become group moderators and everyone else a participant. The group's owner gets admin
+  rights in CometChat, so the channel's creator owns the group only while still a member; otherwise the system user
+  `stream-system` owns it. If you use custom channel roles, map them to the `admin`, `moderator` or `participant` scope. Users banned from the whole app aren't banned
+  from each group by this import; deactivate them, or ban them in each group.
+- **Threads, reactions, polls, pinned messages and read state** have no import fields. Replies come in as ordinary
+  messages, with the Stream parent message ID in `metadata.parentMessageId`. See
+  [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
+- **Public groups.** Every channel becomes a private group, which only its members can read. A `livestream` channel
+  lets anyone read and join it with Stream's default permissions, but your app may have changed that. Add a channel
+  type to `PUBLIC_CHANNEL_TYPES` only if anyone may read and join its channels; they become public groups.
+- **Long names and large metadata.** CometChat names are up to 100 characters. A longer user or channel name is cut,
+  and the full name is kept in `metadata.fullName`. Custom fields are kept in `metadata.streamCustom`, so they never
+  overwrite the import's own fields. CometChat refuses metadata of 5,120 bytes or more, so if it doesn't fit, the
+  largest custom fields are left out, and the full name too if it can't fit even without them
+  (`metadata.fullNameOmitted` is then `true`). The left-out names are listed in `metadata.streamCustomOmitted`, as many
+  as fit, with the number left out in `metadata.omittedCustomCount` when the list is cut. The import lists those
+  users and groups.
+- **Frozen and disabled channels** become ordinary groups that members can post in. Leave them out of the import if no
+  one should post in them.
+- **Mentions:** Stream keeps mentioned users in `mentioned_users`. To show mentions in CometChat, rewrite them in the
+  text as `<@uid:UID>` and fill `mentionedUserDetails`.
+- **Large apps.** The export keeps every channel's messages in memory. For a very large app, import each channel's
+  messages as soon as you've read them, or use Stream's channel export and read its file.
+
+## Step 4: Switch over
+
+The simplest switch is a short maintenance window: stop sending to Stream, run the import, release the CometChat
+version of your app, and require users to update. Rehearse the whole import first in a separate CometChat test app.
+Then run the real import once, in the window, into your production app: a second run into the same app doesn't pick up
+messages that were edited or deleted, members who left, or channels that changed between a group and a one-to-one
+conversation, after the first.
+
+If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new
+Stream message to CometChat (with the `message.new` webhook), and each CometChat message back to Stream. The
+[Socket.IO and Firebase guide](/fundamentals/migrating-from-socketio-firebase#step-2-mirror-new-messages-both-ways)
+shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
+
+Once everyone has moved, remove the Stream webhooks, the user-token endpoint and the Stream environment variables.
+
+## Related
+
+- [Data Import and Migration](/fundamentals/data-import-and-migration)
+- [Migrate with Agent Skills](/migrate-with-agent-skills)
+- [Webhooks](/fundamentals/webhooks)
+- [Properties and constraints](/articles/properties-and-constraints)
