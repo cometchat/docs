@@ -439,7 +439,8 @@ tell whether a send went through (no answer, a server error, or a run that stopp
 send it again until you have checked: the Firebase mirror marks these messages `mirrorUncertain`, with the time. Check
 them with a scheduled job, once the mark is at least a minute old, together with any message whose `mirroringAt` is
 older than `CLAIM_TIMEOUT_MS` (a run that stopped after claiming it, if Firebase stopped retrying the event), using
-`findMirrored()` below. Don't check sooner: CometChat's message list can take a few seconds to show a new message, and
+`findMirrored()` below. Let only one run check a message at a time: claim it in a transaction before the check, the
+way the mirror claims a message before it sends, or two runs can both find it not sent and both send it. Don't check sooner: CometChat's message list can take a few seconds to show a new message, and
 until it does, `findMirrored()` reports the message as not sent. If it returns an ID, save it as
 `cometchatId`; if the message was not sent, send it again and save the ID. Then clear `mirrorUncertain` and
 `mirroringAt`. If it can't tell, change nothing: the next run checks again, and a message that stays unclear for a day
@@ -452,7 +453,8 @@ and the mirror sent its message before anyone could copy it, so that first messa
 mirror's. It is the mirror's if it still carries a valid mark, or if the webhook below kept its `message_sent` event:
 the webhook keeps an event only when the message carried a valid mark when it was sent, and a later edit doesn't change
 what it kept. Otherwise it can't tell. The message may have been edited before the webhook saw it, or the sender may
-have sent a message with that `muid` themselves. Leaving it unclear is safer than either guess: taking a message the
+have sent a message with that `muid` themselves. If no message with that `muid` is listed but the webhook kept an event for it, the message was sent
+and then deleted for good, so it can't tell either, rather than send it again. Leaving it unclear is safer than either guess: taking a message the
 mirror didn't send would hide it, and sending again would show the message twice. CometChat message IDs can be larger
 than JavaScript numbers hold exactly, so they are compared as strings, never with `Number()`. Messages imported later can have
 higher IDs but older send times, so after the first page the lookup pages by the last message's ID alone, which
@@ -476,7 +478,8 @@ async function findMirrored(message, keptIds) {
     if (first || page.length < 100) break;
     after = page.at(-1).id;
   }
-  if (!first) return { notSent: true };
+  // Not listed, but the webhook kept its event: it was sent and then deleted for good, so don't send it again.
+  if (!first) return keptIds.length ? { unclear: true } : { notSent: true };
   const meta = first.data?.metadata;
   const signed = meta?.legacyId === message.id
     && meta.legacyMark === legacyMark(message.id, first.receiver, first.sender, first.data.text);
@@ -760,8 +763,8 @@ holding the lock your join and leave code uses.
   the mirror and here.
 - **Former members are removed again.** Importing a message from someone who has left the room adds them to the group,
   so the loop compares the group's members with the room's current members afterwards, and removes anyone who isn't
-  in the room any more with [Kick member](/rest-api/group-members/kick). A removal leaves a "kicked" action message in
-  the group. With **Include Group Actions** on, as it is by default (see
+  in the room any more with [Kick member](/rest-api/group-members/kick). By default, a removal leaves a "kicked" action
+  message in the group. With **Include Group Actions** on, as it is by default (see
   [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
   activity in the conversation list can be the removal of a former member, counted as unread. If a removal fails, the import logs it at once,
   so you see it even if the import then stops with another error, and still tries the others. It lists the failures
