@@ -430,13 +430,19 @@ Files that users sent are stored by Sendbird, and a file message has a link to e
 it stores by default, and their links only open with your API token or a signed-in Sendbird user's key, so CometChat
 users couldn't open them. Download each file stored on Sendbird while you export, store it somewhere you control, and import
 that URL, so your history doesn't depend on your Sendbird account. `storeFile()` stands for your own storage upload,
-such as S3 or Google Cloud Storage. It returns the file's permanent URL; store each file under a fixed key, so running
-the import again replaces the file instead of adding a copy. A file message can also link to a file stored elsewhere:
-that link is imported as it is.
+such as S3 or Google Cloud Storage. It returns the file's permanent URL. Store each file under a fixed key, and when
+that key is already there, return its URL without uploading again (with a conditional write, for example), so running
+the import again doesn't add another copy. On Sendbird, only the members of a channel could open its files: to keep it
+that way, store the files privately and return a URL on your own server that checks the user can see the conversation
+before it serves the file. A file message can also link to a file stored elsewhere: that link is imported as it is.
 
 ```js
-// Whether a file is stored by Sendbird, which needs your API token to download it.
-const isSendbirdFile = (url) => /(^|\.)sendbird\.com$/.test(new URL(url).hostname);
+// Whether a file is stored by Sendbird, which needs your API token to download it. The token is only ever sent
+// over HTTPS.
+const isSendbirdFile = (url) => {
+  const { protocol, hostname } = new URL(url);
+  return protocol === 'https:' && /(^|\.)sendbird\.com$/.test(hostname);
+};
 
 // Copies a file stored on Sendbird to your storage. The API token goes to Sendbird's file address only: the signed
 // address it redirects to needs none.
@@ -684,9 +690,11 @@ async function countOlder(channelUrl, before) {
   return { count, near };
 }
 
-// Sendbird UIKit shows a channel with no name, or the default name "Group Channel", by its members' nicknames. A
-// CometChat group has one name for everyone, so such a channel is named after its first three members.
-const nameOf = (c) => (c.name && c.name !== 'Group Channel' ? c.name : '')
+// Sendbird UIKit shows a channel with no name, or a default name ("Group Channel" or "AI Chatbot Widget Channel"), by
+// its members' nicknames. A CometChat group has one name for everyone, so such a channel is named after its first
+// three members.
+const DEFAULT_NAMES = new Set(['Group Channel', 'AI Chatbot Widget Channel']);
+const nameOf = (c) => (c.name && !DEFAULT_NAMES.has(c.name) ? c.name : '')
   || c.joined.slice(0, 3).map((m) => m.nickname || m.user_id).join(', ') || 'Group';
 
 // A group's metadata. The full channel name is kept in it unless that makes it 5 KB or more, which CometChat refuses.
@@ -859,8 +867,12 @@ for (const c of channels) {
         const { sendbirdMetadataOmitted: fields, omittedMetadataCount: count, customTypeOmitted } = m.data.metadata;
         if (fields || count || customTypeOmitted) trimmedMessages.push({ channel: c.channel_url, id: m.muid, fields, count, customTypeOmitted });
       }
-      for (const m of messages) senders.add(m.sender);
-      await importAll('messages', messages, (m) => m.muid);
+      // Copying the files can take a while: check the limit once more, and leave out what crossed it meanwhile.
+      const stillAccepted = oldestAccepted();
+      const ready = messages.filter((m) => m.sentAt * 1000 >= stillAccepted);
+      nearCutoff += messages.length - ready.length;
+      for (const m of ready) senders.add(m.sender);
+      await importAll('messages', ready, (m) => m.muid);
     }
   } finally {
     // Also when a page failed, so nobody stays in a group they had left while you fix the import.
