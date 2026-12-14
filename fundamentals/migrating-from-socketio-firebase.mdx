@@ -339,7 +339,7 @@ REST API key), so a user can't put it on a message of their own.
           if (since && Date.now() - since.toMillis() < CLAIM_TIMEOUT_MS) return 'busy'; // another run is sending it
           // A claim older than that belongs to a run that stopped. It may have sent the message, so don't send it
           // again: mark it for the check below.
-          if (since) { tx.update(event.data.ref, { mirrorUncertain: true, mirroringAt: FieldValue.delete() }); return 'done'; }
+          if (since) { tx.update(event.data.ref, { mirrorUncertain: FieldValue.serverTimestamp(), mirroringAt: FieldValue.delete() }); return 'done'; }
           tx.update(event.data.ref, { mirroringAt: FieldValue.serverTimestamp() });
           return 'claimed';
         });
@@ -366,8 +366,9 @@ REST API key), so a user can't put it on a message of their own.
             await event.data.ref.update({ mirroringAt: FieldValue.delete() });
             throw err;
           }
-          // No answer, or a server error: it may have been sent. Mark it for the check below instead of sending again.
-          await event.data.ref.update({ mirrorUncertain: true, mirroringAt: FieldValue.delete() });
+          // No answer, or a server error: it may have been sent. Mark it, with the time, for the check below instead of
+          // sending again.
+          await event.data.ref.update({ mirrorUncertain: FieldValue.serverTimestamp(), mirroringAt: FieldValue.delete() });
           console.error('mirror uncertain', messageId, err.message);
           return;
         }
@@ -378,7 +379,7 @@ REST API key), so a user can't put it on a message of their own.
   </Tab>
   <Tab title="Socket.IO">
     ```js
-    import { createHmac } from 'node:crypto';
+    import { createHmac, randomUUID } from 'node:crypto';
 
     // Marks a message as one this backend sent: signs its ID, group, sender and text, so a user can't put the mark on a
     // message of their own. CometChat returns IDs lowercased, so the IDs are signed lowercased.
@@ -435,9 +436,12 @@ live: messages created before it are left to the history import in Step 3, so no
 Send message does not reject a repeated `muid`, so sending the same message twice creates two messages. Store the
 CometChat message ID as soon as the send succeeds, and retry only the messages that CometChat refused. When you can't
 tell whether a send went through (no answer, a server error, or a run that stopped after claiming the message), don't
-send it again until you have checked: the Firebase mirror marks these messages `mirrorUncertain`. Check them with a
-scheduled job, together with any message whose `mirroringAt` is older than `CLAIM_TIMEOUT_MS` (a run that stopped after
-claiming it, if Firebase stopped retrying the event), using `findMirrored()` below. If it returns an ID, save it as
+send it again until you have checked: the Firebase mirror marks these messages `mirrorUncertain`, with the time. Check
+them with a scheduled job, once the mark is at least a minute old, together with any message whose `mirroringAt` is
+older than `CLAIM_TIMEOUT_MS` (a run that stopped after claiming it, if Firebase stopped retrying the event), using
+`findMirrored()` below. Let only one run check a message at a time: claim it in a transaction before the check, the
+way the mirror claims a message before it sends, or two runs can both find it not sent and both send it. Don't check sooner: CometChat's message list can take a few seconds to show a new message, and
+until it does, `findMirrored()` reports the message as not sent. If it returns an ID, save it as
 `cometchatId`; if the message was not sent, send it again and save the ID. Then clear `mirrorUncertain` and
 `mirroringAt`. If it can't tell, change nothing: the next run checks again, and a message that stays unclear for a day
 is one to look at yourself.
@@ -449,7 +453,8 @@ and the mirror sent its message before anyone could copy it, so that first messa
 mirror's. It is the mirror's if it still carries a valid mark, or if the webhook below kept its `message_sent` event:
 the webhook keeps an event only when the message carried a valid mark when it was sent, and a later edit doesn't change
 what it kept. Otherwise it can't tell. The message may have been edited before the webhook saw it, or the sender may
-have sent a message with that `muid` themselves. Leaving it unclear is safer than either guess: taking a message the
+have sent a message with that `muid` themselves. If no message with that `muid` is listed but the webhook kept an event for it, the message was sent: it
+may have been deleted for good, or not be listed yet. It can't tell then either, and the message isn't sent again. Leaving it unclear is safer than either guess: taking a message the
 mirror didn't send would hide it, and sending again would show the message twice. CometChat message IDs can be larger
 than JavaScript numbers hold exactly, so they are compared as strings, never with `Number()`. Messages imported later can have
 higher IDs but older send times, so after the first page the lookup pages by the last message's ID alone, which
@@ -459,7 +464,7 @@ CometChat follows in send order.
 // What happened to `message` ({ id, roomId, senderId, sentAt } with sentAt in milliseconds): { id } of the mirror's
 // message, { notSent: true } if the mirror's message isn't there, or { unclear: true } if it can't tell.
 // keptIds: the CometChat IDs of the events the webhook kept for this message (cometchatDeferred entries whose legacyId
-// is message.id).
+// is message.id). Call it at least a minute after the send: a new message can take a few seconds to be listed.
 async function findMirrored(message, keptIds) {
   const sender = message.senderId.toLowerCase();                       // CometChat lowercases IDs
   const from = Math.floor(message.sentAt / 1000) - 5 * 60;             // 5 minutes early, for clock differences
@@ -473,7 +478,8 @@ async function findMirrored(message, keptIds) {
     if (first || page.length < 100) break;
     after = page.at(-1).id;
   }
-  if (!first) return { notSent: true };
+  // Not listed, but the webhook kept its event: it was sent (then deleted for good, or not listed yet). Don't resend.
+  if (!first) return keptIds.length ? { unclear: true } : { notSent: true };
   const meta = first.data?.metadata;
   const signed = meta?.legacyId === message.id
     && meta.legacyMark === legacyMark(message.id, first.receiver, first.sender, first.data.text);
@@ -533,7 +539,7 @@ lose the message if the ID were still missing after CometChat's last retry, 30 s
       if (req.get('authorization') !== expected) { res.sendStatus(401); return; }
       const { trigger, data } = req.body;
       const m = data?.message;
-      if (trigger !== 'message_sent' || m.receiverType !== 'group' || m.type !== 'text') { res.sendStatus(200); return; }
+      if (trigger !== 'message_sent' || m?.receiverType !== 'group' || m?.type !== 'text') { res.sendStatus(200); return; }
       const { legacyId, legacyMark: mark } = m.data.metadata ?? {};
       // CometChat lowercases IDs. Map them back with originalId() from Step 1: copy it and idMap into your functions.
       const roomId = await originalId('group', m.receiver);
@@ -589,7 +595,7 @@ lose the message if the ID were still missing after CometChat's last retry, 30 s
       if (!authorized(req)) return res.sendStatus(401); // check the Basic Auth credentials you set on the webhook
       const { trigger, data } = req.body;
       const m = data?.message;
-      if (trigger !== 'message_sent' || m.receiverType !== 'group' || m.type !== 'text') return res.sendStatus(200);
+      if (trigger !== 'message_sent' || m?.receiverType !== 'group' || m?.type !== 'text') return res.sendStatus(200);
       const { legacyId, legacyMark: mark } = m.data.metadata ?? {};
       const roomId = await db.cometchatIds.original('group', m.receiver);          // CometChat lowercases IDs
       const senderId = await db.cometchatIds.original('user', m.sender);
@@ -757,7 +763,10 @@ holding the lock your join and leave code uses.
   the mirror and here.
 - **Former members are removed again.** Importing a message from someone who has left the room adds them to the group,
   so the loop compares the group's members with the room's current members afterwards, and removes anyone who isn't
-  in the room any more with [Kick member](/rest-api/group-members/kick). If a removal fails, the import logs it at once,
+  in the room any more with [Kick member](/rest-api/group-members/kick). By default, a removal leaves a "kicked" action
+  message in the group. With **Include Group Actions** on, as it is by default (see
+  [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
+  activity in the conversation list can be the removal of a former member, counted as unread. If a removal fails, the import logs it at once,
   so you see it even if the import then stops with another error, and still tries the others. It lists the failures
   again at the end and stops with an error: run it again.
 - **The import doesn't fire webhooks**, so older app versions don't receive the history again.
