@@ -1,0 +1,319 @@
+// node --test scripts/llms/generate-llms.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { parseFrontmatter, collectSections, oneLine, build } from './generate-llms.mjs';
+import { checkCorpus } from './check-full-corpus.mjs';
+
+const SCRIPT = fileURLToPath(new URL('./generate-llms.mjs', import.meta.url));
+
+test('parseFrontmatter reads quoted, plain and block values', () => {
+  const fm = parseFrontmatter([
+    '---',
+    'title: "Say \\"hi\\""',
+    "sidebarTitle: 'It''s here'",
+    'description: >-',
+    '  first line',
+    '  second line',
+    'openapi: post /users',
+    'noindex: true',
+    '---',
+    'body',
+  ].join('\n'));
+  assert.equal(fm.title, 'Say "hi"');
+  assert.equal(fm.sidebarTitle, "It's here");
+  assert.equal(fm.description, 'first line second line');
+  assert.equal(fm.openapi, 'post /users');
+  assert.equal(fm.noindex, 'true');
+  assert.deepEqual(parseFrontmatter('no frontmatter'), {});
+});
+
+test('oneLine collapses whitespace and truncates on a word', () => {
+  assert.equal(oneLine('a\n  b'), 'a b');
+  const long = oneLine('word '.repeat(100), 50);
+  assert.ok(long.length <= 50 && long.endsWith('…'), long);
+});
+
+test('collectSections keeps the default version, strips U+200E and blank groups', () => {
+  const nav = { products: [{ product: 'P', tabs: [{ tab: 'T', dropdowns: [{ dropdown: 'D', versions: [
+    { version: 'v2‎', groups: [{ group: ' ', pages: ['d/v2/a'] }] },
+    { version: 'v1‎', default: true, groups: [{ group: 'G', pages: ['d/a', { group: 'Sub', pages: ['d/b'] }] }] },
+  ] }] }] }] };
+  const [s] = collectSections(nav);
+  assert.deepEqual(s.trail, ['P', 'T', 'D']);
+  assert.equal(s.version, 'v1');
+  assert.deepEqual(s.pages, [{ page: 'd/a', group: 'G' }, { page: 'd/b', group: 'G › Sub' }]);
+  assert.deepEqual(s.older, [{ version: 'v2', pages: [{ page: 'd/v2/a', group: '' }] }]);
+});
+
+// ---- fixture repo ----
+
+function fixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'llms-'));
+  const page = (p, fm, body = '') => {
+    fs.mkdirSync(path.dirname(path.join(root, p)), { recursive: true });
+    fs.writeFileSync(path.join(root, p), `---\n${fm}\n---\n${body}\n`);
+  };
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify({
+    name: 'X', description: 'Docs for X.',
+    openapi: ['api.json'],
+    redirects: [{ source: '/old', destination: '/kit/a' }],
+    navigation: { products: [
+      { product: 'Home', hidden: true, tabs: [{ tab: 'AI', pages: ['agents'] }] },
+      { product: 'Chat', tabs: [
+        { tab: 'Kits', dropdowns: [{ dropdown: 'React', versions: [
+          { version: 'v2', default: true, groups: [{ group: 'Start', pages: ['kit/a', 'kit/b'] }] },
+          { version: 'v1', groups: [{ group: 'Start', pages: ['kit/v1/a'] }] },
+        ] }] },
+        { tab: 'APIs', groups: [{ group: 'Users', pages: ['api/create-user'] }] },
+      ] },
+    ] },
+  }));
+  fs.writeFileSync(path.join(root, 'api.json'), JSON.stringify({ paths: { '/users': { post: { summary: 'Create user', description: 'Creates a user.' } } } }));
+  page('agents.mdx', 'title: "Agent skills"\ndescription: "Install skills."');
+  page('kit/a.mdx', 'title: Kit A\ndescription: First page.');
+  page('kit/b.mdx', 'title: Kit B\nnoindex: true');
+  page('kit/v1/a.mdx', 'title: Old kit');
+  page('api/create-user.mdx', 'openapi: post /users');
+  page('kit/llms-react-v2.mdx', 'title: React v2 index\ndescription: idx', '- [A](/kit/a)\n- [A md](https://x.test/docs/kit/a.md)');
+  page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/kit/llms-react-v2.md)');
+  const config = {
+    baseUrl: 'https://x.test/docs', title: 'X Docs', intro: ['Intro.'],
+    startHere: 'Home > AI', splitProducts: ['Home'], hiddenSections: { 'Home > AI': 'include' },
+    indexes: { 'Chat > Kits > React': 'kit/llms-react-v2' }, optional: ['llms-index'],
+  };
+  return { root, page, config };
+}
+
+test('build writes an llms.txt with an H1, start-here, indexes and every current page in llms-full', () => {
+  const { root, config } = fixture();
+  const { llms, full, errors } = build(root, config);
+  assert.deepEqual(errors, []);
+  assert.match(llms, /^# X Docs\n\n> Docs for X\.\n/);
+  assert.match(llms, /## Start here\n\n- \[Agent skills\]\(https:\/\/x\.test\/docs\/agents\.md\): Install skills\./);
+  assert.match(llms, /- \[Kits › React v2 index\]\(https:\/\/x\.test\/docs\/kit\/llms-react-v2\.md\): First page\./);
+  assert.match(llms, /OpenAPI spec: api\.json\]\(https:\/\/x\.test\/docs\/api\.json\)/);
+  assert.match(full, /- \[Kit A\]\(https:\/\/x\.test\/docs\/kit\/a\.md\): First page\./);
+  assert.match(full, /- \[Create user\]\(https:\/\/x\.test\/docs\/api\/create-user\.md\): Creates a user\./, 'OpenAPI pages take their title from the spec');
+  assert.doesNotMatch(full, /kit\/b\.md/, 'noindex pages are left out');
+  assert.match(full, /## Other versions[\s\S]*Chat › Kits › React v1\]\(https:\/\/x\.test\/docs\/kit\/v1\/a\.md\)/);
+  assert.doesNotMatch(llms, /kit\/v1\//, 'llms.txt links current versions only');
+});
+
+test('build reports stale wiring and dead links', () => {
+  const { root, page, config } = fixture();
+  page('kit/llms-react-v2.mdx', 'title: idx', '- [gone](/kit/nope)\n- [moved](https://x.test/docs/old.md)\n- [shadowed](/kit/v1/a)');
+  page('kit/llms-new-v1.mdx', 'title: new');
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  docs.navigation.products[1].tabs[0].dropdowns[0].versions.reverse().forEach((v) => { v.default = v.version === 'v1'; });
+  docs.redirects.push({ source: '/kit/v1/a', destination: '/kit/a' });
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  const { errors } = build(root, { ...config, indexes: { ...config.indexes, 'Chat > Nope': 'kit/llms-react-v2' } });
+  const has = (re) => assert.ok(errors.some((e) => re.test(e)), `${re} not in:\n${errors.join('\n')}`);
+  has(/links \/kit\/nope, which has no page/);
+  has(/links \/old\.md, which redirects to \/kit\/a/);
+  has(/links \/kit\/v1\/a, which redirects to \/kit\/a/); // a redirect source that also has a page file
+  has(/kit\/llms-new-v1 is not wired into llms\.txt/);
+  has(/kit\/llms-new-v1 is not listed in llms-index\.mdx/);
+  has(/kit\/llms-react-v2 indexes v2, but the current version of "Chat > Kits > React" is v1/);
+  has(/"Chat > Nope" is not a section in docs\.json/);
+});
+
+test('--check fails when the committed files are stale and passes once regenerated', () => {
+  const { root, config } = fixture();
+  const cfg = path.join(root, 'cfg.json');
+  fs.writeFileSync(cfg, JSON.stringify(config));
+  const run = (...a) => { try { execFileSync('node', [SCRIPT, '--root', root, '--config', cfg, ...a], { stdio: 'pipe' }); return 0; } catch (e) { return e.status; } };
+  assert.equal(run('--check'), 2, 'missing files are reported as stale (exit 2)');
+  assert.equal(run(), 0);
+  assert.equal(run('--check'), 0);
+  fs.writeFileSync(path.join(root, 'kit/a.mdx'), '---\ntitle: Kit A renamed\n---\n');
+  assert.equal(run('--check'), 2, 'a title change makes the files stale (exit 2), not broken');
+  assert.equal(run(), 0);
+  assert.equal(run('--check'), 0);
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  docs.redirects = [...(docs.redirects ?? []), { source: '/api/create-user', destination: '/kit/a' }];
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  assert.equal(run('--check'), 1, 'a structural error exits 1, even when the files are also stale');
+});
+
+test('nav entries are listed as the page they serve: url frontmatter and redirects are followed', () => {
+  const { root, page, config } = fixture();
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  docs.navigation.products[1].tabs[1].groups[0].pages.push('api/github', 'api/auth-link', 'api/moved', 'api/broken');
+  docs.redirects.push({ source: '/api/moved', destination: '/kit/a#anchor' }, { source: '/api/broken', destination: '/api/nowhere' });
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  page('api/github.mdx', 'title: GitHub\nurl: "https://github.com/x"');
+  page('api/auth-link.mdx', 'title: Auth\nurl : "/kit/a"');
+  page('api/moved.mdx', 'title: Moved');
+  page('api/broken.mdx', 'title: Broken');
+  const { full, errors, warnings } = build(root, { ...config, redirectedNavAllowed: ['/api/moved', '/api/broken'] });
+  assert.deepEqual(errors, []);
+  assert.doesNotMatch(full, /github|auth-link|api\/moved|api\/broken/, 'link-only, redirected and dead entries are not listed as pages');
+  assert.equal(full.match(/docs\/kit\/a\.md\)/g).length, 1, 'a page reached twice is listed once');
+  assert.ok(warnings.some((w) => /\/api\/moved is in the navigation but docs\.json redirects it/.test(w)), 'an allowed redirected nav page only warns');
+  assert.ok(warnings.some((w) => /\/api\/broken resolves to \/api\/nowhere, which has no page/.test(w)));
+
+  const strict = build(root, config).errors;
+  assert.equal(strict.filter((e) => /\/api\/moved is in the navigation but docs\.json redirects it to \/kit\/a#anchor, so readers never see it/.test(e)).length, 1, 'a redirected nav page is an error, reported once');
+  const stale = build(root, { ...config, redirectedNavAllowed: ['/api/moved', '/api/broken', 'kit/a'] }).errors;
+  assert.ok(stale.some((e) => /redirectedNavAllowed: \/kit\/a is not redirected in docs\.json: remove it/.test(e)), stale.join('\n'));
+});
+
+test('summary, start-here notes, section overrides, platform topics and the older-versions line', () => {
+  const { root, config } = fixture();
+  const { llms, full, errors } = build(root, {
+    ...config,
+    summary: 'Docs for every X product.',
+    startHereNotes: { agents: 'Run `npx x add`.' },
+    sectionAbout: { 'Chat > Kits > React': 'The React kit.' },
+    platformTopics: ['kit/a', { page: 'old', label: 'Kit A again' }],
+    llmsDescriptionMax: 12,
+    olderVersions: 'Older versions are at the end of llms-full.txt.',
+  });
+  assert.deepEqual(errors, []);
+  assert.match(llms, /^# X Docs\n\n> Docs for every X product\.\n/, 'the summary replaces docs.json description');
+  assert.match(full, /^---\ntitle: "X Docs: every page"\ndescription: "Docs for every X product\."\n---\n/);
+  assert.match(llms, /\[Agent skills\]\(https:\/\/x\.test\/docs\/agents\.md\): Run `npx x add`\.\n/, 'the note replaces the page description and is not capped');
+  assert.doesNotMatch(llms, /Install skills/);
+  assert.match(llms, /React v2 index\]\(https:\/\/x\.test\/docs\/kit\/llms-react-v2\.md\): The React…/);
+  const essentials = llms.split('## Platform essentials')[1]?.split('\n## ')[0] ?? '';
+  assert.match(essentials, /\[Kit A\]\(https:\/\/x\.test\/docs\/kit\/a\.md\)/);
+  assert.equal(essentials.match(/kit\/a\.md/g).length, 2, 'a redirected topic is listed as the page it serves');
+  assert.match(essentials, /- \[Kit A again\]\(https:\/\/x\.test\/docs\/kit\/a\.md\)/, 'a topic label replaces the page title');
+  assert.match(llms, /\[APIs\]\(https:\/\/x\.test\/docs\/api\/create-user\.md\): Creates a…/, 'llms.txt descriptions are capped');
+  assert.match(full, /\[Create user\]\(https:\/\/x\.test\/docs\/api\/create-user\.md\): Creates a user\./, 'llms-full keeps full descriptions');
+  assert.match(essentials, /OpenAPI spec: api\.json\]\(https:\/\/x\.test\/docs\/api\.json\)/, 'specs move into the essentials, with full URLs');
+  assert.doesNotMatch(llms.split('## Optional')[1], /OpenAPI spec/);
+  assert.match(llms, /## Older versions \(legacy\)\n\n- \[Older and beta versions\]\(https:\/\/x\.test\/docs\/llms-pages\.md\): Older versi…/);
+});
+
+test('llms-full.txt is left to Mintlify and never linked: a committed one fails the check', () => {
+  const { root, config } = fixture();
+  let r = build(root, config);
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.pagesFile, 'llms-pages.mdx');
+  assert.match(r.llms, /\[Every page, current versions \(llms-pages\.md\)\]\(https:\/\/x\.test\/docs\/llms-pages\.md\)/);
+  assert.doesNotMatch(r.llms, /llms-full/, 'llms.txt does not point agents at the 10 MB+ corpus');
+  assert.doesNotMatch(r.full, /llms-full/, 'llms-pages does not mention it either');
+  fs.writeFileSync(path.join(root, 'llms-full.txt'), 'an index');
+  r = build(root, config);
+  assert.ok(r.errors.some((e) => /llms-full\.txt at the repo root overrides Mintlify's full-text corpus/.test(e)), r.errors.join('\n'));
+});
+
+test('the main script writes llms-pages.mdx (an MDX page) and never llms-full.txt', () => {
+  const { root, config } = fixture();
+  const cfg = path.join(root, 'cfg.json');
+  fs.writeFileSync(cfg, JSON.stringify(config));
+  execFileSync('node', [SCRIPT, '--root', root, '--config', cfg], { stdio: 'pipe' });
+  const page = fs.readFileSync(path.join(root, 'llms-pages.mdx'), 'utf8');
+  assert.match(page, /^---\ntitle: ".+: every page"\ndescription: ".+"\n---\n/);
+  assert.doesNotMatch(page, /^# /m, 'Mintlify adds the H1 itself');
+  assert.ok(!fs.existsSync(path.join(root, 'llms-full.txt')));
+  assert.ok(!fs.existsSync(path.join(root, 'llms-pages.txt')));
+  // the page is not mistaken for a product index on the next run
+  execFileSync('node', [SCRIPT, '--root', root, '--config', cfg, '--check'], { stdio: 'pipe' });
+});
+
+test('fullCorpus samples must stay true to their pages', () => {
+  const { root, config } = fixture();
+  const ok = { ...config, fullCorpus: { samples: [{ page: 'kit/a', text: 'kit body line' }] } };
+  fs.writeFileSync(path.join(root, 'kit/a.mdx'), '---\ntitle: Kit A\n---\nkit body line\n');
+  assert.deepEqual(build(root, ok).errors, []);
+  fs.writeFileSync(path.join(root, 'kit/a.mdx'), '---\ntitle: Kit A\n---\nrewritten\n');
+  assert.ok(build(root, ok).errors.some((e) => /sample text is no longer on \/kit\/a/.test(e)));
+  const gone = { ...config, fullCorpus: { samples: [{ page: 'kit/gone', text: 'x' }] } };
+  assert.ok(build(root, gone).errors.some((e) => /sample page \/kit\/gone has no page/.test(e)));
+});
+
+test('checkCorpus accepts the full text and rejects a page index', () => {
+  const fc = { minBytes: 100, samples: [{ page: 'a', text: 'const x = sendMessage(msg);' }, { page: 'b', text: 'Select App Router.' }] };
+  const full = 'x'.repeat(200) + '\nconst x = sendMessage(msg);\nSelect App Router.\n';
+  assert.deepEqual(checkCorpus(full, fc), []);
+  const index = '- [A](https://x/a.md): A page.\n';
+  const problems = checkCorpus(index, fc);
+  assert.equal(problems.length, 3, problems.join('\n'));
+  assert.match(problems[0], /below 100/);
+  assert.match(problems[1], /lacks the body of \/a/);
+});
+
+test('check-full-corpus.mjs exits 1 on an index and 0 on a full corpus', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'corpus-'));
+  const cfg = path.join(dir, 'cfg.json');
+  fs.writeFileSync(cfg, JSON.stringify({ baseUrl: 'https://x.test', fullCorpus: { minBytes: 50, samples: [{ page: 'a', text: 'body line A' }] } }));
+  const CHECK = fileURLToPath(new URL('./check-full-corpus.mjs', import.meta.url));
+  const run = (file) => { try { execFileSync('node', [CHECK, '--config', cfg, '--file', file], { stdio: 'pipe' }); return 0; } catch (e) { return e.status; } };
+  fs.writeFileSync(path.join(dir, 'full.txt'), 'y'.repeat(60) + '\nbody line A\n');
+  fs.writeFileSync(path.join(dir, 'index.txt'), '- [A](https://x/a.md)\n');
+  assert.equal(run(path.join(dir, 'full.txt')), 0);
+  assert.equal(run(path.join(dir, 'index.txt')), 1);
+});
+
+test('a brace or angle bracket in a description fails the check (it would break the MDX page)', () => {
+  const { root, config } = fixture();
+  fs.writeFileSync(path.join(root, 'kit/a.mdx'), '---\ntitle: Kit A\ndescription: "Use <Chat/> with {props}"\n---\nbody\n');
+  assert.ok(build(root, config).errors.some((e) => /breaks MDX/.test(e)));
+});
+
+test('every hidden section is listed in hiddenSections: include keeps it, exclude drops it, unlisted or stale fails', () => {
+  const { root, config } = fixture();
+  const { errors: unlisted } = build(root, { ...config, hiddenSections: {} });
+  assert.ok(unlisted.some((e) => /"Home > AI" is hidden in docs\.json: add it to hiddenSections/.test(e)));
+  const { errors: stale } = build(root, { ...config, hiddenSections: { 'Home > AI': 'include', 'Chat > APIs': 'include' } });
+  assert.ok(stale.some((e) => /hiddenSections: "Chat > APIs" is not a hidden section/.test(e)));
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  docs.navigation.products[1].tabs[1].hidden = true;
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  const { full, errors } = build(root, { ...config, hiddenSections: { 'Home > AI': 'include', 'Chat > APIs': 'exclude' } });
+  assert.deepEqual(errors, []);
+  assert.doesNotMatch(full, /api\/create-user\.md/, 'an excluded hidden section is left out');
+  assert.match(full, /agents\.md/, 'an included hidden section is kept');
+});
+
+test('a page outside any group after a group gets its own heading, not the group above it', () => {
+  const { root, page, config } = fixture();
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  docs.navigation.products[1].tabs[1].groups.push('api/faq');
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  page('api/faq.mdx', 'title: FAQ\ndescription: Answers.');
+  const { full, errors } = build(root, config);
+  assert.deepEqual(errors, []);
+  assert.match(full, /#### Users\n\n- \[Create user\][^\n]*\n\n#### Other pages\n\n- \[FAQ\]/);
+});
+
+test('pages outside any group after a group share one "Other pages" heading, in nav order', () => {
+  const { root, page, config } = fixture();
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  const groups = docs.navigation.products[1].tabs[1].groups;
+  groups.unshift('api/intro');
+  groups.push('api/faq', { group: 'Groups', pages: ['api/create-group'] }, 'api/limits');
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  page('api/intro.mdx', 'title: Intro');
+  page('api/faq.mdx', 'title: FAQ');
+  page('api/create-group.mdx', 'title: Create group');
+  page('api/limits.mdx', 'title: Limits');
+  const { full, errors } = build(root, config);
+  assert.deepEqual(errors, []);
+  const section = full.split('### APIs')[1].split('\n## ')[0];
+  assert.equal(section.match(/#### Other pages/g).length, 1, section);
+  assert.match(section, /^\n\n- \[Intro\][^\n]*\n\n#### Users\n/, 'a page before the first group stays first, under no heading');
+  assert.match(section, /#### Users\n[\s\S]*#### Groups\n\n- \[Create group\][^\n]*\n\n#### Other pages\n\n- \[FAQ\][^\n]*\n- \[Limits\]/);
+});
+
+test('a group split by its subgroups gets one heading, with its pages in nav order', () => {
+  const { root, page, config } = fixture();
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  docs.navigation.products[1].tabs[1].groups.push({ group: 'Features', pages: ['api/f1', { group: 'Extensions', pages: ['api/e1'] }, 'api/f2', { group: 'Extensions', pages: ['api/e2'] }] });
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  for (const p of ['f1', 'f2', 'e1', 'e2']) page(`api/${p}.mdx`, `title: ${p.toUpperCase()}`);
+  const { full, errors } = build(root, config);
+  assert.deepEqual(errors, []);
+  const section = full.split('### APIs')[1].split('\n## ')[0];
+  assert.equal(section.match(/#### Features\n/g).length, 1, section);
+  assert.equal(section.match(/#### Features › Extensions\n/g).length, 1, section);
+  assert.match(section, /#### Features\n\n- \[F1\][^\n]*\n- \[F2\][^\n]*\n\n#### Features › Extensions\n\n- \[E1\][^\n]*\n- \[E2\]/);
+});
