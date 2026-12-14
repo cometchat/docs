@@ -331,12 +331,14 @@ if (current?.getUid() !== uid) {
   await CometChat.login(authToken);
 }
 
+const guid = toCometChatId(channelUrl);
+// The listener gets the messages of every conversation the user is in: show only this channel's.
+const inChannel = (message) => message.getReceiverType() === CometChat.RECEIVER_TYPE.GROUP && message.getReceiverId() === guid;
 CometChat.addMessageListener('chat', new CometChat.MessageListener({
-  onTextMessageReceived: (message) => showMessage(message),
-  onMediaMessageReceived: (message) => showMessage(message),
+  onTextMessageReceived: (message) => { if (inChannel(message)) showMessage(message); },
+  onMediaMessageReceived: (message) => { if (inChannel(message)) showMessage(message); },
 }));
 
-const guid = toCometChatId(channelUrl);
 const sent = await CometChat.sendMessage(new CometChat.TextMessage(guid, text, CometChat.RECEIVER_TYPE.GROUP));
 showMessage(sent);
 
@@ -349,7 +351,8 @@ CometChat.removeMessageListener('chat');
 
 For a one-to-one conversation (a distinct Sendbird channel with two members), use the other user's ID:
 `new CometChat.TextMessage(otherUid, text, CometChat.RECEIVER_TYPE.USER)` and
-`new CometChat.MessagesRequestBuilder().setUID(otherUid)`.
+`new CometChat.MessagesRequestBuilder().setUID(otherUid)`, and in the listener show a message whose receiver type is
+`CometChat.RECEIVER_TYPE.USER` and whose sender (`message.getSender().getUid()`) is the other user.
 
 The two SDKs behave differently in a few places:
 
@@ -423,19 +426,50 @@ async function* messagePages(channelUrl, since) {
 }
 ```
 
+Files that users sent are stored by Sendbird, and a file message has a link to each one. Sendbird encrypts the files
+it stores by default, and their links only open with your API token or a signed-in Sendbird user's key, so CometChat
+users couldn't open them. Download each file stored on Sendbird while you export, store it somewhere you control, and import
+that URL, so your history doesn't depend on your Sendbird account. `storeFile()` stands for your own storage upload,
+such as S3 or Google Cloud Storage. It returns the file's permanent URL. Store each file under a fixed key, and when
+that key is already there, return its URL without uploading again (with a conditional write, for example), so running
+the import again doesn't add another copy. On Sendbird, only the members of a channel could open its files: to keep it
+that way, store the files privately and return a URL on your own server that checks the user can see the conversation
+before it serves the file. A file message can also link to a file stored elsewhere: that link is imported as it is.
+
+```js
+// Whether a file is on Sendbird's file servers (file-<region>.sendbird.com), which need your API token to download
+// it. The token goes to those servers only, and only over HTTPS.
+const isSendbirdFile = (url) => {
+  const { protocol, hostname } = new URL(url);
+  return protocol === 'https:' && /^file-[a-z0-9-]+\.sendbird\.com$/.test(hostname);
+};
+
+// Copies a file stored on Sendbird to your storage. The API token goes to Sendbird's file address only: the signed
+// address it redirects to needs none.
+async function keepFile(url, key, name) {
+  let res = await fetch(url, { headers: { 'Api-Token': SENDBIRD_API_TOKEN }, redirect: 'manual' });
+  if (res.status >= 300 && res.status < 400) res = await fetch(new URL(res.headers.get('location'), url));
+  if (!res.ok) throw new Error(`${key}: download ${res.status}`);
+  const buffer = Buffer.from(await res.arrayBuffer());
+  const mimeType = res.headers.get('content-type')?.split(';')[0] || 'application/octet-stream';
+  return { url: await storeFile(key, name, mimeType, buffer), mimeType, size: buffer.length };
+}
+```
+
 ### Convert messages
 
 Each Sendbird message becomes one CometChat message:
 
 - A user message (`MESG`) becomes a text message. Empty text is rejected, so it's left out.
 - A file message (`FILE`) becomes a media message with all of its files. It's an image, video or audio message when
-  every file is of that kind, and a file message otherwise. The files stay where they are: CometChat imports their URLs.
+  every file is of that kind, and a file message otherwise. Files stored on Sendbird are copied to your storage first,
+  and a link to a file stored elsewhere is imported as it is.
 - An admin message (`ADMM`) becomes a text message from a system user in groups. One-to-one conversations have no
   system user, so it's left out there.
 - A distinct channel with exactly two joined members, and no pending invitation, becomes a one-to-one conversation,
   and its messages go to the other user. It stays a group if its history has messages from anyone else (a member who
   left), so those messages aren't lost, or if the same two users have more than one such channel (Sendbird can keep
-  one per custom type), so their histories don't merge.
+  one per custom type, once it has turned that on for your app), so their histories don't merge.
 
 ```js
 // The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
@@ -537,7 +571,7 @@ async function findDirectChannels(channels, since) {
   return direct;
 }
 
-function toCometChatMessage(m, channel, direct) {
+async function toCometChatMessage(m, channel, direct) {
   if (m.type === 'ADMM' && direct) return null;
   const sender = m.type === 'ADMM' ? SYSTEM_UID : toCometChatId(m.user.user_id);
   let receiver = toCometChatId(channel.channel_url);
@@ -566,16 +600,18 @@ function toCometChatMessage(m, channel, direct) {
     // `file` is the first file; `files` lists the others, with different field names.
     const files = [m.file, ...(m.files ?? []).map((f) => ({ url: f.url, name: f.file_name, type: f.file_type, size: f.file_size }))]
       .filter((f, i, all) => f?.url && all.findIndex((o) => o?.url === f.url && o?.name === f.name) === i);
-    const attachments = files.map((f) => {
+    const attachments = [];
+    for (const [i, f] of files.entries()) {
       const name = f.name || 'file';
-      return {
-        url: f.url,
+      const kept = isSendbirdFile(f.url) ? await keepFile(f.url, `files/${m.message_id}-${i}`, name) : null;
+      attachments.push({
+        url: kept?.url ?? f.url,
         name,
-        mimeType: f.type || 'application/octet-stream',
+        mimeType: f.type || kept?.mimeType || 'application/octet-stream',
         extension: name.includes('.') ? name.split('.').pop() : '',
-        size: String(f.size ?? 0),
-      };
-    });
+        size: String(kept?.size ?? f.size ?? 0),
+      });
+    }
     if (!attachments.length) return null;
     const kinds = new Set(attachments.map((a) => ['image', 'video', 'audio'].find((t) => a.mimeType.startsWith(`${t}/`)) ?? 'file'));
     const type = kinds.size === 1 ? [...kinds][0] : 'file';
@@ -653,6 +689,13 @@ async function countOlder(channelUrl, before) {
   }
   return { count, near };
 }
+
+// Sendbird UIKit shows a channel with no name, or a default name ("Group Channel" or "AI Chatbot Widget Channel"), by
+// its members' nicknames. A CometChat group has one name for everyone, so such a channel is named after its first
+// three members.
+const DEFAULT_NAMES = new Set(['Group Channel', 'AI Chatbot Widget Channel']);
+const nameOf = (c) => (c.name && !DEFAULT_NAMES.has(c.name) ? c.name : '')
+  || c.joined.slice(0, 3).map((m) => m.nickname || m.user_id).join(', ') || 'Group';
 
 // A group's metadata. The full channel name is kept in it unless that makes it 5 KB or more, which CometChat refuses.
 const groupMetadata = (c) => fitMetadata({}, {
@@ -736,7 +779,7 @@ await importAll('users', userEntries, (u) => u.uid);
 
 await importAll('groups', groupChannels.map((c) => ({
   guid: toCometChatId(c.channel_url),
-  name: [...(c.name || 'Group')].slice(0, 100).join(''), // by character, so an emoji isn't cut in half
+  name: [...nameOf(c)].slice(0, 100).join(''), // by character, so an emoji isn't cut in half
   icon: c.cover_url || undefined,
   // Sendbird doesn't export access codes, so a channel that needs one becomes private.
   type: c.is_public && !c.is_access_code_required ? 'public' : 'private',
@@ -813,17 +856,30 @@ for (const c of channels) {
       older += page.length - recent.length - inMargin;
       nearCutoff += inMargin;
       const messages = [];
-      for (const m of recent.map((x) => toCometChatMessage(x, c, isDirect)).filter(Boolean)) {
+      for (const x of recent) {
+        const m = await toCometChatMessage(x, c, isDirect);
+        if (!m) continue;
         if (!fits(m.data)) {
           tooBig.push({ channel: c.channel_url, id: m.muid, reason: "over CometChat's size limits" });
           continue;
         }
         messages.push(m);
+      }
+      // Copying the files can take a while: check the limit once more, and leave out what crossed it meanwhile.
+      const stillAccepted = oldestAccepted();
+      const ready = [];
+      for (const m of messages) {
+        const at = m.sentAt * 1000;
+        if (at >= stillAccepted) ready.push(m);
+        else if (at >= stillAccepted - MARGIN_MS) nearCutoff++;
+        else older++;
+      }
+      for (const m of ready) {
+        senders.add(m.sender);
         const { sendbirdMetadataOmitted: fields, omittedMetadataCount: count, customTypeOmitted } = m.data.metadata;
         if (fields || count || customTypeOmitted) trimmedMessages.push({ channel: c.channel_url, id: m.muid, fields, count, customTypeOmitted });
       }
-      for (const m of messages) senders.add(m.sender);
-      await importAll('messages', messages, (m) => m.muid);
+      await importAll('messages', ready, (m) => m.muid);
     }
   } finally {
     // Also when a page failed, so nobody stays in a group they had left while you fix the import.
@@ -925,14 +981,17 @@ Things to know about the import:
   left out first, and `fullNameOmitted` or `customTypeOmitted` is set. The import lists the messages and users that lost
   fields.
 - **Former members stay out.** Importing a message from someone who has left a group adds them to it, so the import
-  removes them again afterwards. If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry the entries
+  removes them again afterwards. A removal can leave a "kicked" action message in the group. With **Include Group
+  Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
+  a group's latest activity in the conversation list can be the removal of a former member (or of the system user
+  `sendbird-admin`, which sends the old admin messages), counted as unread. If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry the entries
   in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its current
   participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. Pending invitations aren't imported; invite those users
   again in CometChat if you still want them.
-- **Attachments stay on Sendbird.** CometChat imports the file URLs, so files only work while those URLs do. Move the
-  files to your own storage, and import the new URLs, before you close your Sendbird account. Files uploaded with
-  `require_auth` only open with a Sendbird API token or a signed-in Sendbird user's session token, so CometChat users
-  can't open them: move those before you release the CometChat app.
+- **Files are copied.** The import copies every file stored on Sendbird to your storage, including encrypted files, which
+  CometChat users couldn't open at their Sendbird links. A file message that links to a file
+  stored elsewhere keeps that link, so that file works only while the link does. Thumbnails aren't copied: the UI Kit
+  shows the image itself.
 - **Threads, reactions, polls and pinned messages** have no import fields. Replies come in as ordinary messages, with
   the Sendbird parent message ID in `metadata.parentMessageId`. See
   [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
