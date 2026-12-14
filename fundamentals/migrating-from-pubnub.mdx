@@ -270,8 +270,9 @@ import {
 } from '@pubnub/react-chat-components';
 
 function Members({ channel }: { channel: string }) {
-  const [members] = useChannelMembers({ channel, include: { UUIDFields: true } }); // with names: MemberList sorts by them
-  return <MemberList members={members} />;
+  // MemberList sorts by name: load the names, and use the ID for a member without a profile.
+  const [members] = useChannelMembers({ channel, include: { UUIDFields: true } });
+  return <MemberList members={members.map((m) => ({ ...m, name: m.name || m.id }))} />;
 }
 
 export function ChatScreen({ userId, channels }: { userId: string; channels: string[] }) {
@@ -286,7 +287,8 @@ export function ChatScreen({ userId, channels }: { userId: string; channels: str
         <div style={{ display: 'flex', height: '600px' }}>
           <ChannelList channels={channels} onChannelSwitched={(channel) => setCurrentChannel(channel.id)} />
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
-            <MessageList fetchMessages={50}>
+            {/* 25: a page with message actions holds at most 25, and a shorter page ends the scrollback */}
+            <MessageList fetchMessages={25}>
               <TypingIndicator showAsMessage />
             </MessageList>
             <MessageInput typingIndicator />
@@ -549,27 +551,31 @@ const listMembers = (channel) => listAll((next) => pubnub.objects.getChannelMemb
 const listBanned = async (channel) => (await listMembers(`${INTERNAL}MODERATION_${channel}`))
   .filter((m) => m.custom?.ban === true).map((m) => m.uuid.id);
 
-// A channel's messages from `since` (a timetoken) onwards, and the number of older ones.
+// A channel's messages from `since` (a timetoken) onwards, the number of older ones, and each sender's newest post.
 async function listHistory(channel, since) {
   const messages = [];
   let older = 0;
+  const posters = new Map(); // user ID -> timetoken of their newest post, old posts included
   let before;
   for (;;) {
     const result = await pn(() => pubnub.fetchMessages({
       channels: [channel], count: 100, start: before,
       includeMeta: true, includeCustomMessageType: true, stringifiedTimeToken: true,
     }));
-    // One channel per request. The SDK can key it by the URL-encoded name (`#` becomes `%23`), so take the only entry.
-    const page = Object.values(result.channels)[0] ?? [];
+    // One channel per request. The SDK can key it, and set each message's `channel`, by the URL-encoded name
+    // (`#` becomes `%23`), so take the only entry and put the real name back.
+    const exact = result.channels[channel];
+    const page = (Array.isArray(exact) ? exact : Object.values(result.channels)[0]) ?? [];
     if (!page.length) break;
     for (const m of page) {
       if (m.error) throw new Error(`${channel} ${m.timetoken}: ${m.error}`); // the cryptoModule doesn't match
+      if (!posters.has(m.uuid) || BigInt(m.timetoken) > BigInt(posters.get(m.uuid))) posters.set(m.uuid, m.timetoken);
       if (BigInt(m.timetoken) < since) older++; // too old to import: only counted
-      else messages.push(m);
+      else messages.push({ ...m, channel });
     }
     before = oldest(page.map((m) => m.timetoken));
   }
-  return { messages, older };
+  return { messages, older, posters };
 }
 
 // The actions (edits, deletions, threads, reactions) on a channel's messages since `since`.
@@ -587,7 +593,7 @@ async function listActions(channel, since) {
 
 // A channel's messages and thread replies from `since` onwards, oldest first, each with its actions.
 async function listMessages(channel, since) {
-  const { messages, older } = await listHistory(channel, since);
+  const { messages, older, posters } = await listHistory(channel, since);
   const addActions = async (list, from) => {
     const actions = await listActions(from, since);
     for (const m of list) m.actions = actions.filter((a) => a.messageTimetoken === m.timetoken);
@@ -595,11 +601,12 @@ async function listMessages(channel, since) {
   await addActions(messages, channel);
   for (const parent of messages.filter((m) => m.actions.some((a) => a.type === 'threadRootId'))) {
     const thread = `${INTERNAL}THREAD_${channel}_${parent.timetoken}`;
-    const { messages: replies } = await listHistory(thread, since); // never older than their parent
+    const { messages: replies, posters: threadPosters } = await listHistory(thread, since); // never older than their parent
     await addActions(replies, thread);
+    for (const [uid, t] of threadPosters) if (!posters.has(uid) || BigInt(t) > BigInt(posters.get(uid))) posters.set(uid, t);
     for (const r of replies) messages.push({ ...r, parentTimetoken: parent.timetoken });
   }
-  return { messages: messages.sort(byTimetoken('timetoken')), older };
+  return { messages: messages.sort(byTimetoken('timetoken')), older, posters };
 }
 ```
 
@@ -677,8 +684,12 @@ const SYSTEM_UID = 'pubnub-system'; // owns the groups: PubNub doesn't record wh
 const EDIT_ACTION = 'edited';
 const DELETE_ACTION = 'deleted';
 
-// A member, not a pending Chat SDK invitation. An invited user who has posted in the channel used it, so they count.
-const isJoined = (m, c) => c.type === 'direct' || m.status !== 'pending' || c.messages.some((x) => x.uuid === m.uuid.id);
+// A member, not a pending Chat SDK invitation. An invited user who posted after the invitation used the channel, so
+// they count. `updated` is when the membership last changed: a post from before it, such as from an earlier
+// membership the user left, doesn't count.
+const invitedAt = (m) => BigInt(Date.parse(m.updated)) * 10000n; // milliseconds -> timetoken
+const isJoined = (m, c) => c.type === 'direct' || m.status !== 'pending'
+  || (c.posters.has(m.uuid.id) && BigInt(c.posters.get(m.uuid.id)) > invitedAt(m));
 
 // The channels that become one-to-one conversations. Needs each channel's members, bans and messages.
 function findDirectChannels(channels) {
@@ -1073,8 +1084,9 @@ Things to know about the import:
   participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. In public groups, everyone who posted stays a
   member, because anyone could post in an open public channel. The Chat SDK leaves every invited user pending until
   they call `join()`, including the users added by `createGroupConversation()`. Pending users of group and public
-  channels are imported only if they posted in the channel; invite the others again in CometChat if you still want
-  them. Both users of a direct channel are imported, invited or not.
+  channels are imported only if they posted in the channel after the invitation, judged by the membership's last
+  change, so a post from an earlier membership they left doesn't count. A post too old for CometChat still counts, if
+  PubNub still stores it. Invite the others again in CometChat if you still want them. Both users of a direct channel are imported, invited or not.
 - **Bans and mutes.** Chat SDK bans are imported as group bans. Mutes have no import field; mute those users again in
   CometChat. CometChat bans last until someone lifts them.
 - **Threads, reactions, read state and mentions** have no import fields. Replies come in as ordinary messages, with the
