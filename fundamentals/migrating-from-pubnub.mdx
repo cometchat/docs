@@ -578,6 +578,26 @@ async function listHistory(channel, since) {
   return { messages, older, posters };
 }
 
+// When the Chat SDK last invited a user to each channel. It publishes an `invite` event to the user's own channel.
+async function listInvites(userId) {
+  const invites = new Map(); // channel ID -> timetoken of the newest invitation
+  let before;
+  for (;;) {
+    const result = await pn(() => pubnub.fetchMessages({
+      channels: [userId], count: 100, start: before, stringifiedTimeToken: true,
+    }));
+    const exact = result.channels[userId];
+    const page = (Array.isArray(exact) ? exact : Object.values(result.channels)[0]) ?? [];
+    if (!page.length) return invites;
+    for (const m of page) {
+      const { type, channelId } = m.message ?? {};
+      if (type !== 'invite' || typeof channelId !== 'string') continue;
+      if (!invites.has(channelId) || BigInt(m.timetoken) > BigInt(invites.get(channelId))) invites.set(channelId, m.timetoken);
+    }
+    before = oldest(page.map((m) => m.timetoken));
+  }
+}
+
 // The actions (edits, deletions, threads, reactions) on a channel's messages since `since`.
 async function listActions(channel, since) {
   const actions = [];
@@ -685,11 +705,15 @@ const EDIT_ACTION = 'edited';
 const DELETE_ACTION = 'deleted';
 
 // A member, not a pending Chat SDK invitation. An invited user who posted after the invitation used the channel, so
-// they count. `updated` is when the membership last changed: a post from before it, such as from an earlier
-// membership the user left, doesn't count.
-const invitedAt = (m) => BigInt(Date.parse(m.updated)) * 10000n; // milliseconds -> timetoken
+// they count; a post from before it, such as from an earlier membership the user left, doesn't. The invitation's time
+// is the Chat SDK's newest `invite` event for the channel. Without one, such as for an invitation your app made
+// without the Chat SDK, it's the membership's last change (`updated`), which read state also moves.
+function invitedAt(m, c) {
+  const event = invites.get(m.uuid.id)?.get(c.id);
+  return event !== undefined ? BigInt(event) : BigInt(Date.parse(m.updated)) * 10000n; // milliseconds -> timetoken
+}
 const isJoined = (m, c) => c.type === 'direct' || m.status !== 'pending'
-  || (c.posters.has(m.uuid.id) && BigInt(c.posters.get(m.uuid.id)) > invitedAt(m));
+  || (c.posters.has(m.uuid.id) && BigInt(c.posters.get(m.uuid.id)) > invitedAt(m, c));
 
 // The channels that become one-to-one conversations. Needs each channel's members, bans and messages.
 function findDirectChannels(channels) {
@@ -876,6 +900,12 @@ for (const c of channels) {
   c.members = await listMembers(c.id);
   c.banned = await listBanned(c.id);
   Object.assign(c, await listMessages(c.id, since));
+}
+const invites = new Map(); // user ID -> their invitations, read only for pending members of groups
+for (const c of channels.filter((c) => c.type !== 'direct')) {
+  for (const m of c.members) {
+    if (m.status === 'pending' && !invites.has(m.uuid.id)) invites.set(m.uuid.id, await listInvites(m.uuid.id));
+  }
 }
 
 // Every member and sender needs a user, including users who aren't in App Context.
@@ -1084,9 +1114,11 @@ Things to know about the import:
   participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. In public groups, everyone who posted stays a
   member, because anyone could post in an open public channel. The Chat SDK leaves every invited user pending until
   they call `join()`, including the users added by `createGroupConversation()`. Pending users of group and public
-  channels are imported only if they posted in the channel after the invitation, judged by the membership's last
-  change, so a post from an earlier membership they left doesn't count. A post too old for CometChat still counts, if
-  PubNub still stores it. Invite the others again in CometChat if you still want them. Both users of a direct channel are imported, invited or not.
+  channels are imported only if they posted in the channel after their latest invitation, so a post from an earlier
+  membership they left doesn't count. The invitation's time comes from the Chat SDK's `invite` event, or, without one,
+  from the membership's last change, which read state also moves. A post on the channel itself that is too old for
+  CometChat still counts if PubNub still stores it; replies in a thread whose parent message is too old aren't read,
+  so they don't. Invite the others again in CometChat if you still want them. Both users of a direct channel are imported, invited or not.
 - **Bans and mutes.** Chat SDK bans are imported as group bans. Mutes have no import field; mute those users again in
   CometChat. CometChat bans last until someone lifts them.
 - **Threads, reactions, read state and mentions** have no import fields. Replies come in as ordinary messages, with the
