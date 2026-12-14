@@ -361,6 +361,7 @@ import {
   CometChatMessageComposer,
   CometChatThreadHeader,
 } from '@cometchat/chat-uikit-react';
+import { StreamAttachmentsPlugin } from './StreamAttachmentsPlugin';
 
 export function ChatScreen() {
   const [user, setUser] = useState<User>();
@@ -373,7 +374,7 @@ export function ChatScreen() {
     setThread(undefined);
   };
   return (
-    <CometChatProvider>
+    <CometChatProvider plugins={[StreamAttachmentsPlugin]}>
       <div style={{ display: 'flex', height: '600px' }}>
         <div style={{ width: 360 }}>
           <CometChatConversations onItemClick={open} />
@@ -422,6 +423,46 @@ const joinedGroups = new CometChat.GroupsRequestBuilder().joinedOnly(true).setLi
 export function RoomList({ onOpen }: { onOpen: (group: CometChat.Group) => void }) {
   return <CometChatGroups groupsRequestBuilder={joinedGroups} onItemClick={onOpen} />;
 }
+```
+
+A Stream message that had only a giphy, link-preview or custom attachment becomes a CometChat custom message of type
+`stream` (see [Convert messages](#convert-messages)). The UI Kit shows only the message types it has a
+[plugin](/ui-kit/react/plugins/custom-plugin) for, so without one these messages are left out of the message list. The
+`ChatScreen` above registers this plugin, which shows each attachment's image, link and text, as far as it has them:
+
+```tsx title="src/StreamAttachmentsPlugin.tsx"
+import type { BaseMessage, CustomMessage } from '@cometchat/chat-sdk-javascript';
+import type { CometChatMessagePlugin } from '@cometchat/chat-uikit-react';
+
+type StreamAttachment = {
+  title?: string; text?: string; title_link?: string; og_scrape_url?: string; thumb_url?: string; image_url?: string;
+  giphy?: Record<string, { url?: string }>; // a giphy's renditions, such as fixed_height
+};
+const attachmentsOf = (message: BaseMessage) =>
+  ((message as CustomMessage).getCustomData() as { attachments?: StreamAttachment[] } | undefined)?.attachments ?? [];
+
+export const StreamAttachmentsPlugin: CometChatMessagePlugin = {
+  id: 'stream-attachments',
+  messageTypes: ['stream'],
+  messageCategories: ['custom'],
+  renderBubble: (message) => (
+    <div style={{ padding: 8 }}>
+      {attachmentsOf(message).map((a, i) => {
+        const image = a.thumb_url || a.image_url || a.giphy?.fixed_height?.url || a.giphy?.original?.url;
+        const link = a.title_link || a.og_scrape_url;
+        return (
+          <div key={i}>
+            {image && <img src={image} alt={a.title ?? ''} style={{ display: 'block', maxWidth: 240, borderRadius: 8 }} />}
+            {link ? <a href={link} target='_blank' rel='noreferrer'>{a.title || link}</a> : a.title}
+            {a.text && <p style={{ margin: 0 }}>{a.text}</p>}
+            {!image && !link && !a.title && !a.text && 'Attachment'}
+          </div>
+        );
+      })}
+    </div>
+  ),
+  getLastMessagePreview: (message) => attachmentsOf(message)[0]?.title || 'Attachment',
+};
 ```
 
 On other platforms, use the matching UI Kit: [React Native](/ui-kit/react-native/overview),
@@ -618,7 +659,8 @@ async function listMessages(c, since) {
   const oldReplies = []; // old replies sent "also to the channel"
   let before;
   for (;;) {
-    const { messages: page } = await stream(() => channel.getOrCreate({ messages: { limit: 100, id_lt: before } }));
+    // state: true, or the server gets the channel without its messages
+    const { messages: page } = await stream(() => channel.getOrCreate({ state: true, messages: { limit: 100, id_lt: before } }));
     for (const m of page) {
       if (nsToMs(m.created_at) >= since) messages.push(m);
       else if (m.type !== 'deleted') {
@@ -776,7 +818,7 @@ async function toCometChatMessages(m, c, direct, notImported) {
       data: { customData: { attachments: others }, metadata } });
   }
   for (const [i, a] of files.entries()) {
-    const name = a.title || a.custom?.name || 'file';
+    const name = a.title || a.custom?.name || a.fallback || 'file'; // Stream's UI keeps an image's file name in fallback
     const file = await keepFile(a.asset_url || a.image_url, `${m.id}-${i}`, name);
     const mimeType = file.mimeType || a.custom?.mime_type || 'application/octet-stream';
     const attachment = {
@@ -1107,7 +1149,10 @@ Things to know about the import:
   it). A message whose metadata would be 5,120 bytes or more is imported without its largest custom fields, and the
   list names them.
 - **Former members stay out.** Importing a message from someone who has left a channel adds them to the group, so the
-  import removes them again afterwards. If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry the entries
+  import removes them again afterwards. A removal can leave a "kicked" action message in the group. With **Include Group
+  Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
+  a group's latest activity in the conversation list can be the removal of a former member (or of the system user
+  `stream-system`, which sends Stream's system messages), counted as unread. If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry the entries
   in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its current
   participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. Pending invitations aren't imported; invite
   those users again in CometChat if you still want them.
