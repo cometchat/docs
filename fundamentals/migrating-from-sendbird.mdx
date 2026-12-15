@@ -101,8 +101,8 @@ app.post('/chat-token', requireSession, async (req, res) => {
   // Your table: CometChat uid -> the Sendbird user it was made from. Only your server writes it.
   const owner = await db.chatIds.claim(uid, req.user.id); // saves the pair if uid is new, returns the saved user
   if (owner !== req.user.id) return res.status(409).json({ error: 'chat account conflict' });
-  // The app says which CometChat user its SDK is still logged in as. Make a token only if it needs one: each user keeps
-  // only their 100 newest tokens, and older ones stop working, so a token made at every start would end that login.
+  // The app says which CometChat user its SDK is still logged in as: if it's this user, no token is needed. Otherwise
+  // CometChat returns the token it made earlier for this user without a device ID, or makes one if there's none.
   if (req.query.loggedInAs === uid) return res.json({ uid });
   try {
     await cometchat('POST', '/users', { uid, name: req.user.name, metadata: { sendbirdUserId: req.user.id } });
@@ -171,6 +171,9 @@ CometChatUIKit.init(settings)
 ```
 
 When someone signs out of your app, call `CometChatUIKit.logout()` too.
+
+`src/main.tsx` renders your `App` component. Render the `ChatScreen` below from it, for example with
+`export default function App() { return <ChatScreen />; }`.
 
 Then replace `SendbirdProvider`, `GroupChannelList` and `GroupChannel` with the conversation list and the message
 view. Replies in a thread open in a panel beside it:
@@ -373,6 +376,14 @@ The two SDKs behave differently in a few places:
 
 ## Step 3: Import your users, channels and messages
 
+<Note>
+**Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
+with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
+what you need, keep the export files secure, and delete them once you've checked the import. Keep the copied files that
+imported messages, profile pictures or group icons link to, and keep them secure too; delete any other copies with the
+export files. Create your CometChat app in the region where your users' data needs to be stored.
+</Note>
+
 Export your data with the Sendbird Platform API and import it with the CometChat [Data Import API](/rest-api/data-import).
 Run the import before you release the CometChat version of the app.
 
@@ -474,7 +485,7 @@ Each Sendbird message becomes one CometChat message:
 ```js
 // The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
 // \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
-// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.2233720368547758e+18).
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.223372036854776e+18).
 // PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
 const serverBytes = (value) => {
   let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
@@ -608,7 +619,7 @@ async function toCometChatMessage(m, channel, direct) {
         url: kept?.url ?? f.url,
         name,
         mimeType: f.type || kept?.mimeType || 'application/octet-stream',
-        extension: name.includes('.') ? name.split('.').pop() : '',
+        extension: [/\.([^.]+)$/.exec(name)?.[1], (kept?.mimeType ?? f.type ?? '').split('/')[1]].find((x) => x && x !== '0') || 'bin', // never empty or '0'
         size: String(kept?.size ?? f.size ?? 0),
       });
     }
@@ -664,6 +675,19 @@ function loadRemovalJournal() {
   return journal;
 }
 const savedJournal = loadRemovalJournal();
+// The users already in your CometChat app, deactivated ones included. Only the others are sent: once the app is full,
+// CometChat refuses every user import request with HTTP 402, even one whose users all exist, and every user in a
+// request counts toward the limit before CometChat checks whether it exists.
+// 1,000 users a page (the most CometChat allows), one request a second to stay under its rate limit.
+async function existingUids() {
+  const uids = new Set();
+  for (let page = 1; ; page++) {
+    const users = await cometchat('GET', `/users?withDeactivated=true&perPage=1000&page=${page}`);
+    if (!users.length) return uids;
+    for (const u of users) uids.add(u.uid);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
 const toRetry = new Map(); // guid -> { source, uids } whose removal failed on an earlier run
 for (const { guid, source, uid } of savedJournal.entries) {
   if (typeof guid !== 'string' || !guid || typeof uid !== 'string' || !uid) {
@@ -775,7 +799,11 @@ const userEntries = [
     metadata: fitMetadata(u.metadata, { sendbirdUserId: u.user_id }),
   })),
 ];
-await importAll('users', userEntries, (u) => u.uid);
+const existing = await existingUids();
+await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) => u.uid);
+// A user deleted from Sendbird isn't in its user list, but their messages can still be there. CometChat needs a user
+// for every sender, so those messages are left out and counted. Compared by Sendbird user ID.
+const listedIds = new Set(sendbirdUsers.map((u) => u.user_id));
 
 await importAll('groups', groupChannels.map((c) => ({
   guid: toCometChatId(c.channel_url),
@@ -841,6 +869,7 @@ const leftOut = new Map(); // channel URL -> how many of its messages are older 
 let nearCutoff = 0; // messages within MARGIN_MS of the limit, left out to be safe (not counted in leftOut)
 const tooBig = []; // messages over CometChat's size limits, left out
 const trimmedMessages = []; // messages imported without some of their fields, which were too big
+const withoutUser = new Map(); // channel URL -> how many messages came from users deleted from Sendbird, left out
 for (const c of channels) {
   const since = oldestAccepted();
   let { count: older, near } = await countOlder(c.channel_url, since);
@@ -857,6 +886,10 @@ for (const c of channels) {
       nearCutoff += inMargin;
       const messages = [];
       for (const x of recent) {
+        if (x.type !== 'ADMM' && !listedIds.has(x.user.user_id)) { // sender deleted from Sendbird
+          withoutUser.set(c.channel_url, (withoutUser.get(c.channel_url) ?? 0) + 1);
+          continue;
+        }
         const m = await toCometChatMessage(x, c, isDirect);
         if (!m) continue;
         if (!fits(m.data)) {
@@ -916,6 +949,7 @@ if (nearCutoff) {
   console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
 }
 if (tooBig.length) console.log(`${tooBig.length} messages were over CometChat's size limits and were left out`, tooBig);
+if (withoutUser.size) console.log('Messages from users deleted from Sendbird were left out, by channel:', withoutUser);
 if (trimmedMessages.length) {
   console.log(`${trimmedMessages.length} messages were imported without some of their fields, which were too big`, trimmedMessages);
 }
@@ -962,9 +996,15 @@ for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
 Things to know about the import:
 
 - **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
-  once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
-  Deactivated Sendbird users count too, because their old messages need a sender, and deactivating users in CometChat
-  doesn't free room.
+  once the app is full every user import request is refused with HTTP 402, so check your plan before you start. If the
+  import stops at the limit, raise it and run the import again. Each run first lists the users already in your
+  CometChat app and sends only the others, so a later run in a full app goes on to the history and the deactivations.
+- **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
+  CometChat support to turn it on.
+- **Users deleted from Sendbird** aren't in Sendbird's user list, but their messages can still be there. CometChat
+  needs a user for every sender, so the import leaves those messages out and counts them per channel. Deactivated
+  Sendbird users are imported and then deactivated: they count toward your plan's limit, because their old messages
+  need a sender, and deactivating users in CometChat doesn't free room.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default. CometChat can
   change it for your app, or keep all history, so set `ARCHIVAL_MONTHS` to match. The import counts the messages it
   leaves out, per channel and in total. CometChat counts the months in UTC, and the limit moves while a request is on
@@ -988,6 +1028,8 @@ Things to know about the import:
   in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its current
   participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. Pending invitations aren't imported; invite those users
   again in CometChat if you still want them.
+  Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
+  `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
 - **Files are copied.** The import copies every file stored on Sendbird to your storage, including encrypted files, which
   CometChat users couldn't open at their Sendbird links. A file message that links to a file
   stored elsewhere keeps that link, so that file works only while the link does. Thumbnails aren't copied: the UI Kit
@@ -1017,6 +1059,17 @@ If users must keep chatting while they upgrade, keep both systems in sync until 
 Sendbird message to CometChat, and each CometChat message back to Sendbird. The
 [Socket.IO and Firebase guide](/fundamentals/migrating-from-socketio-firebase#step-2-mirror-new-messages-both-ways)
 shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
+
+## About this guide
+
+This guide was last checked in December 2026 against `@sendbird/chat` 4.22.19 and `@sendbird/uikit-react` 3.20.1, and CometChat's JavaScript SDK 4.3.1 and React UI
+Kit 7.5.0. Third-party APIs, features and limits change over time, so check the provider's current documentation
+before you migrate.
+
+All third-party product names and trademarks mentioned in this documentation belong to their respective owners. They
+are referenced solely for identification and to assist developers in migrating their existing integrations to
+CometChat. CometChat is not affiliated with, sponsored by, or endorsed by the referenced providers. Third-party APIs,
+features, and services are subject to their respective terms and may change over time.
 
 ## Related
 
