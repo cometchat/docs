@@ -29,7 +29,7 @@ steps apply on every platform.
 | Chat SDK public channel (`type: 'public'`) | Private group, or a public group if anyone may read the channel (see [the import](#import-into-cometchat)) |
 | Channel member (App Context membership) | Group member |
 | `publish()` or `channel.sendText()` | `CometChat.sendMessage()` |
-| `sendFile()` or `sendText()` with `files` | Media messages (image, video, audio or file) |
+| `sendFile()`, or files sent with a message (a `MessageDraft`, `sendTextLegacy()`, or `sendText()` in earlier Chat SDK versions) | Media messages (image, video, audio or file) |
 | A message object your app defined | [Custom message](/sdk/javascript/send-message#custom-message) |
 | Chat SDK thread (`PUBNUB_INTERNAL_THREAD_` channel) | [Threaded messages](/sdk/javascript/threaded-messages) |
 | `fetchMessages()` or `channel.getHistory()` | `MessagesRequestBuilder` |
@@ -64,7 +64,7 @@ export const fitName = (name) => Array.from(name).slice(0, 100).join('');
 
 // The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
 // \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
-// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.2233720368547758e+18).
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.223372036854776e+18).
 // PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
 export const serverBytes = (value) => {
   let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
@@ -146,7 +146,8 @@ API key has full access to your app: keep it on your server and never ship it in
 
 If your server granted Access Manager tokens with your secret key, replace that endpoint with one that creates the
 CometChat user on first login and returns a CometChat auth token. If your app had no Access Manager and set its own
-`userId`, add this endpoint behind your sign-in: CometChat only lets a user in with an auth token from your server. It
+`userId`, add this endpoint behind your sign-in: in production, users log in to CometChat with an auth token from your server
+(logging in with the Auth Key is for development). It
 uses the CometChat REST API key, which must stay on your server.
 
 ```js
@@ -170,8 +171,8 @@ app.post('/chat-token', requireSession, async (req, res) => {
   // Your table: CometChat uid -> the PubNub user it was made from. Only your server writes it.
   const owner = await db.chatIds.claim(uid, pubnubUserId); // saves the pair if uid is new, returns the saved user
   if (owner !== pubnubUserId) return res.status(409).json({ error: 'chat account conflict' });
-  // The app says which CometChat user its SDK is still logged in as. Make a token only if it needs one: each user keeps
-  // only their 100 newest tokens, and older ones stop working, so a token made at every start would end that login.
+  // The app says which CometChat user its SDK is still logged in as: if it's this user, no token is needed. Otherwise
+  // CometChat returns the token it made earlier for this user without a device ID, or makes one if there's none.
   if (req.query.loggedInAs === uid) return res.json({ uid });
   const name = req.user.name || pubnubUserId;
   try {
@@ -249,6 +250,9 @@ CometChatUIKit.init(settings)
 ```
 
 When someone signs out of your app, call `CometChatUIKit.logout()` too.
+
+`src/main.tsx` renders your `App` component. Render the `ChatScreen` below from it, for example with
+`export default function App() { return <ChatScreen />; }`.
 
 Then replace the PubNub providers and components with the conversation list and the message view. To show the members
 of a group beside it, import `CometChatGroupMembers` too and add
@@ -405,7 +409,7 @@ const stopListening = channel.onMessageReceived((message) => showMessage(message
 
 await channel.sendText(text);
 
-const { messages } = await channel.getHistory({ count: 50 });
+const { messages } = await channel.getHistory({ count: 25 });
 
 stopListening();
 ```
@@ -450,13 +454,15 @@ await CometChat.logout();
 
 For a one-to-one conversation (a Chat SDK direct channel), use the other user's ID:
 `new CometChat.TextMessage(otherUid, text, CometChat.RECEIVER_TYPE.USER)` and
-`new CometChat.MessagesRequestBuilder().setUID(otherUid)`. Those channels have no group, so open the conversation with
-the other member instead. Keep the list of them from the import on your server if your app links to channels by name.
+`new CometChat.MessagesRequestBuilder().setUID(otherUid)`, and in the listener show a message whose receiver type is
+`CometChat.RECEIVER_TYPE.USER` and that is from the other user, or to them (a message this user sent from another
+device): `message.getSender().getUid() === otherUid || message.getReceiverId() === otherUid`. Those channels have no
+group, so open the conversation with the other member instead. Keep the list of them from the import on your server if your app links to channels by name.
 
 The two SDKs behave differently in a few places:
 
-- **Sending.** A PubNub subscriber also receives the messages it publishes. CometChat's listener isn't called for your
-  own messages, so show the message from the promise that `CometChat.sendMessage()` returns. To make messages appear
+- **Sending.** A PubNub subscriber also receives the messages it publishes. CometChat's listener isn't called for messages
+  sent from this device, so show the message from the promise that `CometChat.sendMessage()` returns. To make messages appear
   instantly, show a placeholder when the user sends and replace it when the promise resolves. See
   [Send a message](/sdk/javascript/send-message).
 - **Subscriptions.** You don't subscribe to channels in CometChat. Once logged in, a user receives the messages of every
@@ -472,6 +478,14 @@ The two SDKs behave differently in a few places:
   [`ConversationsRequestBuilder`](/sdk/javascript/retrieve-conversations).
 
 ## Step 3: Import your users, channels and messages
+
+<Note>
+**Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
+with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
+what you need, keep the export files secure, and delete them once you've checked the import. Keep the copied files that
+imported messages, profile pictures or group icons link to, and keep them secure too; delete any other copies with the
+export files. Create your CometChat app in the region where your users' data needs to be stored.
+</Note>
 
 Export your data with PubNub's JavaScript SDK and import it with the CometChat [Data Import API](/rest-api/data-import).
 Run the import before you release the CometChat version of the app. The export needs:
@@ -759,7 +773,7 @@ async function toCometChatMessages(m, c, direct, attached) {
       url: file.url,
       name: f.name,
       mimeType: file.mimeType,
-      extension: f.name.includes('.') ? f.name.split('.').pop() : (file.mimeType.split('/')[1] ?? 'bin'),
+      extension: [/\.([^.]+)$/.exec(f.name)?.[1], file.mimeType.split('/')[1]].find((x) => x && x !== '0') || 'bin', // never empty or '0'
       size: String(file.size),
     };
     const type = ['image', 'video', 'audio'].find((t) => file.mimeType.startsWith(`${t}/`)) ?? 'file';
@@ -1061,6 +1075,8 @@ Things to know about the import:
   once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
   Every sender needs a user, including users no longer in App Context, and deactivating users in CometChat doesn't free
   room.
+- **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
+  CometChat support to turn it on.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default, and CometChat can
   change it for your app: set `ARCHIVAL_MONTHS` to match, or to `null` if your app keeps all history. The import counts
   the messages it leaves out for that reason, in each channel and in total. Those within an hour of the limit are left
@@ -1087,12 +1103,20 @@ Things to know about the import:
   users with posts in the imported history; check whether they should be members and add them in CometChat, and
   invite the others again if you still want them. In an open public group, a pending user who posted stays a member
   like any other poster. Both users of a direct channel are imported, invited or not.
-- **Bans and mutes.** Chat SDK bans are imported as group bans. Mutes have no import field; mute those users again in
-  CometChat. CometChat bans last until someone lifts them.
-- **Threads, reactions, read state and mentions** have no import fields. Replies come in as ordinary messages, with the
-  parent message's timetoken in `metadata.parentTimetoken`. Chat SDK mentions are in each message's
-  `meta.mentionedUsers`; to show mentions in CometChat, rewrite them in the text as `<@uid:UID>` and fill
-  `mentionedUserDetails`. See [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
+  Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
+  `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
+- **Bans and mutes.** Chat SDK bans are imported as group bans. Mutes have no import field. A moderator's channel mute
+  (`setRestrictions()` with `mute`) is meant to stop a user posting while they can still read, which isn't what muting
+  does in CometChat (it changes notifications, not who can post), so decide how to handle those users; a ban also stops them reading the
+  group. A user's own mute list (`chat.mutedUsersManager`), which hides other users' messages from them, isn't carried
+  over either. CometChat bans last until someone lifts them.
+- **Threads and reactions** have no import fields, and read state can only be imported as one `deliveredAt` and one
+  `readAt` time per message, not per member, so the sample leaves it out. Replies come in as ordinary messages, with the
+  parent message's timetoken in `metadata.parentTimetoken`. Chat SDK mentions come in two forms: messages sent
+  from a `MessageDraft` carry them in the text as links like `[Alex](pn-user://alex)`, and messages sent with
+  `sendTextLegacy()` or an earlier `sendText()` list them in `meta.mentionedUsers`. The sample doesn't convert either:
+  to show mentions in CometChat, rewrite them in the text as `<@uid:UID>`; the import's optional
+  `mentionedUserDetails` can add details of the mentioned users. See [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
 - **Custom messages** keep your object, so your app needs to read `customData` to show them. If your app sent its own
   objects with text in them, such as `{ body: 'hi' }`, change `contentOf()` to turn them into text messages instead.
 - **Messages too big for CometChat are left out.** CometChat refuses message data of 66,560 bytes or more, as its
@@ -1125,6 +1149,18 @@ PubNub. The [Socket.IO and Firebase guide](/fundamentals/migrating-from-socketio
 shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
 
 Once everyone has moved, remove the PubNub Functions, the access-token endpoint and the PubNub keys.
+
+## About this guide
+
+This guide was last checked in December 2026 against `@pubnub/chat` 1.0.5 and `pubnub` 14.1.0 (and, for the older React components, `@pubnub/react-chat-components`
+0.34.0 with `pubnub-react` 3.0.2 and `pubnub` 7), and CometChat's JavaScript SDK 4.3.1 and React UI
+Kit 7.5.0. Third-party APIs, features and limits change over time, so check the provider's current documentation
+before you migrate.
+
+All third-party product names and trademarks mentioned in this documentation belong to their respective owners. They
+are referenced solely for identification and to assist developers in migrating their existing integrations to
+CometChat. CometChat is not affiliated with, sponsored by, or endorsed by the referenced providers. Third-party APIs,
+features, and services are subject to their respective terms and may change over time.
 
 ## Related
 

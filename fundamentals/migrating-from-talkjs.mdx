@@ -98,7 +98,7 @@ const fitName = (name) => Array.from(name).slice(0, 100).join('');
 
 // The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
 // \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
-// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.2233720368547758e+18).
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.223372036854776e+18).
 // PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
 const serverBytes = (value) => {
   let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
@@ -170,8 +170,8 @@ app.post('/chat-token', requireSession, async (req, res) => {
   // Your table: CometChat uid -> the TalkJS user it was made from. Only your server writes it.
   const owner = await db.chatIds.claim(uid, talkjsUserId); // saves the pair if uid is new, returns the saved user
   if (owner !== talkjsUserId) return res.status(409).json({ error: 'chat account conflict' });
-  // The app says which CometChat user its SDK is still logged in as. Make a token only if it needs one: each user keeps
-  // only their 100 newest tokens, and older ones stop working, so a token made at every start would end that login.
+  // The app says which CometChat user its SDK is still logged in as: if it's this user, no token is needed. Otherwise
+  // CometChat returns the token it made earlier for this user without a device ID, or makes one if there's none.
   if (req.query.loggedInAs === uid) return res.json({ uid });
   try {
     await cometchat('POST', '/users', { uid, ...named(req.user.name || talkjsUserId, { talkjsUserId }) });
@@ -198,7 +198,7 @@ Each claim of the TalkJS token has a counterpart:
 | `tokenType: "user"` | Marked a token for one user, not an admin token | An auth token is always for one user. The REST API key, like an admin token, stays on your server |
 | `iss` (your TalkJS App ID) | Named the TalkJS app | The App ID and Region you pass to `CometChat.init()` or `UIKitSettingsBuilder` |
 | `sub` (the user ID) | Named the user | The `uid` in `POST /users/{uid}/auth_tokens`: `toCometChatId(userId)`, checked against `db.chatIds` |
-| `exp` (expiry), renewed by `tokenFetcher` | Limited how long the token worked | A CometChat auth token has no expiry, so the app no longer renews it. It works until you revoke it, or until the user has 100 newer active tokens: each user keeps at most 100, and the oldest are archived. The SDK keeps the login, and the route makes a new token only when the app isn't still logged in as that user (see [Step 1](#step-1-replace-the-ui-components)) |
+| `exp` (expiry), renewed by `tokenFetcher` | Limited how long the token worked | A CometChat auth token has no expiry, so the app no longer renews it. It works until you revoke it, or until the user has 100 newer active tokens: each user keeps at most 100, and the oldest are archived. The SDK keeps the login, and the route asks for a token only when the app isn't still logged in as that user: CometChat returns the token it made earlier for the user without a device ID, or makes one (see [Step 1](#step-1-replace-the-ui-components)) |
 | `signature` (legacy HMAC-SHA256 of the user ID) | Proved the user ID, with no expiry | Replaced by the same route |
 
 ## Step 1: Replace the UI components
@@ -509,6 +509,14 @@ The two SDKs behave differently in a few places:
 
 ## Step 3: Import your users, conversations and messages
 
+<Note>
+**Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
+with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
+what you need, keep the export files secure, and delete them once you've checked the import. Keep the copied files that
+imported messages, profile pictures or group icons link to, and keep them secure too; delete any other copies with the
+export files. Create your CometChat app in the region where your users' data needs to be stored.
+</Note>
+
 Export your data with the [TalkJS REST API](https://talkjs.com/docs/REST_API/) and import it with the CometChat
 [Data Import API](/rest-api/data-import). Run the import before you release the CometChat version of the app.
 
@@ -725,7 +733,7 @@ async function toCometChatMessages(m, c, direct, notImported) {
       url: file.url,
       name,
       mimeType: file.mimeType,
-      extension: name.includes('.') ? name.split('.').pop() : (file.mimeType.split('/')[1] ?? 'bin'),
+      extension: [/\.([^.]+)$/.exec(name)?.[1], file.mimeType.split('/')[1]].find((x) => x && x !== '0') || 'bin', // never empty or '0'
       size: String(file.size),
     };
     // Without a known MIME type, the TalkJS file type says what kind of file it is.
@@ -1035,6 +1043,8 @@ Things to know about the import:
 - **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
   once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
   Deactivating users in CometChat doesn't free room.
+- **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
+  CometChat support to turn it on.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default, and CometChat can
   change it for your app: set `ARCHIVAL_MONTHS` to match, or to `null` if your app keeps all history. The import counts
   the messages it leaves out for that reason, in each conversation and in total, and how many of them were within the
@@ -1069,6 +1079,8 @@ Things to know about the import:
   **Include Group Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
   a group's latest activity in the conversation list can be the removal of a former participant, counted as unread.
   If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. It saves them in `not-removed.json`: run it again from the same folder and it retries them, even once those messages are past the archival period. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay.
+  Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
+  `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
 - **Groups are owned by a system user.** TalkJS conversations have no owner, so every group is owned by `talkjs-system`
   and every participant is a participant. Give the right people the `admin` or `moderator` scope afterwards if you need
   to.
@@ -1085,7 +1097,8 @@ Things to know about the import:
   the import lists the messages that lost some in `trimmedMessages`. Messages over 66,560 bytes of data, or, with
   advanced moderation on, 5,120 bytes of text, are left out and listed in `tooBig`. If your app doesn't use advanced
   moderation, set `ADVANCED_MODERATION` to `false` so long messages are kept.
-- **Not imported:** reactions, read state (`readBy`, `readUntil`), notification settings, welcome messages, and user
+- **Not imported:** reactions, per-user read state (`readBy`, `readUntil`; the import API takes one optional `readAt` time per
+  message, which the sample doesn't send), notification settings, welcome messages, and user
   email addresses, phone numbers, locales and availability text. Thread replies and inline replies come in as ordinary
   messages, with the parent message's TalkJS ID in `metadata.talkjsCustom.threadId` or `metadata.referencedMessageId`. See
   [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
@@ -1127,6 +1140,17 @@ Once everyone has moved, remove the TalkJS webhooks, the token endpoint and the 
 
 See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit, and TalkJS's
 [rate limits](https://talkjs.com/docs/REST_API/Rate_Limits/) for theirs.
+
+## About this guide
+
+This guide was last checked in December 2026 against `talkjs` 0.48.0 and `@talkjs/react` 0.1.12, and CometChat's JavaScript SDK 4.3.1 and React UI
+Kit 7.5.0. Third-party APIs, features and limits change over time, so check the provider's current documentation
+before you migrate.
+
+All third-party product names and trademarks mentioned in this documentation belong to their respective owners. They
+are referenced solely for identification and to assist developers in migrating their existing integrations to
+CometChat. CometChat is not affiliated with, sponsored by, or endorsed by the referenced providers. Third-party APIs,
+features, and services are subject to their respective terms and may change over time.
 
 ## Related
 
