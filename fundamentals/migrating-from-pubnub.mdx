@@ -503,8 +503,10 @@ messages, give the client the same `cryptoModule` your app used, or the export s
 decrypt. Lists come in pages of 100. Messages are read from the newest back to the oldest. Those older than CometChat
 accepts (see [Import into CometChat](#import-into-cometchat)) are only counted; the rest are kept, along with the
 actions on them (edits, deletions and threads). Thread replies are in a separate channel for each thread, so they're
-read for each message that has a thread. When you go over the rate limit, PubNub answers with HTTP 429, and the `pn()`
-helper waits and tries again.
+read for each message that has a thread, including a message too old to import: its recent replies are still imported,
+and its older replies are counted with the other old messages. To find those threads, the export reads all of each
+channel's message actions. When you go over the rate limit, PubNub answers with HTTP 429, and the `pn()` helper waits
+and tries again.
 
 ```js
 import PubNub from 'pubnub';
@@ -590,34 +592,40 @@ async function listHistory(channel, since) {
   return { messages, older };
 }
 
-// The actions (edits, deletions, threads, reactions) on a channel's messages since `since`.
+// The actions (edits, deletions, threads, reactions) on a channel's messages since `since`, and the thread of every
+// older message too, because an old message's thread can have recent replies. Reads all of the channel's actions.
 async function listActions(channel, since) {
   const actions = [];
   let before;
   for (;;) {
     const { data } = await pn(() => pubnub.getMessageActions({ channel, start: before, limit: 100 }));
     if (!data.length) return actions;
-    actions.push(...data);
-    before = oldest(data.map((a) => a.actionTimetoken));
-    if (BigInt(before) < since) return actions; // an action is never older than its message
+    actions.push(...data.filter((a) => a.type === 'threadRootId' || BigInt(a.messageTimetoken) >= since));
+    before = oldest(data.map((a) => a.actionTimetoken)); // `start` is exclusive: the next page is older
   }
 }
 
-// A channel's messages and thread replies from `since` onwards, oldest first, each with its actions.
+// A channel's messages and thread replies from `since` onwards, oldest first, each with its actions, and the number of
+// older ones, older thread replies included.
 async function listMessages(channel, since) {
   const { messages, older } = await listHistory(channel, since);
+  let olderReplies = 0;
   const addActions = async (list, from) => {
     const actions = await listActions(from, since);
     for (const m of list) m.actions = actions.filter((a) => a.messageTimetoken === m.timetoken);
+    return actions;
   };
-  await addActions(messages, channel);
-  for (const parent of messages.filter((m) => m.actions.some((a) => a.type === 'threadRootId'))) {
-    const thread = `${INTERNAL}THREAD_${channel}_${parent.timetoken}`;
-    const { messages: replies } = await listHistory(thread, since); // never older than their parent
+  const actions = await addActions(messages, channel);
+  // Every message with a thread, also one too old to import: its thread can still have recent replies.
+  const roots = new Set(actions.filter((a) => a.type === 'threadRootId').map((a) => a.messageTimetoken));
+  for (const root of roots) {
+    const thread = `${INTERNAL}THREAD_${channel}_${root}`;
+    const { messages: replies, older: olderHere } = await listHistory(thread, since);
+    olderReplies += olderHere;
     await addActions(replies, thread);
-    for (const r of replies) messages.push({ ...r, parentTimetoken: parent.timetoken });
+    for (const r of replies) messages.push({ ...r, parentTimetoken: root });
   }
-  return { messages: messages.sort(byTimetoken('timetoken')), older };
+  return { messages: messages.sort(byTimetoken('timetoken')), older: older + olderReplies };
 }
 ```
 
@@ -1080,8 +1088,8 @@ Things to know about the import:
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default, and CometChat can
   change it for your app: set `ARCHIVAL_MONTHS` to match, or to `null` if your app keeps all history. The import counts
   the messages it leaves out for that reason, in each channel and in total. Those within an hour of the limit are left
-  out to be safe, and counted separately, not in that total. Replies to an older message are left out
-  with it and aren't read, so they aren't in the count. To bring older history, contact CometChat.
+  out to be safe, and counted separately, not in that total. A reply goes by its own age: the recent
+  replies to an older message are still imported, and its older replies are counted with it. To bring older history, contact CometChat.
 - **Only channels in App Context are found.** PubNub can't list the channels that have history. If your app published
   to channels without App Context metadata, add their names to `channels` yourself (`{ id, name }`).
 - **Public channels become private groups** unless you set `PUBLIC_CHANNELS_ARE_OPEN` to `true`. A public CometChat
@@ -1112,7 +1120,7 @@ Things to know about the import:
   over either. CometChat bans last until someone lifts them.
 - **Threads and reactions** have no import fields, and read state can only be imported as one `deliveredAt` and one
   `readAt` time per message, not per member, so the sample leaves it out. Replies come in as ordinary messages, with the
-  parent message's timetoken in `metadata.parentTimetoken`. Chat SDK mentions come in two forms: messages sent
+  parent message's timetoken in `metadata.parentTimetoken`, also when the parent itself is too old to import. Chat SDK mentions come in two forms: messages sent
   from a `MessageDraft` carry them in the text as links like `[Alex](pn-user://alex)`, and messages sent with
   `sendTextLegacy()` or an earlier `sendText()` list them in `meta.mentionedUsers`. The sample doesn't convert either:
   to show mentions in CometChat, rewrite them in the text as `<@uid:UID>`; the import's optional
