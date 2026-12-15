@@ -17,8 +17,7 @@ steps apply on every platform.
 
 <Tip>
 **Let your coding agent do it.** With [CometChat Agent Skills](/agent-skills) installed, open your project and say
-*"Migrate my app to CometChat."* The agent detects Sendbird, replaces it in your code, checks the build and runs the
-data import. See [Migrate with Agent Skills](/migrate-with-agent-skills). The rest of this page explains what that
+*"Migrate my app to CometChat."* The agent detects Sendbird, replaces it in your code, checks the build and prepares the data import. Ask it to show you a dry run and to wait for your approval before it imports anything. See [Migrate with Agent Skills](/migrate-with-agent-skills). The rest of this page explains what that
 migration does, so you can do it by hand or review the agent's changes.
 </Tip>
 
@@ -438,16 +437,28 @@ async function* messagePages(channelUrl, since) {
 ```
 
 Files that users sent are stored by Sendbird, and a file message has a link to each one. Sendbird encrypts the files
-it stores by default, and their links only open with your API token or a signed-in Sendbird user's key, so CometChat
-users couldn't open them. Download each file stored on Sendbird while you export, store it somewhere you control, and import
-that URL, so your history doesn't depend on your Sendbird account. `storeFile()` stands for your own storage upload,
-such as S3 or Google Cloud Storage. It returns the file's permanent URL. Store each file under a fixed key, and when
-that key is already there, return its URL without uploading again (with a conditional write, for example), so running
-the import again doesn't add another copy. On Sendbird, only the members of a channel could open its files: to keep it
-that way, store the files privately and return a URL on your own server that checks the user can see the conversation
-before it serves the file. A file message can also link to a file stored elsewhere: that link is imported as it is.
+it stores by default, and their links only open with your API token or a signed-in Sendbird user's key. An imported message can only link to a file by its URL, and CometChat's UI
+Kits and SDKs load that URL with a plain request that carries no credentials of yours. So CometChat can't keep that
+protection for a copied file: anyone who has its URL can open it.
+
+That's why, by default, the import doesn't copy files stored on Sendbird. It leaves them out and lists each one in
+`filesLeftOut`, with its channel and message ID, so you can deliver them through your own app with your own access
+checks. A file message whose files are all left out isn't imported. Set `COPY_SENDBIRD_FILES` to `true` only if it's
+acceptable for anyone who has a file's URL to open it. The import then downloads each file stored on Sendbird while
+you export and stores it somewhere you control, so your history doesn't depend on your Sendbird account.
+Choose before your first import: a message that's already imported isn't imported again, so turning it on later adds
+only the file messages that were left out completely.
+`storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent
+URL: use URLs that can't be guessed. Store each file under a fixed key, and when that key is already there, return its
+URL without uploading again (with a conditional write, for example), so running the import again doesn't add another
+copy. A file message can also link to a file stored elsewhere: that link is imported as it is.
 
 ```js
+// false: files stored on Sendbird are left out and listed. true: they're copied to your storage, where anyone who
+// has a file's URL can open it.
+const COPY_SENDBIRD_FILES = false;
+const filesLeftOut = []; // files stored on Sendbird that weren't copied
+
 // Whether a file is on Sendbird's file servers (file-<region>.sendbird.com), which need your API token to download
 // it. The token goes to those servers only, and only over HTTPS.
 const isSendbirdFile = (url) => {
@@ -473,8 +484,9 @@ Each Sendbird message becomes one CometChat message:
 
 - A user message (`MESG`) becomes a text message. Empty text is rejected, so it's left out.
 - A file message (`FILE`) becomes a media message with all of its files. It's an image, video or audio message when
-  every file is of that kind, and a file message otherwise. Files stored on Sendbird are copied to your storage first,
-  and a link to a file stored elsewhere is imported as it is.
+  every file is of that kind, and a file message otherwise. Files stored on Sendbird are left out by default,
+  or copied to your storage first if you set `COPY_SENDBIRD_FILES`. A link to a file stored elsewhere is imported as it
+  is. A file message whose files are all left out isn't imported.
 - An admin message (`ADMM`) becomes a text message from a system user in groups. One-to-one conversations have no
   system user, so it's left out there.
 - A distinct channel with exactly two joined members, and no pending invitation, becomes a one-to-one conversation,
@@ -614,6 +626,10 @@ async function toCometChatMessage(m, channel, direct) {
     const attachments = [];
     for (const [i, f] of files.entries()) {
       const name = f.name || 'file';
+      if (isSendbirdFile(f.url) && !COPY_SENDBIRD_FILES) {
+        filesLeftOut.push({ channel: channel.channel_url, id: String(m.message_id), file: name });
+        continue;
+      }
       const kept = isSendbirdFile(f.url) ? await keepFile(f.url, `files/${m.message_id}-${i}`, name) : null;
       attachments.push({
         url: kept?.url ?? f.url,
@@ -950,6 +966,9 @@ if (nearCutoff) {
 }
 if (tooBig.length) console.log(`${tooBig.length} messages were over CometChat's size limits and were left out`, tooBig);
 if (withoutUser.size) console.log('Messages from users deleted from Sendbird were left out, by channel:', withoutUser);
+if (filesLeftOut.length) {
+  console.log(`${filesLeftOut.length} files stored on Sendbird were left out (COPY_SENDBIRD_FILES is false)`, filesLeftOut);
+}
 if (trimmedMessages.length) {
   console.log(`${trimmedMessages.length} messages were imported without some of their fields, which were too big`, trimmedMessages);
 }
@@ -1030,10 +1049,10 @@ Things to know about the import:
   again in CometChat if you still want them.
   Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
   `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
-- **Files are copied.** The import copies every file stored on Sendbird to your storage, including encrypted files, which
-  CometChat users couldn't open at their Sendbird links. A file message that links to a file
-  stored elsewhere keeps that link, so that file works only while the link does. Thumbnails aren't copied: the UI Kit
-  shows the image itself.
+- **Files stored on Sendbird are left out by default.** CometChat can't limit a copied file to a channel's members, so
+  the import lists those files instead of copying them. Set `COPY_SENDBIRD_FILES` to `true` to copy them to your
+  storage, where anyone who has a file's URL can open it. A file message that links to a file stored elsewhere keeps
+  that link, so that file works only while the link does. Thumbnails aren't copied: the UI Kit shows the image itself.
 - **Threads, reactions, polls and pinned messages** have no import fields. Replies come in as ordinary messages, with
   the Sendbird parent message ID in `metadata.parentMessageId`. See
   [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
