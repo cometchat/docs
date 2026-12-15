@@ -11,7 +11,7 @@ This guide covers moving an in-app chat built on Stream Chat (GetStream) to Come
 - how to replace Stream's UI components, the user-token endpoint and the SDK calls
 - how to bring your users, channels and messages across
 
-The examples use React and JavaScript, with Stream's v10 client and Node SDKs and `stream-chat-react` on the Stream
+The examples use React and JavaScript, with Stream's `stream-chat` v10 client, its Node SDK (`@stream-io/node-sdk`) and `stream-chat-react` on the Stream
 side and the [React UI Kit](/ui-kit/react/overview) and [JavaScript SDK](/sdk/javascript/overview) on the CometChat side.
 The same steps apply on every platform.
 
@@ -100,7 +100,7 @@ const fitName = (name) => Array.from(name).slice(0, 100).join('');
 
 // The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
 // \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
-// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.2233720368547758e+18).
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.223372036854776e+18).
 // PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
 const serverBytes = (value) => {
   let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
@@ -174,8 +174,8 @@ app.post('/chat-token', requireSession, async (req, res) => {
   // Your table: CometChat uid -> the Stream user it was made from. Only your server writes it.
   const owner = await db.chatIds.claim(uid, streamUserId); // saves the pair if uid is new, returns the saved user
   if (owner !== streamUserId) return res.status(409).json({ error: 'chat account conflict' });
-  // The app says which CometChat user its SDK is still logged in as. Make a token only if it needs one: each user keeps
-  // only their 100 newest tokens, and older ones stop working, so a token made at every start would end that login.
+  // The app says which CometChat user its SDK is still logged in as: if it's this user, no token is needed. Otherwise
+  // CometChat returns the token it made earlier for this user without a device ID, or makes one if there's none.
   if (req.query.loggedInAs === uid) return res.json({ uid });
   try {
     await cometchat('POST', '/users', { uid, ...named(req.user.name || streamUserId, { streamUserId }) });
@@ -252,6 +252,9 @@ CometChatUIKit.init(settings)
 ```
 
 When someone signs out of your app, call `CometChatUIKit.logout()` too.
+
+`src/main.tsx` renders your `App` component. Render the `ChatScreen` below from it, for example with
+`export default function App() { return <ChatScreen />; }`.
 
 Then replace Stream's `Chat`, channel list and channel with the conversation list and the message view. Replies in a
 thread open in a panel beside it. The v15 tab uses the `stream-chat` v10 client this page uses elsewhere; the v13 tab
@@ -557,6 +560,14 @@ The two SDKs behave differently in a few places:
 
 ## Step 3: Import your users, channels and messages
 
+<Note>
+**Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
+with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
+what you need, keep the export files secure, and delete them once you've checked the import. Keep the copied files that
+imported messages, profile pictures or group icons link to, and keep them secure too; delete any other copies with the
+export files. Create your CometChat app in the region where your users' data needs to be stored.
+</Note>
+
 Export your data with Stream's Node SDK (`@stream-io/node-sdk`) and import it with the CometChat
 [Data Import API](/rest-api/data-import). Run the import before you release the CometChat version of the app.
 
@@ -566,8 +577,8 @@ The Node SDK reads with your API key and secret. Its times are Unix nanoseconds;
 milliseconds. Lists come in pages: users and members are read in ID order, channels in order of creation, and messages
 from the newest back to the first, 100 at a time. Messages older than the cutoff are counted, not kept. Channels are
 paged by creation time, because Stream's offset can't go past 1,000; if more than 1,000 channels were created in the
-same millisecond, the export stops and says so. Thread replies aren't in a channel's message list, so they're read for
-each message that has replies. When you go over the
+same millisecond, the export stops and says so. Thread replies are read for each message that has replies; a reply
+that was also sent to the channel is in both lists, and is kept once, by its Stream message ID, before conversion. When you go over the
 rate limit, Stream answers with HTTP 429, and the `stream()` helper waits and tries again.
 
 ```js
@@ -718,7 +729,9 @@ Each Stream message becomes one or more CometChat messages:
 - The message's text becomes a text message. A message with no text, only attachments, has no text message.
 - Each uploaded file (an attachment of Stream's own types `image`, `video`, `audio`, `voiceRecording` or `file`) becomes
   its own media message. Its MIME type decides which kind; when the MIME type isn't known, the attachment type does.
-- Giphy, link-preview and custom attachments have no CometChat equivalent, so they're kept in the message `metadata`. A
+- Giphy, link-preview and custom attachments have no attachment type in the import, so they're kept in the message
+  `metadata`, together, when they fit; when they don't, all of them are left out and reported. (For new messages, CometChat has [Giphy](/fundamentals/giphy) and
+  [Link Preview](/fundamentals/link-preview) extensions.) A
   message that has only those, with no text and no file, becomes a
   [custom message](/sdk/javascript/send-message#custom-message) with the attachments in `customData.attachments`.
 - A message that only some members could see (Stream's `restricted_visibility`) is left out and listed, because every
@@ -733,7 +746,7 @@ Each Stream message becomes one or more CometChat messages:
   history has messages from anyone else (a member who left), so those messages aren't lost, or if the same two users
   have more than one such channel, so their histories don't merge.
 - The message's custom fields are kept in `metadata.streamCustom`, and Stream's message ID, the parent message ID of a
-  thread reply and the giphy, link-preview and custom attachments are kept in `metadata` beside it.
+  thread reply and the giphy, link-preview and custom attachments (when they fit) are kept in `metadata` beside it.
 
 ```js
 const SYSTEM_UID = 'stream-system'; // sends the old system messages and owns groups whose creator isn't a member
@@ -825,7 +838,7 @@ async function toCometChatMessages(m, c, direct, notImported) {
       url: file.url,
       name,
       mimeType,
-      extension: name.includes('.') ? name.split('.').pop() : (mimeType.split('/')[1] ?? 'bin'),
+      extension: [/\.([^.]+)$/.exec(name)?.[1], mimeType.split('/')[1]].find((x) => x && x !== '0') || 'bin', // never empty or '0'
       size: String(file.size ?? a.custom?.file_size ?? 0),
     };
     // Without a known MIME type, the attachment type says what kind of file it is.
@@ -1138,10 +1151,12 @@ Things to know about the import:
   once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
   Deactivated and deleted Stream users count too, because their old messages need a sender, and deactivating users in
   CometChat doesn't free room.
+- **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
+  CometChat support to turn it on.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default; CometChat can
   change it for your app, so set `ARCHIVAL_MONTHS` to match (or to `null` if your app keeps all history). The import
   counts the messages it left out for this, per channel and in total. Replies to a message older than that are left out
-  and counted with it. It leaves out messages within an hour of the limit too, to be safe, and counts those separately.
+  and counted with it, except a recent reply that was also sent to the channel, which is imported. It leaves out messages within an hour of the limit too, to be safe, and counts those separately.
   To bring older history, contact CometChat.
 - **Messages left out on purpose** are listed with their ID and reason: messages only some members could see, and
   messages CometChat would refuse for their size, as its server measures them: 66,560 bytes of data or more, or, with
@@ -1156,11 +1171,14 @@ Things to know about the import:
   in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its current
   participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. Pending invitations aren't imported; invite
   those users again in CometChat if you still want them.
+  Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
+  `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
 - **Roles.** Channel moderators become group moderators and everyone else a participant. The group's owner gets admin
   rights in CometChat, so the channel's creator owns the group only while still a member; otherwise the system user
   `stream-system` owns it. If you use custom channel roles, map them to the `admin`, `moderator` or `participant` scope. Users banned from the whole app aren't banned
   from each group by this import; deactivate them, or ban them in each group.
-- **Threads, reactions, polls, pinned messages and read state** have no import fields. Replies come in as ordinary
+- **Threads, reactions, polls and pinned messages** have no import fields, and a message's read state can only be
+  imported as one `deliveredAt` and one `readAt` time, not per member, so the sample leaves it out. Replies come in as ordinary
   messages, with the Stream parent message ID in `metadata.parentMessageId`. See
   [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
 - **Public groups.** Every channel becomes a private group, which only its members can read. A `livestream` channel
@@ -1194,6 +1212,17 @@ Stream message to CometChat (with the `message.new` webhook), and each CometChat
 shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
 
 Once everyone has moved, remove the Stream webhooks, the user-token endpoint and the Stream environment variables.
+
+## About this guide
+
+This guide was last checked in December 2026 against `stream-chat` 10.6.0, `stream-chat-react` 15.2.0 and `@stream-io/node-sdk` 0.9.9, and CometChat's JavaScript SDK 4.3.1 and React UI
+Kit 7.5.0. Third-party APIs, features and limits change over time, so check the provider's current documentation
+before you migrate.
+
+All third-party product names and trademarks mentioned in this documentation belong to their respective owners. They
+are referenced solely for identification and to assist developers in migrating their existing integrations to
+CometChat. CometChat is not affiliated with, sponsored by, or endorsed by the referenced providers. Third-party APIs,
+features, and services are subject to their respective terms and may change over time.
 
 ## Related
 

@@ -33,7 +33,7 @@ The examples use React and JavaScript, with the Ably Chat SDK 2 (`@ably/chat`), 
 | `room.messages.history()` | `MessagesRequestBuilder` |
 | `room.messages.subscribe()` | `MessageListener` |
 | Message reactions | [Reactions](/sdk/javascript/reactions) |
-| Typing, presence and occupancy | [Typing indicators](/sdk/javascript/typing-indicators), [user presence](/sdk/javascript/user-presence) |
+| Typing and presence (occupancy: see [Step 2](#step-2-replace-the-sdk-calls)) | [Typing indicators](/sdk/javascript/typing-indicators), [user presence](/sdk/javascript/user-presence) |
 | Integration rules (webhooks) on chat rooms | [CometChat webhooks](/fundamentals/webhooks) |
 | Ably Chat UI Kit (`@ably/chat-react-ui-kit`) and screens built on the `@ably/chat/react` hooks | [CometChat UI Kit](/ui-kit/react/overview) components: see [Step 1](#step-1-replace-the-ui-components) |
 
@@ -92,7 +92,7 @@ const fitName = (name) => Array.from(name).slice(0, 100).join('');
 
 // The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
 // \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
-// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.2233720368547758e+18).
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.223372036854776e+18).
 // PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
 const serverBytes = (value) => {
   let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
@@ -173,8 +173,8 @@ app.post('/chat-token', requireSession, async (req, res) => {
   // Your table: CometChat uid -> the Ably client ID it was made from. Only your server writes it.
   const owner = await db.chatIds.claim(uid, ablyClientId); // saves the pair if uid is new, returns the saved client ID
   if (owner !== ablyClientId) return res.status(409).json({ error: 'chat account conflict' });
-  // The app says which CometChat user its SDK is still logged in as. Make a token only if it needs one: each user keeps
-  // only their 100 newest tokens, and older ones stop working, so a token made at every start would end that login.
+  // The app says which CometChat user its SDK is still logged in as: if it's this user, no token is needed. Otherwise
+  // CometChat returns the token it made earlier for this user without a device ID, or makes one if there's none.
   if (req.query.loggedInAs === uid) return res.json({ uid });
   try {
     await cometchat('POST', '/users', { uid, ...named(req.user.name || ablyClientId, { ablyClientId }) });
@@ -256,6 +256,9 @@ CometChatUIKit.init(settings)
 ```
 
 When someone signs out of your app, call `CometChatUIKit.logout()` too.
+
+`src/main.tsx` renders your `App` component. Render the `ChatScreen` below from it, for example with
+`export default function App() { return <ChatScreen />; }`.
 
 Then replace the Ably providers and `App` with the conversation list and the message view:
 
@@ -450,13 +453,14 @@ is the same.
 For a room your app uses for two people, use the other user's ID:
 `new CometChat.TextMessage(otherUid, text, CometChat.RECEIVER_TYPE.USER)` and
 `new CometChat.MessagesRequestBuilder().setUID(otherUid)`, and in the listener show a message whose receiver type is
-`CometChat.RECEIVER_TYPE.USER` and whose sender (`message.getSender().getUid()`) is the other user. Those conversations
+`CometChat.RECEIVER_TYPE.USER` and that is from the other user, or to them (a message this user sent from another
+device): `message.getSender().getUid() === otherUid || message.getReceiverId() === otherUid`. Those conversations
 have no group, so open the conversation with the other member instead. Keep the list of them from the import on your server if your app links to rooms by name.
 
 The two SDKs behave differently in a few places:
 
-- **Sending.** Ably delivers your own messages to your subscription too. CometChat's listener isn't called for your own
-  messages, so show the message from the promise that `CometChat.sendMessage()` returns. To make messages appear
+- **Sending.** Ably delivers your own messages to your subscription too. CometChat's listener isn't called for messages
+  sent from this device, so show the message from the promise that `CometChat.sendMessage()` returns. To make messages appear
   instantly, show a placeholder when the user sends and replace it when the promise resolves. See
   [Send a message](/sdk/javascript/send-message).
 - **Rooms.** You don't get or attach rooms in CometChat. Once logged in, a user receives the messages of every
@@ -467,13 +471,21 @@ The two SDKs behave differently in a few places:
   `CometChat.deleteMessage()`. See [Edit a message](/sdk/javascript/edit-message) and
   [Delete a message](/sdk/javascript/delete-message).
 - **Listeners.** Add each listener with a unique ID and remove it when the screen closes, or messages show up twice.
-- **Typing, presence and read state.** Room typing, presence and occupancy become typing indicators, user presence and
-  read receipts. See [Typing indicators](/sdk/javascript/typing-indicators),
+- **Typing and presence.** Room typing and presence become typing indicators and user presence. Occupancy (how many
+  connections a room has, and how many of them are present) has no direct equivalent. CometChat also has delivery and
+  read receipts: if your app sent its own read receipts as Ably events, use CometChat's instead. See [Typing indicators](/sdk/javascript/typing-indicators),
   [User presence](/sdk/javascript/user-presence) and [Delivery and read receipts](/sdk/javascript/delivery-read-receipts).
 - **Room list.** Fetch the user's recent conversations with
   [`ConversationsRequestBuilder`](/sdk/javascript/retrieve-conversations).
 
 ## Step 3: Import your users, rooms and messages
+
+<Note>
+**Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
+with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
+what you need, keep the export files secure, and delete them once you've checked the import. Imported messages keep
+any file links in their metadata as they were, so keep those files reachable and secure. Create your CometChat app in the region where your users' data needs to be stored.
+</Note>
 
 Read the messages with the Ably Chat SDK on your server and import them with the CometChat
 [Data Import API](/rest-api/data-import). Run the import before you release the CometChat version of the app.
@@ -863,6 +875,8 @@ Things to know about the import:
   Every sender needs a user, including people no longer in your database, and deactivating users in CometChat doesn't
   free room. Deactivate users who have left your app after the import with
   [Deactivate users](/rest-api/users/deactivate).
+- **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
+  CometChat support to turn it on.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default; CometChat can
   change it for your app, so set `ARCHIVAL_MONTHS` to match (or to `null` if your app keeps all history). The import
   counts the messages it left out for this, per room and in total. It leaves out messages within an hour of the limit
@@ -877,6 +891,8 @@ Things to know about the import:
   in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its current
   participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. In public groups, everyone who posted stays a
   member.
+  Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
+  `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
 - **Large messages.** A message CometChat would refuse for its size, as its server measures it, is left out, and the
   import lists it: 66,560 bytes of data or more, or, with advanced moderation on, 5,120 bytes of text or more (set
   `ADVANCED_MODERATION` to `false` if your app doesn't use it). A message whose metadata would be 5,120 bytes or more
@@ -910,6 +926,17 @@ message back to Ably. The
 shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
 
 Once everyone has moved, remove the Ably integration rules, the token endpoint and the Ably API key.
+
+## About this guide
+
+This guide was last checked in December 2026 against `@ably/chat` 2.0.0, `@ably/chat-react-ui-kit` 0.4.0, `@ably/pubsub-device` 3.4.0 and `@ably/pubsub-server` 3.4.0, and CometChat's JavaScript SDK 4.3.1 and React UI
+Kit 7.5.0. Third-party APIs, features and limits change over time, so check the provider's current documentation
+before you migrate.
+
+All third-party product names and trademarks mentioned in this documentation belong to their respective owners. They
+are referenced solely for identification and to assist developers in migrating their existing integrations to
+CometChat. CometChat is not affiliated with, sponsored by, or endorsed by the referenced providers. Third-party APIs,
+features, and services are subject to their respective terms and may change over time.
 
 ## Related
 
