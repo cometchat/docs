@@ -17,10 +17,16 @@ The same steps apply on every platform.
 
 <Tip>
 **Let your coding agent do it.** With [CometChat Agent Skills](/agent-skills) installed, open your project and say
-*"Migrate my app to CometChat."* The agent detects Stream, replaces it in your code, checks the build and runs the data
-import. See [Migrate with Agent Skills](/migrate-with-agent-skills). The rest of this page explains what that migration
+*"Migrate my app to CometChat."* The agent detects Stream, replaces it in your code, checks the build and prepares the data import. Ask it to show you a dry run and to wait for your approval before it imports anything. See [Migrate with Agent Skills](/migrate-with-agent-skills). The rest of this page explains what that migration
 does, so you can do it by hand or review the agent's changes.
 </Tip>
+
+<Note>
+**What the import doesn't carry over.** CometChat's data import has no fields for thread structure, reactions, polls,
+pinned messages or each member's read state. Thread replies come in as ordinary messages, with their parent's Stream
+ID in `metadata.parentMessageId`; the rest is left out. See [Import into CometChat](#import-into-cometchat) for
+everything the import leaves out or changes, and what it reports.
+</Note>
 
 ## How Stream maps to CometChat
 
@@ -659,8 +665,8 @@ async function listMembers(c) {
 }
 
 // A channel's messages and thread replies from `since` onwards, oldest first. Messages before `since` are left out and
-// counted: `nearCutoff` those within MARGIN_MS of it, and `older` the rest. Replies left out with their parent are
-// counted with it.
+// counted: `nearCutoff` those within MARGIN_MS of it, and `older` the rest. An old message's replies are counted with
+// it, except its recent replies, which are imported like any other reply.
 async function listMessages(c, since) {
   const channel = client.chat.channel(c.type, c.id);
   const messages = [];
@@ -679,6 +685,11 @@ async function listMessages(c, since) {
         counts[bucket] += 1 + (m.reply_count ?? 0); // counted, not kept, with its replies
         if (m.reply_count) oldParents.set(m.id, bucket);
         if (m.parent_id) oldReplies.push(m);
+      } else if (m.reply_count) {
+        // A deleted message isn't imported, but its replies are kept: count the old ones, import the recent ones.
+        const bucket = bucketOf(m);
+        counts[bucket] += m.reply_count;
+        oldParents.set(m.id, bucket);
       }
     }
     if (page.length < 100) break;
@@ -689,12 +700,17 @@ async function listMessages(c, since) {
   for (const m of messages) if (oldParents.has(m.parent_id)) counts[oldParents.get(m.parent_id)] -= 1;
   for (const m of oldReplies) if (oldParents.has(m.parent_id)) counts[bucketOf(m)] -= 1;
   const seen = new Set(messages.map((m) => m.id)); // a reply sent "also to the channel" is in both lists
-  for (const parent of messages.filter((m) => m.reply_count > 0)) {
+  // Every thread, an old message's too: its recent replies are imported, and taken off the count of its old parent.
+  const parents = [...messages.filter((m) => m.reply_count > 0).map((m) => m.id), ...oldParents.keys()];
+  for (const parentId of parents) {
     let replyBefore;
     for (;;) {
-      const { messages: page } = await stream(() => client.chat.getReplies({ parent_id: parent.id, limit: 100, id_lt: replyBefore }));
+      const { messages: page } = await stream(() => client.chat.getReplies({ parent_id: parentId, limit: 100, id_lt: replyBefore }));
       for (const r of page) {
-        if (!seen.has(r.id) && nsToMs(r.created_at) >= since) { seen.add(r.id); messages.push(r); }
+        if (seen.has(r.id) || nsToMs(r.created_at) < since) continue;
+        seen.add(r.id);
+        messages.push(r);
+        if (oldParents.has(parentId)) counts[oldParents.get(parentId)] -= 1; // was counted with its old parent
       }
       if (page.length < 100) break;
       replyBefore = page[0].id;
@@ -1155,8 +1171,9 @@ Things to know about the import:
   CometChat support to turn it on.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default; CometChat can
   change it for your app, so set `ARCHIVAL_MONTHS` to match (or to `null` if your app keeps all history). The import
-  counts the messages it left out for this, per channel and in total. Replies to a message older than that are left out
-  and counted with it, except a recent reply that was also sent to the channel, which is imported. It leaves out messages within an hour of the limit too, to be safe, and counts those separately.
+  counts the messages it left out for this, per channel and in total. A message older than that is left out and counted
+  with its older replies, while its recent replies are imported, as ordinary messages. That includes the replies to a deleted message,
+  which isn't imported itself. It leaves out messages within an hour of the limit too, to be safe, and counts those separately.
   To bring older history, contact CometChat.
 - **Messages left out on purpose** are listed with their ID and reason: messages only some members could see, and
   messages CometChat would refuse for their size, as its server measures them: 66,560 bytes of data or more, or, with
