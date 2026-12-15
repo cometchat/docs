@@ -1,12 +1,13 @@
 ---
-title: "Migrating from Twilio Conversations"
-sidebarTitle: "From Twilio"
-description: "Move a Twilio Conversations chat app to CometChat: map Twilio concepts to CometChat, replace your chat screens with CometChat UI Kit components, replace the access-token endpoint and SDK calls, and import your users, conversations and messages."
+title: "Migrating from Twilio Conversations (classic)"
+sidebarTitle: "From Twilio Conversations (classic)"
+description: "Move an in-app chat built on Twilio Conversations (classic) to CometChat: map Twilio concepts to CometChat, replace your chat screens with CometChat UI Kit components, replace the access-token endpoint and SDK calls, and import your users, conversations and messages."
 canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-twilio"
 ---
 
-This guide covers moving an in-app chat built on Twilio Conversations to CometChat. It doesn't cover Twilio
-Programmable Chat, which Twilio has retired:
+This guide covers moving an in-app chat built on Twilio Conversations (classic), the Conversations API and SDKs, to
+CometChat. It doesn't cover Twilio Programmable Chat, which Twilio has retired, or Twilio's newer Conversations
+product for AI customer engagement. It shows:
 
 - how Twilio concepts map to CometChat
 - how to replace your chat screens, the access-token endpoint and the SDK calls
@@ -19,7 +20,7 @@ steps apply on every platform.
 <Tip>
 **Let your coding agent do it.** With [CometChat Agent Skills](/agent-skills) installed, open your project and say
 *"Migrate my app to CometChat."* The agent detects Twilio Conversations, replaces it in your code, checks the build and
-runs the data import. See [Migrate with Agent Skills](/migrate-with-agent-skills). The rest of this page explains what
+prepares the data import. Ask it to show you a dry run and to wait for your approval before it imports anything. See [Migrate with Agent Skills](/migrate-with-agent-skills). The rest of this page explains what
 that migration does, so you can do it by hand or review the agent's changes.
 </Tip>
 
@@ -76,6 +77,8 @@ export const fitName = (name) => Array.from(name).slice(0, 100).join('');
 An ID that is already valid comes back unchanged, except `app_system`, which CometChat keeps for itself. Keep these functions exactly the same on every platform you port
 them to. A conversation's `uniqueName` can be changed, so the group ID comes from its `sid`, and the import keeps the
 `uniqueName` in the group's metadata. Where a name is cut, the import keeps the full name in `metadata.fullName`.
+Import each app one way only, with this page's code or with the coding agent's import script, so that a conversation
+can't end up in two groups.
 
 ## Before you start
 
@@ -485,17 +488,25 @@ for (const c of await service.conversations.list({ pageSize: 100 })) {
 }
 ```
 
-Twilio media files are not public. The message lists each file's `sid`, and the
-[Media Content Service](https://www.twilio.com/docs/conversations-classic/api/media-resource) gives a short-lived download link
-for it. Download each file while you export, store it somewhere you control, and import that URL.
-`storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent
-URL, which the imported message links to. CometChat's UI Kits and SDKs load it with a plain request that carries no
-credentials of yours, so storage that needs a signed request can't serve it to them, and anyone who has the URL can
-download the file: use URLs that can't be guessed (each file's Twilio `sid` is random) and share them only through
-the imported messages. Store each file under its `sid`, so running
-the import again replaces the file instead of adding a copy.
+Twilio media files are not public. The message lists each file's `sid`, and the [Media Content Service](https://www.twilio.com/docs/conversations-classic/api/media-resource) gives a short-lived download link for it
+only to a request made with your account's credentials. An imported message can only link to a file by its URL, and CometChat's UI Kits and
+SDKs load that URL with a plain request that carries no credentials of yours. So CometChat can't keep that protection for a
+copied file: anyone who has its URL can open it.
+
+That's why, by default, the import doesn't copy media files. It imports each message's text, leaves its files out and
+lists each one in `filesLeftOut` in the import report, with its conversation, message and media `sid`, so you can
+deliver them through your own app with your own access checks. Set `COPY_MEDIA` to `true` only if it's acceptable for
+anyone who has a file's URL to open it. The import then downloads each file while you export and stores it somewhere
+you control. `storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the
+file's permanent URL, which the imported message links to: use URLs that can't be guessed (each file's Twilio `sid` is
+random). Store each file under its `sid`, so running the import again replaces the file instead of adding a copy.
 
 ```js
+// false: media files are left out and listed. true: they're copied to your storage, where anyone who has a file's URL
+// can open it.
+const COPY_MEDIA = false;
+const filesLeftOut = []; // media files that weren't copied
+
 const MEDIA_API = 'https://mcs.us1.twilio.com/v1';
 const twilioAuth = `Basic ${Buffer.from(`${TWILIO_API_KEY}:${TWILIO_API_SECRET}`).toString('base64')}`;
 
@@ -517,7 +528,8 @@ async function copyTwilioMedia(media, serviceSid) {
 Each Twilio message becomes one or more CometChat messages:
 
 - The message's text becomes a text message. A message with no text, only media, has no text message.
-- Each media file becomes its own image, video, audio or file message, depending on its MIME type.
+- With `COPY_MEDIA` set to `true`, each media file becomes its own image, video, audio or file message, depending on its
+  MIME type. Otherwise the files are left out and listed in `filesLeftOut`.
 - A conversation with exactly two chat participants becomes a one-to-one conversation, and its messages go to the
   other user. It stays a group if its history has messages from another chat user (someone who left), so those
   messages aren't lost, or if the same two users have more than one such conversation, so their histories don't merge.
@@ -611,6 +623,10 @@ async function toCometChatMessages(m, c, direct) {
   const messages = [];
   if (m.body?.trim()) messages.push({ ...base, muid: m.sid, type: 'text', data: { text: m.body, metadata } });
   for (const [i, media] of (m.media ?? []).entries()) {
+    if (!COPY_MEDIA) {
+      filesLeftOut.push({ conversation: c.sid, message: m.sid, media: media.sid, filename: media.filename });
+      continue;
+    }
     const mimeType = (media.content_type || 'application/octet-stream').toLowerCase();
     const name = media.filename || media.sid;
     const attachment = {
@@ -902,7 +918,7 @@ for (const c of [...conversations.filter((c) => direct.has(c.sid)), ...groupConv
   let labelOnly = 0; // imported messages with no participant
   for (const m of recent) {
     const converted = await toCometChatMessages(m, c, isDirect);
-    if (!converted.length) nothingToImport.push({ conversation: c.sid, id: m.sid });
+    if (!converted.length && !m.media?.length) nothingToImport.push({ conversation: c.sid, id: m.sid });
     let imported = false;
     for (const message of converted) {
       if (!fits(message.data)) {
@@ -953,9 +969,10 @@ if (byAuthorLabel.length) console.log('Messages with no participant were importe
 if (nothingToImport.length) {
   console.log(`${nothingToImport.length} messages had no text or media to import`, nothingToImport);
 }
+if (filesLeftOut.length) console.log(`${filesLeftOut.length} media files were left out (COPY_MEDIA is false)`, filesLeftOut);
 // Everything left out, in one file: check it before you switch over (see Step 4).
 writeFileSync('import-report.json', JSON.stringify({ leftOut, nearCutoff, tooBig, trimmedMessages, withoutUser,
-  notImported, byAuthorLabel, nothingToImport, notRemoved }, null, 2));
+  notImported, byAuthorLabel, nothingToImport, filesLeftOut, notRemoved }, null, 2));
 if (notRemoved.length) {
   console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
   throw new Error('Some former members are still in their groups: run the import again to remove them');
@@ -1013,6 +1030,9 @@ Things to know about the import:
   the import lists the messages that lost some. Messages with 66,560 bytes of data or more are left out and listed.
   With advanced moderation on, CometChat also refuses text of 5,120 bytes or more, as its server measures it, so those
   messages are left out and listed too; set `ADVANCED_MODERATION` to `false` if your app doesn't use it.
+- **Media files are left out by default.** CometChat can't limit a copied file to a conversation's participants, so
+  the import lists media files in `filesLeftOut` instead of copying them. Set `COPY_MEDIA` to `true` to copy them to
+  your storage, where anyone who has a file's URL can open it.
 - **Closed conversations** are imported like open ones, as a group or a one-to-one conversation, and members can
   post in them. Leave a closed conversation out of the
   import if no one should post in it.
