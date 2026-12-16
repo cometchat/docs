@@ -286,6 +286,7 @@ const agoraMessages: CometChatMessagePlugin = {
   },
   getLastMessagePreview: (message) => (message.getType() === 'location' ? 'Location' : 'Message'),
 };
+const plugins = [agoraMessages]; // made once: a new list on every render would rebuild the UI Kit's registry
 
 // Call this before you render <App />. If it fails, show your own error screen: the chat needs a CometChat login.
 export async function startChat() {
@@ -328,7 +329,7 @@ export function App() {
   };
 
   return (
-    <CometChatProvider plugins={[agoraMessages]}>
+    <CometChatProvider plugins={plugins}>
       <div style={{ display: 'flex', height: '100vh' }}>
         <CometChatConversations onItemClick={open} activeConversation={active} />
         {(user || group) && (
@@ -688,12 +689,16 @@ async function listMessages() {
   if (Date.now() < end + 25 * HOUR) throw new Error('Wait until the last frozen hour has ended and had 24 hours to settle');
   await archiveHours(saved, end);
   const byId = new Map();
+  const late = new Set(); // messages sent after the freeze in its own hour (later hours aren't read)
   for (let hour = saved.first; hour <= end; hour += HOUR) {
     for (const m of parseHistoryJSON(readArchive(`agora-freeze-hours/${hour}.json`, 'utf8'), new Date(hour).toISOString())) {
       checkRecord(m, new Date(hour).toISOString());
       if (m.timestamp <= saved.freeze) byId.set(m.msg_id, m);
+      else late.add(m.msg_id);
     }
   }
+  // Sends should have stopped at the freeze (see Step 4). Anything sent later isn't imported: say how much was found.
+  if (late.size) console.log(`${late.size} messages were sent after the freeze, in its last hour, and aren't imported`);
   return [...byId.values()].sort((a, b) => a.timestamp - b.timestamp);
 }
 
@@ -764,11 +769,14 @@ exponents, negative numbers and integers above `Number.MAX_SAFE_INTEGER` before 
 rehearsal and check that it reads.
 
 Agora serves attachments from its own server, at `https://{host}/app-id/{app_id}/chatfiles/{file_uuid}`
-([message bodies](https://docs.agora.io/en/api-reference/api-ref/im/message-management#send-a-one-to-one-message)),
-with your app token and, for a file uploaded with restricted access, its `secret`. Download each attachment while you
-export, store it somewhere you control, and import that URL. `storeFile()` stands for your own storage upload, such as
-S3 or Google Cloud Storage. It returns the file's permanent URL; store each file under a fixed key, so running the
-import again replaces the file instead of adding a copy. A file Agora has deleted comes back as HTTP 404.
+([message bodies](https://docs.agora.io/en/api-reference/api-ref/im/message-management#send-a-one-to-one-message)), with
+your app token and, for a file uploaded with restricted access, its `secret`. The import downloads each attachment,
+stores it somewhere you control, and imports that URL. `storeFile()` stands for your own storage upload, such as S3 or
+Google Cloud Storage. It returns the file's permanent URL. The URL must not be one that anyone can work out from the
+key, because users can see the IDs the keys are made from: name the stored file after an HMAC of the key, made with a
+secret only your server has, so the name can't be guessed but stays the same when the import runs again. Store each file
+under a fixed key, so running the import again replaces the file instead of adding a copy. A file Agora has deleted
+comes back as HTTP 404.
 
 Files sent from the Agora SDK have a different link: `http://{host}/{org}/{app}/chatfiles/{file_uuid}`, where
 `{org}#{app}` is your App Key and the host is the one the SDK uploads to, such as `a41.easemob.com`. Open an
@@ -866,6 +874,24 @@ const muidOf = (conversationId, id, suffix = '') => {
 };
 
 const SYSTEM_UID = 'agora-system'; // owns groups whose owner is no longer a member
+
+// The users already in your CometChat app, deactivated ones included. Only the others are sent: once the app is full,
+// CometChat refuses every user import request with HTTP 402, even one whose users all exist, and every user in a
+// request counts toward the limit before CometChat checks whether it exists.
+// 1,000 users a page (the most CometChat allows), one request a second to stay under its rate limit. AI agents (role
+// @agentic) are listed only when you ask for that role, so they are listed separately.
+async function existingUids() {
+  const uids = new Set();
+  for (const role of ['', '&role=%40agentic']) {
+    for (let page = 1; ; page++) {
+      const users = await cometchat('GET', `/users?withDeactivated=true&perPage=1000&page=${page}${role}`);
+      await new Promise((resolve) => setTimeout(resolve, 1000)); // after every request, the last one too
+      if (!users.length) break;
+      for (const u of users) uids.add(u.uid);
+    }
+  }
+  return uids;
+}
 // A Map, not an object, so a body type such as "constructor" can't match a built-in property.
 const MEDIA_TYPES = new Map([['img', 'image'], ['video', 'video'], ['audio', 'audio'], ['file', 'file']]);
 // The custom message type for every other body: the UI Kit plugin in Step 1 lists these four.
@@ -1035,9 +1061,11 @@ async function assertGroupsAreOurs(made, key, requireAll = false) {
 // other group, including a public group that needs approval to join, becomes a private group: only members can read it.
 const typeOf = (g) => (g.public === true && g.membersonly === false ? 'public' : 'private');
 
-// The owner keeps the group while still a member; otherwise the system user owns it. The owner gets admin rights in
+// The owner keeps the group while still a member and active; otherwise the system user owns it (the import deactivates
+// users who are banned or deleted in Agora, which removes them from their groups). The owner gets admin rights in
 // CometChat, so no one else is made the owner.
-const ownerOf = (g) => (g.members.includes(g.owner) ? toCometChatId(g.owner) : SYSTEM_UID);
+const ownerOf = (g) => (g.members.includes(g.owner) && !inactive.has(toCometChatId(g.owner))
+  ? toCometChatId(g.owner) : SYSTEM_UID);
 
 // One-to-one messages are grouped by the pair of users, group messages by group.
 const conversationOf = (m) => (m.chat_type === 'chat' ? [m.from, m.to].sort().join(' ') : `${m.chat_type}:${m.to}`);
@@ -1132,7 +1160,13 @@ for (const u of users.values()) {
     createdAt: u.created ? Math.floor(u.created / 1000) : undefined,
   });
 }
-await importAll('users', userEntries, (u) => u.uid);
+const existing = await existingUids();
+await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) => u.uid);
+
+// Deactivated at the end. Deactivating a user removes them from the groups they're members of (a ban stays), so their
+// bans are imported but their memberships aren't: a repeated run would add those back.
+const inactive = new Set([...users.values()].filter((u) => u.activated === false || u.deleted)
+  .map((u) => toCometChatId(u.username)));
 
 const groupEntries = [];
 for (const g of groups) {
@@ -1153,9 +1187,6 @@ await importAll('groups', groupEntries, (g) => g.guid);
 // A concurrent create can return ERR_GUID_ALREADY_EXISTS after the first check. Verify the stored groups before dependent writes.
 await assertGroupsAreOurs(expectedGroups, 'agoraGroupId', true);
 
-// Deactivated at the end. Deactivating a user removes them from the groups they're members of (a ban stays), so their
-// bans are imported but their memberships aren't: a repeated run would add those back.
-const inactive = new Set([...users.values()].filter((u) => u.activated === false || u.deleted).map((u) => toCometChatId(u.username)));
 
 for (const g of groups) {
   const guid = toCometChatId(g.id);
@@ -1288,10 +1319,10 @@ Things to know about the import:
   counts the messages it left out for this, per conversation and in total. CometChat counts the months in UTC, and the
   limit moves while a request is on its way, so it leaves out messages within an hour of the limit too, to be safe, and
   says how many. This matters only if Agora extended your export window past 6 months: by default it's 3 days.
-- **Roles.** The group owner stays the owner while still a member, and gets admin rights in CometChat; otherwise the
-  system user `agora-system` owns the group. Agora group admins become CometChat admins. A CometChat admin can also
-  change other members' scope; if that's more than your admins should do, use `'moderator'` instead. Users on a group's
-  blocklist become banned members.
+- **Roles.** The group owner stays the owner while still a member and not banned or deleted in Agora, and gets admin
+  rights in CometChat; otherwise the system user `agora-system` owns the group. Agora group admins become CometChat
+  admins. A CometChat admin can also change other members' scope; if that's more than your admins should do, use
+  `'moderator'` instead. Users on a group's blocklist become banned members.
 - **Muted members can post.** In Agora a muted member can't send messages in the group
   ([mute list](https://docs.agora.io/en/api-reference/api-ref/im/chat-group-management/manage-group-mutelist)).
   CometChat has no per-member mute, so they're imported as ordinary members, and the import lists them with the time
@@ -1338,10 +1369,18 @@ Things to know about the import:
 ## Step 4: Switch over
 
 Rehearse the import in a separate CometChat app. At cutover, stop source sends and edits and immediately run
-`node migrate.mjs --archive-freeze` in a private production folder separate from the rehearsal. It saves the completed, oldest hours inside
-the verified export window in `agora-freeze-hours/` before they expire. Keep that directory and its progress file
-`agora-freeze.json` together in private storage. Both phases resume from the first unfinished hour using the original
-freeze time. If an unfinished hour has expired, recover it from your independent archive and reconcile the gap before importing. Copy any files close to your attachment retention limit to private storage before the wait as well.
+`node migrate.mjs --archive-freeze` in a private production folder separate from the rehearsal. It saves the completed,
+oldest hours inside the verified export window in `agora-freeze-hours/` before they expire. Keep that directory and its
+progress file `agora-freeze.json` together in private storage. Both phases resume from the first unfinished hour using
+the original freeze time. `--final` leaves out anything sent after the freeze. It reads nothing after the hour the
+freeze is in, and logs how many messages in that hour were sent after it. Copy any files close to your attachment
+retention limit to private storage before the wait as well.
+
+If an hour expires before it's saved, the run stops with an error naming it. That hour is `nextHour` in
+`agora-freeze.json`, its start in milliseconds since 1970 (UTC). If you have its messages from elsewhere, save them as
+`agora-freeze-hours/<nextHour>.json`: a JSON array of message records in Agora's history file format (`msg_id`,
+`timestamp`, `from`, `to`, `chat_type`, `payload`). To leave the hour out knowingly, save `[]`. Then add 3600000 (one
+hour) to `nextHour` in `agora-freeze.json` and run the same command again.
 Once the final frozen hour has **ended and had another 24 hours to settle**, run `node migrate.mjs --final` from
 the same folder. It refuses to start sooner.
 
@@ -1351,7 +1390,7 @@ chat: Agora writes each hour's history file only after the hour ends and can tak
 `--final` can start only about 25 hours after the freeze, and the import takes time on top of that. `--final` also has
 a deadline: it reads the last day before the freeze from Agora, and those hours expire once they leave the export
 window. With the default 3-day window, run it within about 46 hours of the freeze (about `AGORA_HISTORY_DAYS` × 24 − 26
-hours in general). If an hour has expired, recover it from your independent archive. If your app can't stop chat for
+hours in general). If an hour has expired, supply it or leave it out as described above. If your app can't stop chat for
 that long, keep both systems in sync instead, as described below.
 </Warning>
 

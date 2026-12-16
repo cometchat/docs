@@ -55,7 +55,9 @@ Tencent ID always becomes the same CometChat ID:
 ```js title="chat-ids.js"
 export function toCometChatId(id) {
   const raw = String(id);
-  let out = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  // Only A-Z is lowercased. a-z, 0-9, `_` and `-` stay; any other character becomes `_`, one per UTF-16 code unit
+  // (so `😀` gives `__`). Port it exactly that way, so every platform makes the same IDs.
+  let out = raw.replace(/[A-Z]/g, (c) => c.toLowerCase()).replace(/[^a-z0-9_-]/g, '_');
   // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
   // app_system is CometChat's own user.
   // PHP compares numeric UIDs by value for personal blocks. Keep only short canonical positive integers numeric.
@@ -291,6 +293,7 @@ const tencentMessages: CometChatMessagePlugin = {
   },
   getLastMessagePreview: (message) => (message.getType() === 'location' ? 'Location' : 'Message'),
 };
+const plugins = [tencentMessages]; // made once: a new list on every render would rebuild the UI Kit's registry
 
 // Call this before you render <App />. If it fails, show your own error screen: the chat needs a CometChat login.
 export async function startChat() {
@@ -333,7 +336,7 @@ export function App() {
   };
 
   return (
-    <CometChatProvider plugins={[tencentMessages]}>
+    <CometChatProvider plugins={plugins}>
       <div style={{ display: 'flex', height: '100vh' }}>
         <CometChatConversations onItemClick={open} activeConversation={active} />
         {(user || group) && (
@@ -853,6 +856,24 @@ const muidOf = (kind, conversationId, id, suffix) => {
 };
 
 const SYSTEM_UID = 'tencent-system'; // owns restricted-history groups and groups without a current owner
+
+// The users already in your CometChat app, deactivated ones included. Only the others are sent: once the app is full,
+// CometChat refuses every user import request with HTTP 402, even one whose users all exist, and every user in a
+// request counts toward the limit before CometChat checks whether it exists.
+// 1,000 users a page (the most CometChat allows), one request a second to stay under its rate limit. AI agents (role
+// @agentic) are listed only when you ask for that role, so they are listed separately.
+async function existingUids() {
+  const uids = new Set();
+  for (const role of ['', '&role=%40agentic']) {
+    for (let page = 1; ; page++) {
+      const users = await cometchat('GET', `/users?withDeactivated=true&perPage=1000&page=${page}${role}`);
+      await new Promise((resolve) => setTimeout(resolve, 1000)); // after every request, the last one too
+      if (!users.length) break;
+      for (const u of users) uids.add(u.uid);
+    }
+  }
+  return uids;
+}
 // A Map, not an object, so an element type such as "constructor" can't match a built-in property.
 const CUSTOM_TYPES = new Map([['TIMLocationElem', 'location'], ['TIMFaceElem', 'tencent-face'], ['TIMCustomElem', 'tencent-custom'], ['TIMRelayElem', 'tencent-relay']]);
 const DATA_LIMIT = 66560; // CometChat refuses message data of this many bytes or more, as its server measures them
@@ -1171,7 +1192,7 @@ async function removeFormerMembers(guid, keep, senders) {
 }
 
 // Configure each type from your Tencent console before importing. These example values hide pre-join history
-// in Work, Public and Community groups and allow it in Meeting groups.
+// in Work and Public groups and allow it in Meeting groups. Communities are set one by one in COMMUNITY_HISTORY.
 const HISTORY_BEFORE_JOIN = new Map([['Private', false], ['Public', false], ['ChatRoom', true]]);
 // A one-to-one message only one of the two users still has (see One-sided messages below): false leaves it out, so a
 // user who deleted it doesn't see it again; true imports it for both users. Either way, the import lists them.
@@ -1241,7 +1262,12 @@ for (const m of exported.sort((a, b) => a.time - b.time || a.seq - b.seq)) {
 // Every member and sender needs a user, including users deleted from Tencent.
 const userIds = new Set(knownIds);
 for (const m of exported) for (const id of m.kind === 'c2c' ? [m.from, m.to] : [m.from]) userIds.add(id);
-const users = await listUsers([...userIds]);
+// A user Tencent doesn't have (40003) is imported, then deactivated, only if they're in a group or a conversation, so
+// their messages keep their sender. One who is in none of the exported data (only in yourUserIds()) isn't imported:
+// the token route creates them when they first open the chat.
+const inTencentData = new Set([...groups.flatMap((g) => g.members),
+  ...exported.flatMap((m) => (m.kind === 'c2c' ? [m.from, m.to] : [m.from]))]);
+const users = (await listUsers([...userIds])).filter((u) => !u.deleted || inTencentData.has(u.id));
 for (const u of users) u.blocked = u.deleted ? [] : await listBlocked(u.id);
 assertNoClashes([...userIds], [SYSTEM_UID]);
 assertNoClashes(groups.map((g) => g.GroupId));
@@ -1268,7 +1294,8 @@ for (const u of users) {
   userEntries.push({ uid: toCometChatId(u.id), name: fitName(name), createdAt: firstJoin.get(u.id),
     metadata: fitMetadata({}, { tencentUserId: u.id, fullName: fitName(name) !== name ? name : undefined }), avatar: u.avatar || undefined });
 }
-await importAll('users', userEntries, (u) => u.uid);
+const existing = await existingUids();
+await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) => u.uid);
 
 const groupEntries = groups.map((g) => {
   const name = g.Name || g.GroupId;
@@ -1504,10 +1531,11 @@ Things to know about the import:
   isn't one-sided: the other user's copy of it is imported.
 - **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
   once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
-  Deleted Tencent users count too, because their old messages need a sender, and deactivating users in CometChat
-  doesn't free room. They're deactivated at the end of a run
-  that has nothing left to retry, and they aren't added to groups as members, because deactivating a user removes
-  them from their groups.
+  Deleted Tencent users in a group or a conversation count too, because their old messages need a sender, and
+  deactivating users in CometChat doesn't free room. Those users are deactivated at the end of a run that has nothing
+  left to retry, and they aren't added to groups as members, because deactivating a user removes them from their
+  groups. A user in `yourUserIds()` whom Tencent doesn't have, and who is in none of the exported data (no group, no
+  message Tencent still keeps), isn't imported: the token route creates them when they first open the chat.
 - **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
   CometChat support to turn it on.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default; CometChat can
@@ -1521,7 +1549,10 @@ Things to know about the import:
   Reconcile its ownership and member join times or use a fresh destination before retrying. The system user also owns
   groups with a missing owner. Other current owners keep ownership. Tencent group admins become
   CometChat admins, who can also change other members' scopes. Use `'moderator'` for Tencent admins if they should
-  have fewer permissions. The import does not preserve mutes.
+  have fewer permissions. The import does not preserve mutes. To give a group with restricted history back to its
+  Tencent owner, change its `owner` with [Update group](/rest-api/groups/update) after the final import, not before:
+  the import checks that `tencent-system` owns these groups, and stops when one has another owner. The new owner must
+  be a member, and `tencent-system` stays in the group as an admin.
 - **History before joining.** Members keep the time they joined (`JoinTime`), and each user is created as of their
   first join, because CometChat refuses a member who joined before the user existed. Verify the setting for every
   non-Community group type in your Tencent console and set `HISTORY_BEFORE_JOIN` accordingly. For each Community,
@@ -1544,7 +1575,8 @@ Things to know about the import:
   larger group. The total includes the system user wherever it owns the group.
 - **Personal blocklists** are copied: each user blocks the same users in CometChat, with the
   [Block users](/rest-api/blocked-users/block-user) API, after the messages are imported. A blocked user who isn't
-  imported (not in `yourUserIds()`, a group or a conversation) is listed instead.
+  imported is listed instead: one in no group and no conversation who isn't in `yourUserIds()` or whom Tencent doesn't
+  have.
 - **Public groups.** Only a group that anyone can join without approval (`ApplyJoinOption` `FreeAccess`) becomes a
   public CometChat group. A group that needs approval becomes private: CometChat has no join requests, so add new
   members yourself, or with the [Add members](/rest-api/group-members/add-members) API from your own approval flow.
