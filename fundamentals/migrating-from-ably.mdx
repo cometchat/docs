@@ -47,7 +47,9 @@ the server and in the import, so the same Ably ID always becomes the same CometC
 ```js title="chat-ids.js"
 export function toCometChatId(id) {
   const raw = String(id);
-  let out = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  // Only A-Z is lowercased. a-z, 0-9, `_` and `-` stay; any other character becomes `_`, one per UTF-16 code unit
+  // (so `😀` gives `__`). Port it exactly that way, so every platform makes the same IDs.
+  let out = raw.replace(/[A-Z]/g, (c) => c.toLowerCase()).replace(/[^a-z0-9_-]/g, '_');
   // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
   // app_system is CometChat's own user, so it is treated as changed.
   if (out !== raw || out.length > 100 || out === 'app_system') {
@@ -302,6 +304,8 @@ import {
 } from '@cometchat/chat-uikit-react';
 import { AblyMetadataPlugin } from './AblyMetadataPlugin';
 
+const plugins = [AblyMetadataPlugin]; // made once: a new list on every render would rebuild the UI Kit's registry
+
 export function ChatScreen() {
   const [user, setUser] = useState<User>();
   const [group, setGroup] = useState<Group>();
@@ -311,7 +315,7 @@ export function ChatScreen() {
     else { setGroup(withWhom as Group); setUser(undefined); }
   };
   return (
-    <CometChatProvider plugins={[AblyMetadataPlugin]}>
+    <CometChatProvider plugins={plugins}>
       <div style={{ display: 'flex', height: '600px' }}>
         <div style={{ width: 360 }}>
           <CometChatConversations onItemClick={open} />
@@ -335,9 +339,9 @@ export function ChatScreen() {
 The Ably `App` showed the rooms you passed in `initialRoomNames`. The conversation list shows the user's conversations
 that have messages; for rooms without messages yet, see the group list below. Keep your routes. A route like
 `/rooms/:name` can stay as it is: convert the room name with `toCometChatId()` and existing links keep working. A room
-made for two people has no group, so keep the list of those rooms from the import on your server and open the
-conversation with the other member instead. Remove the Ably stylesheet and apply your colours and fonts with the UI
-Kit's [theming](/ui-kit/react/theming).
+made for two people has no group, so keep the list of those rooms that the import writes to `direct-rooms.json` on your
+server, and open the conversation with the other member instead. Remove the Ably stylesheet and apply your colours and
+fonts with the UI Kit's [theming](/ui-kit/react/theming).
 
 The Ably room list could show rooms the user belongs to that have no messages yet. `CometChatConversations` lists a
 conversation only once it has a message, so a group with imported members and no messages isn't there until someone
@@ -355,6 +359,30 @@ export function RoomList({ onOpen }: { onOpen: (group: CometChat.Group) => void 
   return <CometChatGroups groupsRequestBuilder={joinedGroups} onItemClick={onOpen} />;
 }
 ```
+
+In Ably, anyone your app let attach to a public room could read it. In CometChat, only a group's members can read its
+messages, in a public group too. The import makes only the room's `members`, and the senders of the messages it
+imports, members. For a public room with no member list, it makes everyone in the fetched history a member, including
+users whose only record there is a deletion. Before you open a public room for a user who isn't a member, join it for
+them:
+
+```ts
+// Opens a public room by its Ably name, joining it first if this user isn't a member yet.
+async function openPublicRoom(name: string) {
+  const group = await CometChat.getGroup(toCometChatId(name));
+  return group.getHasJoined() ? group : CometChat.joinGroup(group.getGuid(), CometChat.GROUP_TYPE.PUBLIC, '');
+}
+```
+
+A user who joins also sees the room's imported history: CometChat shows a group's earlier messages to new members by
+default. If your Ably tokens let some users attach to a room without the `history` capability, deny
+`listMessages.historyBeforeJoin` for that group's participants before you let them join (see
+[Hide group messages sent before a member joined](/rest-api/rbac-overview#hide-group-messages-sent-before-a-member-joined)).
+The setting covers every participant of that group, so members whose Ably tokens did allow `history` also stop seeing
+messages sent before they joined. Decide whether that suits the room before cutover.
+
+To let users find public rooms they haven't joined, list them with a `GroupsRequestBuilder` without `joinedOnly(true)`.
+Or put everyone who should see a public room in its `members`, and the import makes them all members.
 
 A message that had only metadata becomes a CometChat custom message of type `ably` (see
 [Convert messages](#convert-messages)). The UI Kit shows only the message types it has a
@@ -458,7 +486,8 @@ For a room your app uses for two people, use the other user's ID:
 `new CometChat.MessagesRequestBuilder().setUID(otherUid)`, and in the listener show a message whose receiver type is
 `CometChat.RECEIVER_TYPE.USER` and that is from the other user, or to them (a message this user sent from another
 device): `message.getSender().getUid() === otherUid || message.getReceiverId() === otherUid`. Those conversations
-have no group, so open the conversation with the other member instead. Keep the list of them from the import on your server if your app links to rooms by name.
+have no group, so open the conversation with the other member instead. Keep the list of them that the import writes to
+`direct-rooms.json` on your server if your app links to rooms by name.
 
 The two SDKs behave differently in a few places:
 
@@ -577,6 +606,24 @@ Each Ably message becomes one CometChat message:
 
 ```js
 const SYSTEM_UID = 'ably-system'; // owns the groups: Ably doesn't record who created a room
+
+// The users already in your CometChat app, deactivated ones included. Only the others are sent: once the app is full,
+// CometChat refuses every user import request with HTTP 402, even one whose users all exist, and every user in a
+// request counts toward the limit before CometChat checks whether it exists.
+// 1,000 users a page (the most CometChat allows), one request a second to stay under its rate limit. AI agents (role
+// @agentic) are listed only when you ask for that role, so they are listed separately.
+async function existingUids() {
+  const uids = new Set();
+  for (const role of ['', '&role=%40agentic']) {
+    for (let page = 1; ; page++) {
+      const users = await cometchat('GET', `/users?withDeactivated=true&perPage=1000&page=${page}${role}`);
+      await new Promise((resolve) => setTimeout(resolve, 1000)); // after every request, the last one too
+      if (!users.length) break;
+      for (const u of users) uids.add(u.uid);
+    }
+  }
+  return uids;
+}
 
 // The rooms that become one-to-one conversations. Needs each room's members and messages.
 function findDirectRooms(rooms) {
@@ -725,6 +772,9 @@ for (const r of rooms) {
   for (const id of [...r.members, ...r.posters]) if (!users.has(id)) users.set(id, { id });
 }
 const direct = findDirectRooms(rooms);
+// The rooms that become one-to-one conversations, with their two users: keep this file for your room links.
+writeFileSync('direct-rooms.json', JSON.stringify(rooms.filter((r) => direct.has(r.name))
+  .map((r) => ({ room: r.name, uids: r.members.map(toCometChatId) })), null, 2));
 const groupRooms = rooms.filter((r) => !direct.has(r.name));
 assertNoClashes([...users.keys()], [SYSTEM_UID]);
 assertNoClashes(groupRooms.map((r) => r.name));
@@ -737,11 +787,12 @@ for (const [uid, ablyClientId] of [[SYSTEM_UID, '(system user)'], ...[...users.k
   if (owner !== ablyClientId) throw new Error(`${uid} already belongs to Ably client ID "${owner}"`);
 }
 
+const existing = await existingUids();
 await importAll('users', [{ uid: SYSTEM_UID, name: 'System' }, ...[...users.values()].map((u) => ({
   uid: toCometChatId(u.id),
   ...named(u.name || u.id, { ablyClientId: u.id }),
   avatar: u.avatar || undefined,
-}))], (u) => u.uid);
+}))].filter((u) => !existing.has(u.uid)), (u) => u.uid);
 
 await importAll('groups', groupRooms.map((r) => ({
   guid: toCometChatId(r.name),
