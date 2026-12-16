@@ -64,7 +64,9 @@ groups:
 ```js title="chat-ids.js"
 export function toCometChatId(id) {
   const raw = String(id);
-  let out = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  // Only A-Z is lowercased. a-z, 0-9, `_` and `-` stay; any other character becomes `_`, one per UTF-16 code unit
+  // (so `😀` gives `__`). Port it exactly that way, so every platform makes the same IDs.
+  let out = raw.replace(/[A-Z]/g, (c) => c.toLowerCase()).replace(/[^a-z0-9_-]/g, '_');
   // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
   // app_system is CometChat's own user, so it is treated as changed.
   if (out !== raw || out.length > 100 || out === 'app_system') {
@@ -378,6 +380,8 @@ import {
 } from '@cometchat/chat-uikit-react';
 import { StreamAttachmentsPlugin } from './StreamAttachmentsPlugin';
 
+const plugins = [StreamAttachmentsPlugin]; // made once: a new list on every render would rebuild the UI Kit's registry
+
 export function ChatScreen() {
   const [user, setUser] = useState<User>();
   const [group, setGroup] = useState<Group>();
@@ -389,7 +393,7 @@ export function ChatScreen() {
     setThread(undefined);
   };
   return (
-    <CometChatProvider plugins={[StreamAttachmentsPlugin]}>
+    <CometChatProvider plugins={plugins}>
       <div style={{ display: 'flex', height: '600px' }}>
         <div style={{ width: 360 }}>
           <CometChatConversations onItemClick={open} />
@@ -419,8 +423,9 @@ export function ChatScreen() {
 
 Keep your routes. A route like `/chat/:cid` can stay as it is: convert the full `cid` with `toCometChatId()` and
 existing links keep working after the import. A channel made from two members has no group, so keep the list of those
-channels from the import on your server and open the conversation with the other member instead. Remove Stream's
-stylesheet and apply your colours and fonts with the UI Kit's [theming](/ui-kit/react/theming).
+channels that the import writes to `direct-channels.json` on your server, and open the conversation with the other
+member instead. Remove Stream's stylesheet and apply your colours and fonts with the UI Kit's
+[theming](/ui-kit/react/theming).
 
 Stream's channel list could show channels the user belongs to that have no messages yet. `CometChatConversations` lists a
 conversation only once it has a message, so a group with imported members and no messages isn't there until someone
@@ -571,7 +576,8 @@ For a one-to-one conversation (a channel made from two members), use the other u
 `new CometChat.TextMessage(otherUid, text, CometChat.RECEIVER_TYPE.USER)` and
 `new CometChat.MessagesRequestBuilder().setUID(otherUid)`, and in the listener show a message whose receiver type is
 `CometChat.RECEIVER_TYPE.USER` and whose sender (`message.getSender().getUid()`) is the other user. Those channels have
-no group, so open the conversation with the other member instead. Keep the list of them from the import on your server if your app links to channels by `cid`.
+no group, so open the conversation with the other member instead. Keep the list of them that the import writes to
+`direct-channels.json` on your server if your app links to channels by `cid`.
 
 The two SDKs behave differently in a few places:
 
@@ -749,7 +755,10 @@ Files uploaded to Stream are served from signed links on `stream-io-cdn.com` tha
 [expire after 14 days](https://getstream.io/chat/docs/node/file-uploads/), and that includes user avatars and channel
 images. Download each of those files while you export, store it somewhere you control, and import that URL.
 `storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent
-URL; store each file under a fixed key, so running the import again replaces the file instead of adding a copy.
+URL. The URL must not be one that anyone can work out from the key, because users can see the IDs the keys are made
+from: name the stored file after an HMAC of the key, made with a secret only your server has, so the name can't be
+guessed but stays the same when the import runs again. Store each file under a fixed key, so running the import again
+replaces the file instead of adding a copy.
 
 ```js
 // Copies a file from Stream's CDN to your storage. A URL somewhere else is kept as it is.
@@ -1006,11 +1015,29 @@ async function assertGroupsAreOurs(made, key) {
   }
 }
 
-// The creator owns the group if still a member, otherwise the system user. The owner gets admin rights in CometChat,
-// so an ordinary member never becomes the owner.
+// The users already in your CometChat app, deactivated ones included. Only the others are sent: once the app is full,
+// CometChat refuses every user import request with HTTP 402, even one whose users all exist, and every user in a
+// request counts toward the limit before CometChat checks whether it exists.
+// 1,000 users a page (the most CometChat allows), one request a second to stay under its rate limit. AI agents (role
+// @agentic) are listed only when you ask for that role, so they are listed separately.
+async function existingUids() {
+  const uids = new Set();
+  for (const role of ['', '&role=%40agentic']) {
+    for (let page = 1; ; page++) {
+      const users = await cometchat('GET', `/users?withDeactivated=true&perPage=1000&page=${page}${role}`);
+      await new Promise((resolve) => setTimeout(resolve, 1000)); // after every request, the last one too
+      if (!users.length) break;
+      for (const u of users) uids.add(u.uid);
+    }
+  }
+  return uids;
+}
+
+// The creator owns the group if still a member and not deactivated or deleted, otherwise the system user. The owner
+// gets admin rights in CometChat, so an ordinary member never becomes the owner. Call it once `inactive` is set.
 function ownerOf(c) {
   const creator = c.members.find((m) => m.user_id === c.created_by?.id && isJoined(m));
-  return creator ? toCometChatId(creator.user_id) : SYSTEM_UID;
+  return creator && !inactive.has(toCometChatId(creator.user_id)) ? toCometChatId(creator.user_id) : SYSTEM_UID;
 }
 
 const streamUsers = await listUsers();
@@ -1027,6 +1054,9 @@ for (const c of channels) {
   for (const m of c.messages) if (m.user && m.type !== 'system' && !users.has(m.user.id)) users.set(m.user.id, m.user);
 }
 const direct = findDirectChannels(channels);
+// The channels that become one-to-one conversations, with their two users: keep this file for your channel links.
+writeFileSync('direct-channels.json', JSON.stringify(channels.filter((c) => direct.has(c.cid))
+  .map((c) => ({ cid: c.cid, uids: c.members.map((m) => toCometChatId(m.user_id)) })), null, 2));
 const groupChannels = channels.filter((c) => !direct.has(c.cid));
 assertNoClashes([...users.keys()], [SYSTEM_UID]);
 assertNoClashes(groupChannels.map((c) => c.cid));
@@ -1045,7 +1075,12 @@ for (const u of users.values()) {
   const avatar = await keepFile(u.image, `avatars/${uid}`, 'avatar');
   userEntries.push({ uid, ...named(u.name || u.id, { streamUserId: u.id }, u.custom), avatar: avatar.url });
 }
-await importAll('users', userEntries, (u) => u.uid);
+const existing = await existingUids();
+await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) => u.uid);
+
+// Deactivated at the end. Deactivating a user removes them from the groups they're members of (a ban stays), so their
+// bans are imported but their memberships aren't: a repeated run would add those back. They don't own groups either.
+const inactive = new Set([...users.values()].filter((u) => u.deactivated_at || u.deleted_at).map((u) => toCometChatId(u.id)));
 
 const groupEntries = [];
 for (const c of groupChannels) {
@@ -1060,10 +1095,6 @@ for (const c of groupChannels) {
   });
 }
 await importAll('groups', groupEntries, (g) => g.guid);
-
-// Deactivated at the end. Deactivating a user removes them from the groups they're members of (a ban stays), so their
-// bans are imported but their memberships aren't: a repeated run would add those back.
-const inactive = new Set([...users.values()].filter((u) => u.deactivated_at || u.deleted_at).map((u) => toCometChatId(u.id)));
 
 const temporaryBans = []; // CometChat bans don't expire: lift these yourself when they end
 for (const c of groupChannels) {
@@ -1236,16 +1267,20 @@ Things to know about the import:
   Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
   `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
 - **Roles.** Channel moderators become group moderators and everyone else a participant. The group's owner gets admin
-  rights in CometChat, so the channel's creator owns the group only while still a member; otherwise the system user
-  `stream-system` owns it. If you use custom channel roles, map them to the `admin`, `moderator` or `participant` scope. Users banned from the whole app aren't banned
-  from each group by this import; deactivate them, or ban them in each group.
+  rights in CometChat, so the channel's creator owns the group only while still a member and not deactivated or deleted
+  on Stream; otherwise the system user `stream-system` owns it. If you use custom channel roles, map them to the
+  `admin`, `moderator` or `participant` scope. Users banned from the whole app aren't banned from each group by this
+  import; deactivate them, or ban them in each group.
 - **Threads, reactions, polls and pinned messages** have no import fields, and a message's read state can only be
   imported as one `deliveredAt` and one `readAt` time, not per member, so the sample leaves it out. Replies come in as ordinary
   messages, with the Stream parent message ID in `metadata.parentMessageId`. See
   [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
-- **Public groups.** Every channel becomes a private group, which only its members can read. A `livestream` channel
-  lets anyone read and join it with Stream's default permissions, but your app may have changed that. Add a channel
-  type to `PUBLIC_CHANNEL_TYPES` only if anyone may read and join its channels; they become public groups.
+- **Public groups.** Every channel becomes a private group, which only its members can read. A `livestream` channel lets
+  anyone read and join it with Stream's default permissions, but your app may have changed that. Add a channel type to
+  `PUBLIC_CHANNEL_TYPES` only if anyone may read and join its channels; they become public groups. Only a group's
+  members can read its messages, in a public group too. A user who isn't a member yet has to join first, with
+  `CometChat.joinGroup(guid, CometChat.GROUP_TYPE.PUBLIC, '')` (a group's `getHasJoined()` says whether they are a
+  member).
 - **Long names and large metadata.** CometChat names are up to 100 characters. A longer user or channel name is cut,
   and the full name is kept in `metadata.fullName`. Custom fields are kept in `metadata.streamCustom`, so they never
   overwrite the import's own fields. CometChat refuses metadata of 5,120 bytes or more, so if it doesn't fit, the
