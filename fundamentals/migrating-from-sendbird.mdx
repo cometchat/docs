@@ -17,8 +17,11 @@ steps apply on every platform.
 
 <Tip>
 **Let your coding agent do it.** With [CometChat Agent Skills](/agent-skills) installed, open your project and say
-*"Migrate my app to CometChat."* The agent detects Sendbird, replaces it in your code, checks the build and prepares the data import. Ask it to show you a dry run and to wait for your approval before it imports anything. See [Migrate with Agent Skills](/migrate-with-agent-skills). The rest of this page explains what that
-migration does, so you can do it by hand or review the agent's changes.
+*"Migrate my app to CometChat."* The agent detects Sendbird, replaces it in your code, checks the build and prepares the
+data import. Ask it to show you a dry run and to wait for your approval before it imports anything. See [Migrate with
+Agent Skills](/migrate-with-agent-skills). The agent's import doesn't make every choice this page makes (for example,
+which user fields it copies, which group IDs and owners it uses, and how it handles files), so check its dry run against
+the sections below before you approve it. The rest of this page shows how to do the migration by hand.
 </Tip>
 
 ## How Sendbird maps to CometChat
@@ -104,7 +107,9 @@ app.post('/chat-token', requireSession, async (req, res) => {
   // CometChat returns the token it made earlier for this user without a device ID, or makes one if there's none.
   if (req.query.loggedInAs === uid) return res.json({ uid });
   try {
-    await cometchat('POST', '/users', { uid, name: req.user.name, metadata: { sendbirdUserId: req.user.id } });
+    await cometchat('POST', '/users', {
+      uid, name: req.user.name || req.user.id, metadata: { sendbirdUserId: req.user.id },
+    });
   } catch (err) {
     if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
   }
@@ -166,6 +171,9 @@ CometChatUIKit.init(settings)
       await CometChatUIKit.loginWithAuthToken(authToken);
     }
     createRoot(document.getElementById('root')!).render(<App />);
+  })
+  .catch((err) => {
+    console.error('Chat could not start', err); // show your own error screen: the chat needs a CometChat login
   });
 ```
 
@@ -443,15 +451,16 @@ protection for a copied file: anyone who has its URL can open it.
 
 That's why, by default, the import doesn't copy files stored on Sendbird. It leaves them out and lists each one in
 `filesLeftOut`, with its channel and message ID, so you can deliver them through your own app with your own access
-checks. A file message whose files are all left out isn't imported. Set `COPY_SENDBIRD_FILES` to `true` only if it's
-acceptable for anyone who has a file's URL to open it. The import then downloads each file stored on Sendbird while
-you export and stores it somewhere you control, so your history doesn't depend on your Sendbird account.
-Choose before your first import: a message that's already imported isn't imported again, so turning it on later adds
-only the file messages that were left out completely.
-`storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent
-URL: use URLs that can't be guessed. Store each file under a fixed key, and when that key is already there, return its
-URL without uploading again (with a conditional write, for example), so running the import again doesn't add another
-copy. A file message can also link to a file stored elsewhere: that link is imported as it is.
+checks. A file message whose files are all left out isn't imported. Profile pictures and channel cover images stored on
+Sendbird are handled the same way: left out and listed by default, so those users and groups start with none. Set
+`COPY_SENDBIRD_FILES` to `true` only if it's acceptable for anyone who has a file's URL to open it. The import then
+downloads each file stored on Sendbird while you export and stores it somewhere you control, so your history doesn't
+depend on your Sendbird account. Choose before your first import: a message that's already imported isn't imported
+again, so turning it on later adds only the file messages that were left out completely. `storeFile()` stands for your
+own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent URL: use URLs that can't be
+guessed. Store each file under a fixed key, and when that key is already there, return its URL without uploading again
+(with a conditional write, for example), so running the import again doesn't add another copy. A file message can also
+link to a file stored elsewhere: that link is imported as it is.
 
 ```js
 // false: files stored on Sendbird are left out and listed. true: they're copied to your storage, where anyone who
@@ -475,6 +484,20 @@ async function keepFile(url, key, name) {
   const buffer = Buffer.from(await res.arrayBuffer());
   const mimeType = res.headers.get('content-type')?.split(';')[0] || 'application/octet-stream';
   return { url: await storeFile(key, name, mimeType, buffer), mimeType, size: buffer.length };
+}
+
+// A profile picture or cover image: one stored on Sendbird is handled like a file in a message (left out and listed,
+// or copied). A link to anywhere else is kept as it is, if it's an http or https URL.
+async function imageOf(url, key, owner) {
+  let parsed;
+  try { parsed = new URL(url); } catch { return undefined; }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+  if (!isSendbirdFile(url)) return url;
+  if (!COPY_SENDBIRD_FILES) {
+    filesLeftOut.push({ ...owner, file: 'image' });
+    return undefined;
+  }
+  return (await keepFile(url, key, 'image')).url;
 }
 ```
 
@@ -658,10 +681,6 @@ failed, so you can fix them and run the import again safely. Copy it from
 along with the `cometchat()` helper from [Replace the session-token endpoint](#replace-the-session-token-endpoint).
 
 Use a separate working folder for each source and destination app. Run one importer at a time in that folder.
-If an older `not-removed.json` contains pending removals, back it up and verify the original provider, CometChat App ID,
-region and source room IDs. Wrap the verified entries as
-`{ "provider": "sendbird", "appId": "...", "region": "...", "entries": [...] }`. Preserve each saved `guid` and `uid`
-and set its `source` to the original provider room ID.
 
 ```js
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -683,7 +702,6 @@ const journalScope = { provider: 'sendbird', appId: COMETCHAT_APP_ID, region: CO
 function loadRemovalJournal() {
   if (!existsSync('not-removed.json')) return { entries: [] };
   const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
-  if (Array.isArray(journal) && journal.length === 0) return { entries: [] }; // empty legacy file
   if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
       journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
     throw new Error('Check the original provider, CometChat App ID and region for not-removed.json. Use a separate folder for each import.');
@@ -806,30 +824,41 @@ for (const [uid, id] of claims) {
   if (owner !== id) throw new Error(`${uid} already belongs to ${owner || 'a CometChat user not from Sendbird'}, not ${id}`);
 }
 
-const userEntries = [
-  { uid: SYSTEM_UID, name: 'Admin' },
-  ...sendbirdUsers.map((u) => ({
-    uid: toCometChatId(u.user_id),
-    name: u.nickname || u.user_id,
-    avatar: u.profile_url || undefined,
-    metadata: fitMetadata(u.metadata, { sendbirdUserId: u.user_id }),
-  })),
-];
 const existing = await existingUids();
+const userEntries = [{ uid: SYSTEM_UID, name: 'Admin' }];
+for (const u of sendbirdUsers) {
+  const uid = toCometChatId(u.user_id);
+  if (existing.has(uid)) continue;
+  userEntries.push({
+    uid,
+    name: u.nickname || u.user_id,
+    avatar: await imageOf(u.profile_url, `avatars/${uid}`, { user: u.user_id }),
+    metadata: fitMetadata(u.metadata, { sendbirdUserId: u.user_id }),
+  });
+}
 await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) => u.uid);
 // A user deleted from Sendbird isn't in its user list, but their messages can still be there. CometChat needs a user
 // for every sender, so those messages are left out and counted. Compared by Sendbird user ID.
 const listedIds = new Set(sendbirdUsers.map((u) => u.user_id));
 
-await importAll('groups', groupChannels.map((c) => ({
-  guid: toCometChatId(c.channel_url),
-  name: [...nameOf(c)].slice(0, 100).join(''), // by character, so an emoji isn't cut in half
-  icon: c.cover_url || undefined,
-  // Sendbird doesn't export access codes, so a channel that needs one becomes private.
-  type: c.is_public && !c.is_access_code_required ? 'public' : 'private',
-  owner: ownerOf(c),
-  metadata: groupMetadata(c),
-})), (g) => g.guid);
+const groupEntries = [];
+for (const c of groupChannels) {
+  const guid = toCometChatId(c.channel_url);
+  groupEntries.push({
+    guid,
+    name: [...nameOf(c)].slice(0, 100).join(''), // by character, so an emoji isn't cut in half
+    icon: await imageOf(c.cover_url, `covers/${guid}`, { channel: c.channel_url }),
+    // Sendbird doesn't export access codes, so a channel that needs one becomes private.
+    type: c.is_public && !c.is_access_code_required ? 'public' : 'private',
+    owner: ownerOf(c),
+    metadata: groupMetadata(c),
+  });
+}
+await importAll('groups', groupEntries, (g) => g.guid);
+
+// Deactivated at the end. Deactivating a user removes them from the groups they're members of (a ban stays), so their
+// bans are imported but their memberships aren't: a repeated run would add those back.
+const inactive = new Set(sendbirdUsers.filter((u) => u.is_active === false).map((u) => toCometChatId(u.user_id)));
 
 const temporaryBans = []; // CometChat bans don't expire: lift each one when it ends on Sendbird
 for (const c of groupChannels) {
@@ -839,7 +868,7 @@ for (const c of groupChannels) {
   await importAll('members', [
     ...c.joined.map((m) => member(toCometChatId(m.user_id), { scope: m.role === 'operator' ? 'admin' : 'participant' })),
     ...banned.map((b) => member(toCometChatId(b.user.user_id), { scope: 'participant', isBanned: true })),
-  ], (m) => m.memberId);
+  ].filter((m) => m.isBanned || !inactive.has(m.uid)), (m) => m.memberId);
   for (const b of banned) temporaryBans.push({ guid, uid: toCometChatId(b.user.user_id), endsAt: b.end_at });
 }
 
@@ -955,10 +984,6 @@ for (const [guid, { source }] of [...toRetry]) {
   }
 }
 
-// Users who are deactivated on Sendbird stay deactivated.
-const inactive = sendbirdUsers.filter((u) => u.is_active === false).map((u) => toCometChatId(u.user_id));
-if (inactive.length) await cometchat('DELETE', '/users', { uidsToDeactivate: inactive });
-
 const totalLeftOut = [...leftOut.values()].reduce((sum, n) => sum + n, 0);
 console.log(`${totalLeftOut} messages older than the archival period were left out, by channel:`, leftOut);
 if (nearCutoff) {
@@ -982,6 +1007,9 @@ if (notRemoved.length) {
   console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
   throw new Error('Some former members are still in their groups: run the import again to remove them');
 }
+
+// Users who are deactivated on Sendbird stay deactivated: last, once the run has nothing left to retry.
+if (inactive.size) await cometchat('DELETE', '/users', { uidsToDeactivate: [...inactive] });
 ```
 
 Sendbird bans end on their own; CometChat bans last until someone lifts them. So the import saves every ban, with the
@@ -1022,8 +1050,10 @@ Things to know about the import:
   CometChat support to turn it on.
 - **Users deleted from Sendbird** aren't in Sendbird's user list, but their messages can still be there. CometChat
   needs a user for every sender, so the import leaves those messages out and counts them per channel. Deactivated
-  Sendbird users are imported and then deactivated: they count toward your plan's limit, because their old messages
-  need a sender, and deactivating users in CometChat doesn't free room.
+  Sendbird users are imported and then deactivated, at the end of a run that has nothing left to retry: they count
+  toward your plan's limit, because their old messages need a sender, and deactivating users in CometChat doesn't free
+  room. Deactivating a user removes them from their groups, so the import doesn't add them to groups as members; their
+  group bans are still imported.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default. CometChat can
   change it for your app, or keep all history, so set `ARCHIVAL_MONTHS` to match. The import counts the messages it
   leaves out, per channel and in total. CometChat counts the months in UTC, and the limit moves while a request is on
@@ -1053,6 +1083,10 @@ Things to know about the import:
   the import lists those files instead of copying them. Set `COPY_SENDBIRD_FILES` to `true` to copy them to your
   storage, where anyone who has a file's URL can open it. A file message that links to a file stored elsewhere keeps
   that link, so that file works only while the link does. Thumbnails aren't copied: the UI Kit shows the image itself.
+  Profile pictures and cover images stored on Sendbird are handled the same way. Only files on Sendbird's file servers
+  (`file-<region>.sendbird.com`) count as stored on Sendbird: any other link, including Sendbird's own default images,
+  is kept as it is and works only while its host serves it. Users and groups already in CometChat keep the picture they
+  have.
 - **Threads, reactions, polls and pinned messages** have no import fields. Replies come in as ordinary messages, with
   the Sendbird parent message ID in `metadata.parentMessageId`. See
   [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
