@@ -203,10 +203,8 @@ Tencent user has one), so the route refuses them.
 
 The app no longer logs in again with a new UserSig when Tencent logs it out because the UserSig expired (the
 `KICKED_OUT` event with `KICKED_OUT_USERSIG_EXPIRED`): a CometChat auth token doesn't expire on a timer, and the SDK
-keeps the user logged in. CometChat keeps up to 100 active tokens per user: past that, it archives the oldest
-([Properties and constraints](/articles/properties-and-constraints)). So the app tells the route which CometChat user
-its SDK is still logged in as (`loggedInAs`), and the route makes a new token only when the app isn't still logged in
-as that user.
+keeps the user logged in. So the app tells the route which CometChat user its SDK is still logged in as
+(`loggedInAs`), and the route sends a token only when the app has to log in again.
 
 ## Step 1: Replace the UI components
 
@@ -294,7 +292,7 @@ const tencentMessages: CometChatMessagePlugin = {
   getLastMessagePreview: (message) => (message.getType() === 'location' ? 'Location' : 'Message'),
 };
 
-// Call this before you render <App />.
+// Call this before you render <App />. If it fails, show your own error screen: the chat needs a CometChat login.
 export async function startChat() {
   const settings = new UIKitSettingsBuilder()
     .setAppId(COMETCHAT_APP_ID)
@@ -469,8 +467,9 @@ The two SDKs behave differently in a few places:
 **Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
 with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
 what you need, keep the export files secure, and delete them once you've checked the import. Keep the copied files that
-imported messages, profile pictures or group icons link to, and keep them secure too; delete any other copies with the
-export files. Create your CometChat app in the region where your users' data needs to be stored.
+imported messages link to, and keep them secure too; delete any other copies with the export files. Profile pictures and
+group icons keep the links your app set in Tencent, so each one works only while its link does. Create your CometChat
+app in the region where your users' data needs to be stored.
 </Note>
 
 Export your data with the [Tencent Cloud Chat server API](https://www.tencentcloud.com/document/product/1047/34620)
@@ -652,7 +651,10 @@ async function listBlocked(userId) {
 Then read the messages. Group messages come 20 at a time, newest first, for each group. One-to-one messages are read
 per pair of users: the export lists each user's recent one-to-one conversations, then reads each pair from both sides,
 because a user who cleared their history no longer has messages the other user still sees. A message read from both
-sides is kept once. A message observed on one side gets `onlyFor` for that user, including when the other side returned 90008 (account gone). See One-sided messages below.
+sides is kept once. A message observed on one side only gets `onlyFor` for that user. When the other user's account
+no longer exists (Tencent answers 90008 for their side), the messages the remaining user still has are kept as the
+conversation's history: that account can't sign in, and its user is deactivated in CometChat. See One-sided messages
+below.
 
 ```js
 // Every message Tencent still has in a group. Deleted, expired, recalled and system messages are left out.
@@ -715,6 +717,7 @@ async function listPairs(userIds) {
 // Every message Tencent still has between two users, read from both sides. Recalled messages are left out.
 async function listDirectMessages([a, b], excluded) {
   const messages = new Map(); // by MsgKey: a message is on both sides
+  const gone = new Set(); // a user whose account no longer exists, so their side can't be read
   for (const [me, peer] of [[a, b], [b, a]]) {
     let page = { MaxTime: Math.floor(Date.now() / 1000) };
     for (;;) {
@@ -722,7 +725,7 @@ async function listDirectMessages([a, b], excluded) {
       try {
         res = await tencent('openim/admin_getroammsg', { Operator_Account: me, Peer_Account: peer, MaxCnt: 100, MinTime: 0, ...page });
       } catch (err) {
-        if (err.code === 90008) break; // this side's user no longer exists: read the other side
+        if (err.code === 90008) { gone.add(me); break; } // this side's user no longer exists: read the other side
         throw err;
       }
       for (const m of res.MsgList ?? []) {
@@ -741,8 +744,10 @@ async function listDirectMessages([a, b], excluded) {
   }
   for (const [key, m] of messages) {
     if (excluded?.has(key)) { messages.delete(key); continue; }
-    // Includes a perspective that returned 90008. Only an observation on both sides proves shared history.
-    if (m.sides.size === 1) m.onlyFor = [...m.sides][0];
+    // Seen on one side only: the other user deleted it. Unless the other user's account is gone: then nobody deleted it
+    // that we can tell, and the user who is left still has it, so it's kept as their shared history.
+    const other = m.sides.has(a) ? b : a;
+    if (m.sides.size === 1 && !gone.has(other)) m.onlyFor = [...m.sides][0];
     delete m.sides;
   }
   return [...messages.values()];
@@ -759,10 +764,7 @@ messages as one-sided, the keys differ between sides.
 Download each image, file, voice message and video while you export, store it somewhere you control, and import that
 URL. `storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's
 permanent URL. Store new uploads under the supplied `tcf-` key. It identifies the source message and element,
-filename, MIME type and bytes. Reuse the existing object for an identical retry. Keep older `tc-` objects and their
-URLs available to messages already imported. To reuse an older file, verify its source element and bytes against
-your storage inventory and supply its permanent URL through `retainedFiles`. If two attachments used the same old
-key, recover their original bytes from the source or a backup before reusing either file. A file Tencent no longer
+filename, MIME type and bytes. Reuse the existing object for an identical retry. A file Tencent no longer
 has returns HTTP 404.
 
 The sender can supply a media URL. Configure the exact HTTPS media origins you have verified for your Tencent app
@@ -1065,10 +1067,7 @@ unrecovered. Media on archive-only records can still use their Tencent URLs.
 Keep the same immutable archive and its original sequence spellings for every retry, including runs that also read
 the message from Tencent. Group sequences `12` and `"00012"` identify the same source message, but produce
 different CometChat MUIDs. The importer uses the archive spelling for the MUID and rejects conflicting spellings
-in one snapshot. When resuming an older import, recover the spelling actually written from its original snapshot
-or import receipts. For example, if an earlier importer stripped leading zeros or used a live sequence and wrote
-the MUID ending in `-12`, supply `12` for that message on retry. If the earlier mapping is unknown or both MUIDs
-already exist, reconcile the destination before rerunning.
+in one snapshot.
 
 ### Import into CometChat
 
@@ -1080,9 +1079,6 @@ along with the `cometchat()`, `fitName()`, `serverBytes()` and `fitMetadata()` h
 [Before you start](#replace-the-token-endpoint). `yourUserIds()` stands for a query that returns the Tencent user ID
 of every user in your own database.
 
-If you started an import with an earlier version that kept numeric IDs such as `0` or `01` unchanged, the script checks
-for those earlier UIDs and GUIDs before destination writes, including IDs in the removal journal. If it finds one,
-use a fresh destination or reconcile the existing users, groups, ID claims and history before continuing.
 Pause other writers that create, replace or change groups in the destination during import. Run one importer at a time. Use a separate folder for each source app and destination CometChat App ID and region,
 including separate rehearsal and production folders. Keep `not-removed.json` with the app that created it.
 
@@ -1111,23 +1107,8 @@ function assertNoClashes(ids, reserved = []) {
   }
 }
 
-// Earlier copies kept numeric aliases such as 01 as literal UIDs and GUIDs. Do not resume into
-// an app with one of those records: creating a second identity would split its membership and history.
-async function checkEarlierNumericIds(kind, originals) {
-  for (const original of new Set(originals)) {
-    const old = String(original);
-    if (old.length > 100 || !/^-?\d+(?:e-?\d+)?$/.test(old) || toCometChatId(old) === old) continue;
-    const value = old === '0' ? '0,0' : encodeURIComponent(old); // a single zero disables the filter
-    const filter = kind === 'users' ? `uids=${value}&withDeactivated=true` : `guids=${value}`;
-    const found = await cometchat('GET', `/${kind}?${filter}&perPage=1`);
-    if (!Array.isArray(found) || found.length) {
-      throw new Error(`Previous numeric identity ${kind}/${old} could not be excluded. Reconcile its mapping or use a fresh destination before importing.`);
-    }
-  }
-}
-
 // Stops before anything is imported if a GUID this import uses already belongs to a CometChat group it didn't make.
-// For an earlier import, the source ID and owner must still match: the import will not rewrite an existing owner's join time.
+// For a group from an earlier run, the source ID and owner must still match: the import will not rewrite an existing owner's join time.
 // Each entry in made contains the GUID, original Tencent ID and expected CometChat owner.
 async function assertGroupsAreOurs(made, key, requireAll = false) {
   const source = new Map(made);
@@ -1211,7 +1192,6 @@ function loadRemovalJournal() {
   if (!journalScope.appId || !journalScope.region) throw new Error('Set the destination CometChat App ID and region before importing');
   if (!existsSync('not-removed.json')) return [];
   const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
-  if (Array.isArray(journal) && journal.length === 0) return []; // empty legacy journal
   if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
       journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
     throw new Error('Verify the provider, CometChat App ID and region of not-removed.json. Use a separate folder for each destination.');
@@ -1265,8 +1245,6 @@ const users = await listUsers([...userIds]);
 for (const u of users) u.blocked = u.deleted ? [] : await listBlocked(u.id);
 assertNoClashes([...userIds], [SYSTEM_UID]);
 assertNoClashes(groups.map((g) => g.GroupId));
-await checkEarlierNumericIds('users', [...userIds, ...savedRemovals.map((row) => row.uid)]);
-await checkEarlierNumericIds('groups', [...groups.map((g) => g.GroupId), ...savedRemovals.map((row) => row.guid)]);
 const expectedGroups = groups.map((g) => [toCometChatId(g.GroupId), g.GroupId, ownerOf(g)]);
 await assertGroupsAreOurs(expectedGroups, 'tencentGroupId');
 
@@ -1327,19 +1305,24 @@ for (const g of groups.filter((x) => !historyBeforeJoin(x))) {
   }
 }
 
+// Deactivated at the end. Deactivating a user removes them from the groups they're members of (a ban stays), so they
+// aren't imported as members: a repeated run would add them back.
+const inactive = new Set(users.filter((u) => u.deleted).map((u) => toCometChatId(u.id)));
+
 for (const g of groups) {
   const guid = toCometChatId(g.GroupId);
   const owner = ownerOf(g);
-  const entries = g.members
+  const ids = g.members.filter((id) => !inactive.has(toCometChatId(id)));
+  const entries = ids
     .filter((id) => toCometChatId(id) !== owner) // the group import already made the owner an admin
     .map((id) => ({ memberId: `${guid}_member_${toCometChatId(id)}`, guid, uid: toCometChatId(id),
       scope: id === g.Owner_Account || g.admins.includes(id) ? 'admin' : 'participant', joinedAt: g.joinedAt.get(id) || undefined }));
   await importAll('members', entries, (e) => e.memberId);
-  if (!historyBeforeJoin(g)) await verifyJoinTimes(g, guid);
+  if (!historyBeforeJoin(g)) await verifyJoinTimes(g, guid, ids);
 }
 
-async function verifyJoinTimes(g, guid) {
-  const expected = new Map(g.members.map((id) => [toCometChatId(id), g.joinedAt.get(id)]));
+async function verifyJoinTimes(g, guid, ids) {
+  const expected = new Map(ids.map((id) => [toCometChatId(id), g.joinedAt.get(id)]));
   if (!expected.size) return;
   for (let page = 1; ; page++) {
     const members = await cometchat('GET', `/groups/${guid}/members?perPage=100&page=${page}`);
@@ -1458,8 +1441,10 @@ async function groupPreview(guid, uid) {
 }
 for (const g of groups.filter((x) => !historyBeforeJoin(x))) {
   const guid = toCometChatId(g.GroupId);
-  let latest; // the current member who joined last
-  for (const id of g.members) if (!latest || g.joinedAt.get(id) > g.joinedAt.get(latest)) latest = id;
+  let latest; // the current member who joined last, of those who stay active
+  for (const id of g.members.filter((x) => !inactive.has(toCometChatId(x)))) {
+    if (!latest || g.joinedAt.get(id) > g.joinedAt.get(latest)) latest = id;
+  }
   if (!latest) continue;
   const joinedAt = g.joinedAt.get(latest);
   const preview = await groupPreview(guid, toCometChatId(latest));
@@ -1485,10 +1470,6 @@ for (const u of users) {
   if (failed.length) throw new Error(`${uid} couldn't block ${failed.join(', ')}: ${JSON.stringify(result)}`);
 }
 
-// Users deleted from Tencent are deactivated in CometChat.
-const inactive = users.filter((u) => u.deleted).map((u) => toCometChatId(u.id));
-if (inactive.length) await cometchat('DELETE', '/users', { uidsToDeactivate: inactive });
-
 const tooOldCount = tooOld.reduce((sum, c) => sum + c.messages, 0);
 console.log(`${tooOldCount} messages older than your app's archival period were left out`, tooOld);
 if (nearCutoff > 0) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
@@ -1501,6 +1482,9 @@ if (notRemoved.length) {
   console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
   throw new Error('Some former members are still in their groups: run the import again to remove them');
 }
+
+// Users deleted from Tencent are deactivated in CometChat: last, once the run has nothing left to retry.
+if (inactive.size) await cometchat('DELETE', '/users', { uidsToDeactivate: [...inactive] });
 ```
 
 Things to know about the import:
@@ -1516,11 +1500,14 @@ Things to know about the import:
   ([one-to-one history](https://www.tencentcloud.com/document/product/1047/35478)). CometChat has one
   history for both, so by default (`KEEP_ONE_SIDED` set to `false`) the import leaves such messages out. Set it to
   `true` to import them for both users, which means the user who deleted one sees it again. The import lists them
-  either way, with the user who still had each one.
+  either way, with the user who still had each one. A conversation with a user whose Tencent account no longer exists
+  isn't one-sided: the other user's copy of it is imported.
 - **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
   once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
   Deleted Tencent users count too, because their old messages need a sender, and deactivating users in CometChat
-  doesn't free room.
+  doesn't free room. They're deactivated at the end of a run
+  that has nothing left to retry, and they aren't added to groups as members, because deactivating a user removes
+  them from their groups.
 - **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
   CometChat support to turn it on.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default; CometChat can
@@ -1567,12 +1554,7 @@ Things to know about the import:
   a group's latest activity in the conversation list can be the removal of a former member, counted as unread. If a removal fails, the import still tries the others, lists the failures at
   the end and stops with an error. Run it again from the same folder. The import saves failures in `not-removed.json`
   and retries them even after their messages leave the export. A journal for a different provider, App ID or region
-  stops the import and stays intact. An older nonempty array also stops the import. Back it up and verify its original
-  provider, destination App ID and region from your migration records. Check each destination group’s ownership
-  metadata against the original Tencent group ID and confirm the saved UID against its current source membership
-  before wrapping the entries as `{ "provider": "tencent", "appId": "...", "region": "...", "entries": [...] }`.
-  Keep each `guid` and `uid` and set `source` to the verified original group ID. If ownership cannot be established,
-  retain the old file for investigation and use a separate folder for the new import. A member who rejoined keeps access to the group and its history.
+  stops the import and stays intact. A member who rejoined keeps access to the group and its history.
   Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
   `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
 - **Audio-video groups and community topics** aren't imported. Audio-video groups keep no history or lasting member

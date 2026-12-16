@@ -107,8 +107,8 @@ safely.
 **Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
 with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
 what you need, keep the export files secure, and delete them once you've checked the import. Keep the copied files that
-imported or mirrored messages, profile pictures or group icons link to, and keep them secure too; delete any other copies with the
-export files. Create your CometChat app in the region where your users' data needs to be stored.
+imported or mirrored messages link to, and keep them secure too; delete any other copies with the export files. Create
+your CometChat app in the region where your users' data needs to be stored.
 </Note>
 
 <Note>
@@ -354,7 +354,7 @@ REST API key), so a user can't put it on a message of their own.
         // Claim the message, so two deliveries of the same event can't both send it.
         const claim = await getFirestore().runTransaction(async (tx) => {
           const doc = await tx.get(event.data.ref);
-          if (doc.get('cometchatId') || doc.get('mirrorUncertain')) return 'done';   // mirrored, or being checked
+          if (doc.get('cometchatId') || doc.get('mirrorUncertain') || doc.get('mirrorRefused')) return 'done'; // mirrored, or the job has it
           const since = doc.get('mirroringAt');
           if (since && Date.now() - since.toMillis() < CLAIM_TIMEOUT_MS) return 'busy'; // another run is sending it
           // A claim older than that belongs to a run that stopped. It may have sent the message, so don't send it
@@ -381,10 +381,20 @@ REST API key), so a user can't put it on a message of their own.
             },
           }, message.senderId);                // sent on behalf of the original sender
         } catch (err) {
-          if (err.status >= 400 && err.status < 500) {
-            // CometChat refused it, so it wasn't sent: release the claim and fail, and the retry sends it.
+          if (err.status === 429) {
+            // Too many requests: not sent. Release the claim and fail, and Firebase's retry sends it.
             await event.data.ref.update({ mirroringAt: FieldValue.delete() });
             throw err;
+          }
+          if (err.status >= 400 && err.status < 500) {
+            // CometChat refused it (for example, the sender isn't in the group), so it wasn't sent, and the same request
+            // gets the same answer. Record why, for the scheduled job below, instead of retrying.
+            await event.data.ref.update({
+              mirrorRefused: { status: err.status, code: err.code ?? null, at: FieldValue.serverTimestamp() },
+              mirroringAt: FieldValue.delete(),
+            });
+            console.error('mirror refused', messageId, err.message);
+            return;
           }
           // No answer, or a server error: it may have been sent. Mark it, with the time, for the check below instead of
           // sending again.
@@ -428,43 +438,58 @@ REST API key), so a user can't put it on a message of their own.
       socket.on('message', async ({ roomId, text }) => {
         if (!(await db.rooms.isMember(roomId, userId))) return; // your existing access check
         const message = { id: randomUUID(), roomId, senderId: userId, text, sentAt: Date.now() };
-        await db.messages.save(message);               // your existing code
+        const mirror = message.sentAt >= MIRROR_STARTED_AT; // older messages are left to Step 3's import
+        // Claim it in the same write that saves it: if the process stops before the send is recorded, the scheduled job
+        // below checks it instead of sending it again. The claim is saved, not sent to the room.
+        const record = mirror ? { ...message, mirroringAt: Date.now() } : message;
+        await db.messages.save(record);                // your existing code, plus the claim
         io.to(roomId).emit('message', message);        // your existing code
-        if (message.sentAt < MIRROR_STARTED_AT) return; // Step 3 imports it
+        if (!mirror) return;
         try {
           message.cometchatId = await mirrorToCometChat(message);
-          await db.messages.save(message);
         } catch (err) {
-          // Refused (4xx): not sent, so retry it later. No answer or a server error: it may have been sent, so check first.
-          const refused = err.status >= 400 && err.status < 500;
-          console.error(refused ? 'mirror refused, retry later' : 'mirror uncertain, check before retrying', message.id, err.message);
+          if (err.status >= 400 && err.status < 500) {
+            // Refused (including 429, too many requests): not sent. The scheduled job sends it again.
+            message.mirrorRefused = { status: err.status, code: err.code ?? null, at: Date.now() };
+          } else {
+            message.mirrorUncertain = Date.now(); // no answer or a server error: it may have been sent, so check first
+          }
+          console.error('mirror failed', message.id, err.message);
         }
+        await db.messages.save(message);               // replaces the record: the claim is cleared
       });
     });
     ```
   </Tab>
 </Tabs>
 
-The mirror sends messages on behalf of `senderId`, so make sure a user can only send as themselves: take the sender
-from a verified session, as above. With Firestore, use security rules that only let a user create a message whose
-`senderId` is their own `request.auth.uid` and whose `createdAt` is `request.time` (the server's clock), and never set
-`mirroredFrom`, `mirroringAt`, `mirrorUncertain` or `cometchatId`. Users must not read or write `cometchatDeferred`
-(Step 2's webhook) at all. Set `MIRROR_STARTED_AT` to a time after the mirror is
-live: messages created before it are left to the history import in Step 3, so no message is both mirrored and imported.
+The mirror sends messages on behalf of `senderId`, so make sure a user can only send as themselves: take the sender from
+a verified session, as above. With Firestore, use security rules that only let a user create a message whose `senderId`
+is their own `request.auth.uid` and whose `createdAt` is `request.time` (the server's clock), and never set
+`mirroredFrom`, `mirroringAt`, `mirrorUncertain`, `mirrorRefused` or `cometchatId`. Users must not read or write
+`cometchatDeferred` (Step 2's webhook) at all. Set `MIRROR_STARTED_AT` to a time after the mirror is live: messages
+created before it are left to the history import in Step 3, so no message is both mirrored and imported.
 
 <Warning>
 Send message does not reject a repeated `muid`, so sending the same message twice creates two messages. Store the
-CometChat message ID as soon as the send succeeds, and retry only the messages that CometChat refused. When you can't
-tell whether a send went through (no answer, a server error, or a run that stopped after claiming the message), don't
-send it again until you have checked: the Firebase mirror marks these messages `mirrorUncertain`, with the time. Check
+CometChat message ID as soon as the send succeeds, and send again only the messages that CometChat refused. Both mirrors
+mark a refused message `mirrorRefused`, with the status, error code and time: it wasn't sent, so a scheduled job can
+send it again without checking. (On a 429, too many requests, the Firebase mirror sets no mark: it releases its claim
+and fails, so Firebase retries the event. The Socket.IO mirror marks it like any other refusal.) Some refusals clear by
+themselves (429, or a member who was just added) and some need a fix from you (a sender who isn't in the group), so
+retry each one with a growing delay, and look at the ones still refused after a day. To send one again, claim it as
+described below and clear `mirrorRefused` in the same write, so that if the job stops before it saves the CometChat ID,
+the message is left with only an old claim and is checked with `findMirrored()` instead of being sent again. When you
+can't tell whether a send went through (no answer, a server error, or a run that stopped after claiming the message),
+don't send it again until you have checked: both mirrors mark these messages `mirrorUncertain`, with the time. Check
 them with a scheduled job, once the mark is at least a minute old, together with any message whose `mirroringAt` is
-older than `CLAIM_TIMEOUT_MS` (a run that stopped after claiming it, if Firebase stopped retrying the event), using
-`findMirrored()` below. Let only one run check a message at a time: claim it in a transaction before the check, the
-way the mirror claims a message before it sends, or two runs can both find it not sent and both send it. Don't check sooner: CometChat's message list can take a few seconds to show a new message, and
-until it does, `findMirrored()` reports the message as not sent. If it returns an ID, save it as
-`cometchatId`; if the message was not sent, send it again and save the ID. Then clear `mirrorUncertain` and
-`mirroringAt`. If it can't tell, change nothing: the next run checks again, and a message that stays unclear for a day
-is one to look at yourself.
+older than `CLAIM_TIMEOUT_MS` (a run that stopped after claiming it: with Firebase, if it stopped retrying the event),
+using `findMirrored()` below. Let only one run check a message at a time: claim it in a transaction before the check,
+the way the mirror claims a message before it sends, or two runs can both find it not sent and both send it. Don't check
+sooner: CometChat's message list can take a few seconds to show a new message, and until it does, `findMirrored()`
+reports the message as not sent. If it returns an ID, save it as `cometchatId`; if the message was not sent, send it
+again and save the ID. Then clear `mirrorUncertain` and `mirroringAt`. If it can't tell, change nothing: the next run
+checks again, and a message that stays unclear for a day is one to look at yourself.
 </Warning>
 
 `findMirrored()` reads the sender's messages in the group oldest first, every page from just before the message was
@@ -651,8 +676,9 @@ If a delivery stops after the broadcast and before `markBroadcast`, CometChat's 
 older app versions ignore a message whose `id` they already show: the ID stays the same (`cometchat-` and the CometChat
 message ID) on every delivery.
 
-This example mirrors text messages in groups. Handle one-to-one chats (`receiverType: 'user'`) and other message types
-the same way if your app has them.
+This example mirrors new text messages in groups, both ways. It doesn't mirror one-to-one chats, other message types,
+edits, deletions or reactions: the webhook acknowledges those events and skips them. Handle the ones your app has the
+same way, if older app versions need to see them.
 
 ## Step 3: Import the message history
 

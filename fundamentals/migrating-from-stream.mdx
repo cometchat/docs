@@ -17,15 +17,18 @@ The same steps apply on every platform.
 
 <Tip>
 **Let your coding agent do it.** With [CometChat Agent Skills](/agent-skills) installed, open your project and say
-*"Migrate my app to CometChat."* The agent detects Stream, replaces it in your code, checks the build and prepares the data import. Ask it to show you a dry run and to wait for your approval before it imports anything. See [Migrate with Agent Skills](/migrate-with-agent-skills). The rest of this page explains what that migration
-does, so you can do it by hand or review the agent's changes.
+*"Migrate my app to CometChat."* The agent detects Stream, replaces it in your code, checks the build and prepares the
+data import. Ask it to show you a dry run and to wait for your approval before it imports anything. See [Migrate with
+Agent Skills](/migrate-with-agent-skills). The agent's import doesn't make every choice this page makes (for example,
+which user fields it copies, which group IDs and owners it uses, and how it handles files), so check its dry run against
+the sections below before you approve it. The rest of this page shows how to do the migration by hand.
 </Tip>
 
 <Note>
 **What the import doesn't carry over.** CometChat's data import has no fields for thread structure, reactions, polls,
-pinned messages or each member's read state. Thread replies come in as ordinary messages, with their parent's Stream
-ID in `metadata.parentMessageId`; the rest is left out. See [Import into CometChat](#import-into-cometchat) for
-everything the import leaves out or changes, and what it reports.
+pinned messages, each member's read state, mutes, blocked users or hidden channels. Thread replies come in as ordinary
+messages, with their parent's Stream ID in `metadata.parentMessageId`; the rest is left out. See [Import into
+CometChat](#import-into-cometchat) for everything the import leaves out or changes, and what it reports.
 </Note>
 
 ## How Stream maps to CometChat
@@ -254,6 +257,9 @@ CometChatUIKit.init(settings)
       await CometChatUIKit.loginWithAuthToken(authToken);
     }
     createRoot(document.getElementById('root')!).render(<App />);
+  })
+  .catch((err) => {
+    console.error('Chat could not start', err); // show your own error screen: the chat needs a CometChat login
   });
 ```
 
@@ -437,7 +443,10 @@ export function RoomList({ onOpen }: { onOpen: (group: CometChat.Group) => void 
 A Stream message that had only a giphy, link-preview or custom attachment becomes a CometChat custom message of type
 `stream` (see [Convert messages](#convert-messages)). The UI Kit shows only the message types it has a
 [plugin](/ui-kit/react/plugins/custom-plugin) for, so without one these messages are left out of the message list. The
-`ChatScreen` above registers this plugin, which shows each attachment's image, link and text, as far as it has them:
+`ChatScreen` above registers this plugin, which shows each attachment's image, link and text, as far as it has them.
+Treat this data as untrusted: Stream attachments are free-form, and any user can send a `stream` custom message with
+any `customData`. The plugin shows only text and `http`/`https` links, and React doesn't block a `javascript:` link
+in every version, so keep that check if you change it:
 
 ```tsx title="src/StreamAttachmentsPlugin.tsx"
 import type { BaseMessage, CustomMessage } from '@cometchat/chat-sdk-javascript';
@@ -447,8 +456,22 @@ type StreamAttachment = {
   title?: string; text?: string; title_link?: string; og_scrape_url?: string; thumb_url?: string; image_url?: string;
   giphy?: Record<string, { url?: string }>; // a giphy's renditions, such as fixed_height
 };
-const attachmentsOf = (message: BaseMessage) =>
-  ((message as CustomMessage).getCustomData() as { attachments?: StreamAttachment[] } | undefined)?.attachments ?? [];
+// Untrusted data: a list of objects, each field checked before it's shown.
+const attachmentsOf = (message: BaseMessage): StreamAttachment[] => {
+  const list = ((message as CustomMessage).getCustomData() as { attachments?: unknown } | undefined)?.attachments;
+  return Array.isArray(list) ? list.filter((a) => a && typeof a === 'object') : [];
+};
+const textOf = (value: unknown) => (typeof value === 'string' && value ? value : undefined);
+// Only an http or https URL is used as a link or an image: never javascript:, data: or a relative path.
+const safeUrl = (value: unknown) => {
+  if (typeof value !== 'string') return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+};
 
 export const StreamAttachmentsPlugin: CometChatMessagePlugin = {
   id: 'stream-attachments',
@@ -457,20 +480,22 @@ export const StreamAttachmentsPlugin: CometChatMessagePlugin = {
   renderBubble: (message) => (
     <div style={{ padding: 8 }}>
       {attachmentsOf(message).map((a, i) => {
-        const image = a.thumb_url || a.image_url || a.giphy?.fixed_height?.url || a.giphy?.original?.url;
-        const link = a.title_link || a.og_scrape_url;
+        const image = [a.thumb_url, a.image_url, a.giphy?.fixed_height?.url, a.giphy?.original?.url].map(safeUrl).find(Boolean);
+        const link = safeUrl(a.title_link) || safeUrl(a.og_scrape_url);
+        const title = textOf(a.title);
+        const text = textOf(a.text);
         return (
           <div key={i}>
-            {image && <img src={image} alt={a.title ?? ''} style={{ display: 'block', maxWidth: 240, borderRadius: 8 }} />}
-            {link ? <a href={link} target='_blank' rel='noreferrer'>{a.title || link}</a> : a.title}
-            {a.text && <p style={{ margin: 0 }}>{a.text}</p>}
-            {!image && !link && !a.title && !a.text && 'Attachment'}
+            {image && <img src={image} alt={title ?? ''} style={{ display: 'block', maxWidth: 240, borderRadius: 8 }} />}
+            {link ? <a href={link} target='_blank' rel='noopener noreferrer'>{title || link}</a> : title}
+            {text && <p style={{ margin: 0 }}>{text}</p>}
+            {!image && !link && !title && !text && 'Attachment'}
           </div>
         );
       })}
     </div>
   ),
-  getLastMessagePreview: (message) => attachmentsOf(message)[0]?.title || 'Attachment',
+  getLastMessagePreview: (message) => textOf(attachmentsOf(message)[0]?.title) || 'Attachment',
 };
 ```
 
@@ -728,7 +753,17 @@ URL; store each file under a fixed key, so running the import again replaces the
 
 ```js
 // Copies a file from Stream's CDN to your storage. A URL somewhere else is kept as it is.
-async function keepFile(url, key, name) {
+// Only an http or https URL is kept. Anything else (a relative path, a javascript: link) is left out.
+function httpUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+async function keepFile(value, key, name) {
+  const url = typeof value === 'string' ? httpUrl(value) : undefined;
   if (!url || !new URL(url).hostname.endsWith('.stream-io-cdn.com')) return { url };
   const res = await fetch(url);
   if (!res.ok) throw new Error(`${key}: download ${res.status}`);
@@ -751,7 +786,8 @@ Each Stream message becomes one or more CometChat messages:
   message that has only those, with no text and no file, becomes a
   [custom message](/sdk/javascript/send-message#custom-message) with the attachments in `customData.attachments`.
 - A message that only some members could see (Stream's `restricted_visibility`) is left out and listed, because every
-  member of a CometChat group sees its messages. So is a message CometChat would refuse for its size, as its server
+  member of a CometChat group sees its messages. So is a message from a shadow-banned user (Stream marks it
+  `shadowed`), which the other members didn't see. So is a message CometChat would refuse for its size, as its server
   measures it (`serverBytes()`): 66,560 bytes of data or more, or, with advanced moderation on (`ADVANCED_MODERATION`),
   5,120 bytes of text or more. When a message's metadata would be 5,120 bytes or more, its largest custom fields are
   left out and listed, and the message is imported without them.
@@ -805,6 +841,10 @@ async function toCometChatMessages(m, c, direct, notImported) {
     notImported.push({ cid: c.cid, id: m.id, reason: 'only some members could see it' });
     return [];
   }
+  if (m.shadowed) { // from a shadow-banned user: other members didn't see it
+    notImported.push({ cid: c.cid, id: m.id, reason: 'shadowed' });
+    return [];
+  }
   const sender = m.type === 'system' ? SYSTEM_UID : toCometChatId(m.user.id);
   let receiver = toCometChatId(c.cid);
   if (direct) {
@@ -849,6 +889,10 @@ async function toCometChatMessages(m, c, direct, notImported) {
   for (const [i, a] of files.entries()) {
     const name = a.title || a.custom?.name || a.fallback || 'file'; // Stream's UI keeps an image's file name in fallback
     const file = await keepFile(a.asset_url || a.image_url, `${m.id}-${i}`, name);
+    if (!file.url) {
+      notImported.push({ cid: c.cid, id: m.id, reason: 'a file without a usable http(s) URL', file: i });
+      continue;
+    }
     const mimeType = file.mimeType || a.custom?.mime_type || 'application/octet-stream';
     const attachment = {
       url: file.url,
@@ -882,10 +926,6 @@ along with the `cometchat()`, `fitName()`, `serverBytes()`, `fitMetadata()` and 
 [Replace the user-token endpoint](#replace-the-user-token-endpoint).
 
 Use a separate working folder for each source and destination app. Run one importer at a time in that folder.
-If an older `not-removed.json` contains pending removals, back it up and verify the original provider, CometChat App ID,
-region and source room IDs. Wrap the verified entries as
-`{ "provider": "stream", "appId": "...", "region": "...", "entries": [...] }`. Preserve each saved `guid` and `uid`
-and set its `source` to the original provider room ID.
 
 ```js
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -907,7 +947,6 @@ const journalScope = { provider: 'stream', appId: COMETCHAT_APP_ID, region: COME
 function loadRemovalJournal() {
   if (!existsSync('not-removed.json')) return { entries: [] };
   const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
-  if (Array.isArray(journal) && journal.length === 0) return { entries: [] }; // empty legacy file
   if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
       journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
     throw new Error('Check the original provider, CometChat App ID and region for not-removed.json. Use a separate folder for each import.');
@@ -1022,6 +1061,10 @@ for (const c of groupChannels) {
 }
 await importAll('groups', groupEntries, (g) => g.guid);
 
+// Deactivated at the end. Deactivating a user removes them from the groups they're members of (a ban stays), so their
+// bans are imported but their memberships aren't: a repeated run would add those back.
+const inactive = new Set([...users.values()].filter((u) => u.deactivated_at || u.deleted_at).map((u) => toCometChatId(u.id)));
+
 const temporaryBans = []; // CometChat bans don't expire: lift these yourself when they end
 for (const c of groupChannels) {
   const guid = toCometChatId(c.cid);
@@ -1032,7 +1075,7 @@ for (const c of groupChannels) {
     if (isBanned(m)) {
       entries.push(member(uid, { scope: 'participant', isBanned: true }));
       if (m.ban_expires) temporaryBans.push({ guid, uid, endsAt: nsToMs(m.ban_expires) });
-    } else if (isJoined(m)) {
+    } else if (isJoined(m) && !inactive.has(uid)) {
       const moderator = m.channel_role === 'channel_moderator' || m.is_moderator;
       entries.push(member(uid, { scope: moderator ? 'moderator' : 'participant' }));
     }
@@ -1118,10 +1161,6 @@ for (const [guid, { source }] of [...toRetry]) {
   }
 }
 
-// Users who are deactivated or deleted on Stream are deactivated in CometChat.
-const inactive = [...users.values()].filter((u) => u.deactivated_at || u.deleted_at).map((u) => toCometChatId(u.id));
-if (inactive.length) await cometchat('DELETE', '/users', { uidsToDeactivate: inactive });
-
 const tooOld = channels.filter((c) => c.older > 0).map((c) => ({ cid: c.cid, messages: c.older }));
 const tooOldCount = tooOld.reduce((sum, c) => sum + c.messages, 0);
 console.log(`${tooOldCount} messages older than your app's archival period were left out`, tooOld);
@@ -1136,6 +1175,10 @@ if (notRemoved.length) {
   console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
   throw new Error('Some former members are still in their groups: run the import again to remove them');
 }
+
+// Users who are deactivated or deleted on Stream are deactivated in CometChat: last, once the run has nothing left to
+// retry.
+if (inactive.size) await cometchat('DELETE', '/users', { uidsToDeactivate: [...inactive] });
 ```
 
 Stream bans can end on their own; CometChat bans last until someone lifts them. The import saves the temporary bans in
@@ -1166,7 +1209,9 @@ Things to know about the import:
 - **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
   once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
   Deactivated and deleted Stream users count too, because their old messages need a sender, and deactivating users in
-  CometChat doesn't free room.
+  CometChat doesn't free room. They're deactivated at the end of a run
+  that has nothing left to retry, and they aren't added to groups as members, because deactivating a user removes
+  them from their groups. Their group bans are still imported.
 - **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
   CometChat support to turn it on.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default; CometChat can
@@ -1175,11 +1220,11 @@ Things to know about the import:
   with its older replies, while its recent replies are imported, as ordinary messages. That includes the replies to a deleted message,
   which isn't imported itself. It leaves out messages within an hour of the limit too, to be safe, and counts those separately.
   To bring older history, contact CometChat.
-- **Messages left out on purpose** are listed with their ID and reason: messages only some members could see, and
-  messages CometChat would refuse for their size, as its server measures them: 66,560 bytes of data or more, or, with
-  advanced moderation on, 5,120 bytes of text or more (set `ADVANCED_MODERATION` to `false` if your app doesn't use
-  it). A message whose metadata would be 5,120 bytes or more is imported without its largest custom fields, and the
-  list names them.
+- **Messages left out on purpose** are listed with their ID and reason: messages only some members could see, messages
+  from shadow-banned users, files without a usable link, and messages CometChat would refuse for their size, as its
+  server measures them: 66,560 bytes of data or more, or, with advanced moderation on, 5,120 bytes of text or more (set
+  `ADVANCED_MODERATION` to `false` if your app doesn't use it). A message whose metadata would be 5,120 bytes or more is
+  imported without its largest custom fields, and the list names them.
 - **Former members stay out.** Importing a message from someone who has left a channel adds them to the group, so the
   import removes them again afterwards. A removal can leave a "kicked" action message in the group. With **Include Group
   Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
