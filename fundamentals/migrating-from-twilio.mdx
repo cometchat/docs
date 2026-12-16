@@ -57,7 +57,9 @@ app, on the server and in the import, so the same Twilio ID always becomes the s
 ```js title="chat-ids.js"
 export function toCometChatId(id) {
   const raw = String(id);
-  let out = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  // Only A-Z is lowercased. a-z, 0-9, `_` and `-` stay; any other character becomes `_`, one per UTF-16 code unit
+  // (so `😀` gives `__`). Port it exactly that way, so every platform makes the same IDs.
+  let out = raw.replace(/[A-Z]/g, (c) => c.toLowerCase()).replace(/[^a-z0-9_-]/g, '_');
   // If the ID changed or is too long, add a short hash of the original, so different IDs are very unlikely to merge
   // (the import checks, and stops if two do).
   // app_system is CometChat's own user, so it is treated as changed.
@@ -169,6 +171,9 @@ function fitMetadata(attributes, fields) {
   return metadata();
 }
 
+// CometChat refuses an empty metadata object when it creates a user, so a user with nothing to keep gets no metadata.
+const userMetadata = (metadata) => (Object.values(metadata).some((v) => v !== undefined) ? metadata : undefined);
+
 // Replaces the endpoint that returned a Twilio AccessToken
 app.post('/chat-token', requireSession, async (req, res) => {
   const identity = req.user.identity;            // the identity you put in the Twilio token
@@ -182,7 +187,7 @@ app.post('/chat-token', requireSession, async (req, res) => {
   const name = req.user.name || identity;
   try {
     await cometchat('POST', '/users', { uid, name: fitName(name),
-      metadata: fitMetadata({}, { fullName: fitName(name) !== name ? name : undefined }) });
+      metadata: userMetadata(fitMetadata({}, { fullName: fitName(name) !== name ? name : undefined })) });
   } catch (err) {
     if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
   }
@@ -502,7 +507,7 @@ copied file: anyone who has its URL can open it.
 That's why, by default, the import doesn't copy media files. It imports each message's text, leaves its files out and
 lists each one in `filesLeftOut` in the import report, with its conversation, message and media `sid`, so you can
 deliver them through your own app with your own access checks. Set `COPY_MEDIA` to `true` only if it's acceptable for
-anyone who has a file's URL to open it. The import then downloads each file while you export and stores it somewhere
+anyone who has a file's URL to open it. The import then downloads each file and stores it somewhere
 you control. `storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the
 file's permanent URL, which the imported message links to: use URLs that can't be guessed (each file's Twilio `sid` is
 random). Store each file under its `sid`, so running the import again replaces the file instead of adding a copy.
@@ -655,7 +660,7 @@ Import users, then groups, then members, then messages. The `importAll` helper s
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
 failed, so you can fix them and run the import again safely. Copy it from
 [Migrating from Socket.IO or Firebase](/fundamentals/migrating-from-socketio-firebase#step-1-import-users-rooms-and-members),
-along with the `cometchat()`, `serverBytes()` and `fitMetadata()` helpers from
+along with the `cometchat()`, `serverBytes()`, `fitMetadata()` and `userMetadata()` helpers from
 [Replace the access-token endpoint](#replace-the-access-token-endpoint).
 
 Use a separate working folder for each source and destination app. Run one importer at a time in that folder.
@@ -690,15 +695,19 @@ const savedJournal = loadRemovalJournal();
 // The users already in your CometChat app, deactivated ones included. Only the others are sent: once the app is full,
 // CometChat refuses every user import request with HTTP 402, even one whose users all exist, and every user in a
 // request counts toward the limit before CometChat checks whether it exists.
-// 1,000 users a page (the most CometChat allows), one request a second to stay under its rate limit.
+// 1,000 users a page (the most CometChat allows), one request a second to stay under its rate limit. AI agents (role
+// @agentic) are listed only when you ask for that role, so they are listed separately.
 async function existingUids() {
   const uids = new Set();
-  for (let page = 1; ; page++) {
-    const users = await cometchat('GET', `/users?withDeactivated=true&perPage=1000&page=${page}`);
-    if (!users.length) return uids;
-    for (const u of users) uids.add(u.uid);
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+  for (const role of ['', '&role=%40agentic']) {
+    for (let page = 1; ; page++) {
+      const users = await cometchat('GET', `/users?withDeactivated=true&perPage=1000&page=${page}${role}`);
+      await new Promise((resolve) => setTimeout(resolve, 1000)); // after every request, the last one too
+      if (!users.length) break;
+      for (const u of users) uids.add(u.uid);
+    }
   }
+  return uids;
 }
 const toRetry = new Map(); // guid -> { source, uids } whose removal failed on an earlier run
 for (const { guid, source, uid } of savedJournal.entries) {
@@ -858,8 +867,8 @@ for (const [identity, u] of identities) {
     uid: toCometChatId(identity),
     name: fitName(name),
     avatar: AVATAR_ATTRIBUTE && isAvatarUrl(attributes[AVATAR_ATTRIBUTE]) ? attributes[AVATAR_ATTRIBUTE] : undefined,
-    metadata: fitMetadata(Object.fromEntries(PUBLIC_USER_ATTRIBUTES.filter((k) => k in attributes)
-      .map((k) => [k, attributes[k]])), { fullName: fitName(name) !== name ? name : undefined }),
+    metadata: userMetadata(fitMetadata(Object.fromEntries(PUBLIC_USER_ATTRIBUTES.filter((k) => k in attributes)
+      .map((k) => [k, attributes[k]])), { fullName: fitName(name) !== name ? name : undefined })),
   });
 }
 const existing = await existingUids();
