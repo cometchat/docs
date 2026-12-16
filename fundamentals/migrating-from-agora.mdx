@@ -205,10 +205,8 @@ already has users that didn't come from Agora, save their uids in the table firs
 user has one), so the route refuses them.
 
 The app no longer renews tokens on `onTokenWillExpire`: a CometChat auth token doesn't expire on a timer, and the SDK
-keeps the user logged in. CometChat keeps up to 100 active tokens per user: past that, it archives the oldest
-([Properties and constraints](/articles/properties-and-constraints)). So the app tells the route which CometChat user
-its SDK is still logged in as (`loggedInAs`), and the route asks for a token only when the app isn't still logged in
-as that user.
+keeps the user logged in. So the app tells the route which CometChat user its SDK is still logged in as
+(`loggedInAs`), and the route sends a token only when the app has to log in again.
 
 ## Step 1: Replace the UI components
 
@@ -289,7 +287,7 @@ const agoraMessages: CometChatMessagePlugin = {
   getLastMessagePreview: (message) => (message.getType() === 'location' ? 'Location' : 'Message'),
 };
 
-// Call this before you render <App />.
+// Call this before you render <App />. If it fails, show your own error screen: the chat needs a CometChat login.
 export async function startChat() {
   const settings = new UIKitSettingsBuilder()
     .setAppId(COMETCHAT_APP_ID)
@@ -762,10 +760,8 @@ Agora's docs describe each message's fields but not how a file lays the messages
 both a JSON array and one message per line. Keep `msg_id` as the original JSON string, including leading zeros.
 For unquoted IDs, use a runtime that supplies the source text to the `JSON.parse` reviver, such as Node.js 24.
 A decimal integer such as `42` becomes `"42"` and matches that string on replay. The parser rejects fractions,
-exponents, negative numbers and integers above `Number.MAX_SAFE_INTEGER` before deduplication. If an older exporter
-already processed unquoted IDs, check those frozen hours against the original files. Recover any rounded ID or
-overwritten row from the original source with its exact string ID. Download one file in your rehearsal and check
-that it reads.
+exponents, negative numbers and integers above `Number.MAX_SAFE_INTEGER` before deduplication. Download one file in your
+rehearsal and check that it reads.
 
 Agora serves attachments from its own server, at `https://{host}/app-id/{app_id}/chatfiles/{file_uuid}`
 ([message bodies](https://docs.agora.io/en/api-reference/api-ref/im/message-management#send-a-one-to-one-message)),
@@ -977,15 +973,6 @@ failed, so you can fix them and run the import again safely. Copy it from
 along with the `cometchat()`, `fitName()`, `serverBytes()` and `fitMetadata()` helpers and your `db.chatIds` table from
 [Before you start](#replace-the-token-endpoint).
 
-If you started an import with an earlier version that kept numeric IDs such as `0` or `01` unchanged, the script checks
-for those earlier UIDs and GUIDs before destination writes, including IDs in the removal journal. If it finds one,
-use a fresh destination or reconcile the existing users, groups, ID claims and history before continuing. An earlier
-version also kept the case of Agora user IDs and used `admin` as the sender of messages sent through the REST API, so
-its users, ID claims and one-to-one message IDs differ from this version's: if you started an import or token route
-with it, start again with both a fresh destination and an empty ID-claim table (`db.chatIds`) before you run this
-version's token route or importer. Clearing only the claims isn't enough if that version imported messages: their IDs differ in this
-version, so the import would add a second copy of them. And a fresh destination alone isn't enough
-either: the claims live in your own database, so a new CometChat app doesn't clear them.
 Pause other writers that create, replace or change groups in the destination during import. Run one importer at a time. Use a separate folder for each source app and destination CometChat App ID and region,
 including separate rehearsal and production folders. Keep `not-removed.json` with the app that created it.
 
@@ -1011,21 +998,6 @@ function assertNoClashes(ids, reserved = []) {
     const converted = toCometChatId(id);
     if (seen.has(converted)) throw new Error(`${id} and ${seen.get(converted)} both become ${converted}`);
     seen.set(converted, id);
-  }
-}
-
-// Earlier copies kept numeric aliases such as 01 as literal UIDs and GUIDs. Do not resume into
-// an app with one of those records: creating a second identity would split its membership and history.
-async function checkEarlierNumericIds(kind, originals) {
-  for (const original of new Set(originals)) {
-    const old = String(original);
-    if (old.length > 100 || !/^-?\d+(?:e-?\d+)?$/.test(old) || toCometChatId(old) === old) continue;
-    const value = old === '0' ? '0,0' : encodeURIComponent(old); // a single zero disables the filter
-    const filter = kind === 'users' ? `uids=${value}&withDeactivated=true` : `guids=${value}`;
-    const found = await cometchat('GET', `/${kind}?${filter}&perPage=1`);
-    if (!Array.isArray(found) || found.length) {
-      throw new Error(`Previous numeric identity ${kind}/${old} could not be excluded. Reconcile its mapping or use a fresh destination before importing.`);
-    }
   }
 }
 
@@ -1091,7 +1063,6 @@ function loadRemovalJournal() {
   if (!journalScope.appId || !journalScope.region) throw new Error('Set the destination CometChat App ID and region before importing');
   if (!existsSync('not-removed.json')) return [];
   const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
-  if (Array.isArray(journal) && journal.length === 0) return []; // empty legacy journal
   if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
       journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
     throw new Error('Verify the provider, CometChat App ID and region of not-removed.json. Use a separate folder for each destination.');
@@ -1137,8 +1108,6 @@ for (const m of [...conversations.values()].flat().filter(imported)) {
 }
 assertNoClashes([...users.keys()], [SYSTEM_UID]);
 assertNoClashes([...groupIds]);
-await checkEarlierNumericIds('users', [...users.keys(), ...savedRemovals.map((row) => row.uid)]);
-await checkEarlierNumericIds('groups', [...groups.map((g) => g.id), ...savedRemovals.map((row) => row.guid)]);
 const expectedGroups = groups.map((g) => [toCometChatId(g.id), g.id]);
 await assertGroupsAreOurs(expectedGroups, 'agoraGroupId');
 
@@ -1184,6 +1153,10 @@ await importAll('groups', groupEntries, (g) => g.guid);
 // A concurrent create can return ERR_GUID_ALREADY_EXISTS after the first check. Verify the stored groups before dependent writes.
 await assertGroupsAreOurs(expectedGroups, 'agoraGroupId', true);
 
+// Deactivated at the end. Deactivating a user removes them from the groups they're members of (a ban stays), so their
+// bans are imported but their memberships aren't: a repeated run would add those back.
+const inactive = new Set([...users.values()].filter((u) => u.activated === false || u.deleted).map((u) => toCometChatId(u.username)));
+
 for (const g of groups) {
   const guid = toCometChatId(g.id);
   const owner = ownerOf(g);
@@ -1192,7 +1165,7 @@ for (const g of groups) {
     .filter((id) => toCometChatId(id) !== owner) // the group import already made the owner an admin
     .map((id) => member(toCometChatId(id), { scope: g.admins.includes(id) ? 'admin' : 'participant' }));
   for (const id of g.banned) entries.push(member(toCometChatId(id), { scope: 'participant', isBanned: true }));
-  await importAll('members', entries, (e) => e.memberId);
+  await importAll('members', entries.filter((e) => e.isBanned || !inactive.has(e.uid)), (e) => e.memberId);
 }
 
 const notImported = []; // messages left out on purpose, and why
@@ -1279,10 +1252,6 @@ for (const u of agoraUsers) {
   if (failed.length) throw new Error(`${uid} couldn't block ${failed.join(', ')}: ${JSON.stringify(result)}`);
 }
 
-// Users banned from the app (activated: false) and users deleted from Agora are deactivated in CometChat.
-const inactive = [...users.values()].filter((u) => u.activated === false || u.deleted).map((u) => toCometChatId(u.username));
-if (inactive.length) await cometchat('DELETE', '/users', { uidsToDeactivate: inactive });
-
 const tooOldCount = tooOld.reduce((sum, c) => sum + c.messages, 0);
 console.log(`${tooOldCount} messages older than your app's archival period were left out`, tooOld);
 if (nearCutoff > 0) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
@@ -1295,6 +1264,10 @@ if (notRemoved.length) {
   console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
   throw new Error('Some former members are still in their groups: run the import again to remove them');
 }
+
+// Users banned from the app (activated: false) and users deleted from Agora are deactivated in CometChat: last, once
+// the run has nothing left to retry.
+if (inactive.size) await cometchat('DELETE', '/users', { uidsToDeactivate: [...inactive] });
 ```
 
 Things to know about the import:
@@ -1305,7 +1278,9 @@ Things to know about the import:
 - **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
   once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
   Banned and deleted Agora users count too, because their old messages need a sender, and deactivating users in
-  CometChat doesn't free room.
+  CometChat doesn't free room. They're deactivated at the end of a run
+  that has nothing left to retry, and they aren't added to groups as members, because deactivating a user removes
+  them from their groups. Their group bans are still imported.
 - **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
   CometChat support to turn it on.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default; CometChat can
@@ -1334,12 +1309,7 @@ Things to know about the import:
   removal fails, the import still tries the others, lists the failures at
   the end and stops with an error. Run it again from the same folder. The import saves failures in `not-removed.json`
   and retries them even after their messages leave the export. A journal for a different provider, App ID or region
-  stops the import and stays intact. An older nonempty array also stops the import. Back it up and verify its original
-  provider, destination App ID and region from your migration records. Check each destination group’s ownership
-  metadata against the original Agora group ID and confirm the saved UID against its current source membership
-  before wrapping the entries as `{ "provider": "agora", "appId": "...", "region": "...", "entries": [...] }`.
-  Keep each `guid` and `uid` and set `source` to the verified original group ID. If ownership cannot be established,
-  retain the old file for investigation and use a separate folder for the new import. A member who rejoined keeps access to the group and its history.
+  stops the import and stays intact. A member who rejoined keeps access to the group and its history.
   Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
   `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
 - **Chat rooms and threads** aren't imported. Chat rooms have no lasting member list; to keep one, create a public group
@@ -1373,12 +1343,23 @@ the verified export window in `agora-freeze-hours/` before they expire. Keep tha
 `agora-freeze.json` together in private storage. Both phases resume from the first unfinished hour using the original
 freeze time. If an unfinished hour has expired, recover it from your independent archive and reconcile the gap before importing. Copy any files close to your attachment retention limit to private storage before the wait as well.
 Once the final frozen hour has **ended and had another 24 hours to settle**, run `node migrate.mjs --final` from
-the same folder. Run this phase promptly, while the remaining hours are still inside your entitlement. It combines
-the snapshot with every remaining hour through freeze, checks for provider errors and deduplicates by message ID.
-The completed hours are saved before user and group export so subsequent import retries can reuse them.
+the same folder. It refuses to start sooner.
+
+<Warning>
+**This switchover stops chat for about a day.** From the freeze until `--final` has finished importing, users can't
+chat: Agora writes each hour's history file only after the hour ends and can take up to 24 hours to finish it, so
+`--final` can start only about 25 hours after the freeze, and the import takes time on top of that. `--final` also has
+a deadline: it reads the last day before the freeze from Agora, and those hours expire once they leave the export
+window. With the default 3-day window, run it within about 46 hours of the freeze (about `AGORA_HISTORY_DAYS` × 24 − 26
+hours in general). If an hour has expired, recover it from your independent archive. If your app can't stop chat for
+that long, keep both systems in sync instead, as described below.
+</Warning>
+
+`--final` combines the snapshot with every remaining hour through freeze, checks for provider errors and deduplicates by
+message ID. The completed hours are saved before user and group export so subsequent import retries can reuse them.
 Reconcile the oldest and newest expected message IDs and counts against your source records. Resolve newly writable
-muted memberships before release and require users to update. Rerunning into an existing app does not apply later
-edits, recalls or membership changes.
+muted memberships before release and require users to update. Rerunning into an existing app does not apply later edits,
+recalls or membership changes.
 
 If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new Agora
 message to CometChat (with Agora's message webhook), and each CometChat message back to Agora. The

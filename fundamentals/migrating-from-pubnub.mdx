@@ -246,6 +246,9 @@ CometChatUIKit.init(settings)
       await CometChatUIKit.loginWithAuthToken(authToken);
     }
     createRoot(document.getElementById('root')!).render(<App />);
+  })
+  .catch((err) => {
+    console.error('Chat could not start', err); // show your own error screen: the chat needs a CometChat login
   });
 ```
 
@@ -483,8 +486,9 @@ The two SDKs behave differently in a few places:
 **Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
 with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
 what you need, keep the export files secure, and delete them once you've checked the import. Keep the copied files that
-imported messages, profile pictures or group icons link to, and keep them secure too; delete any other copies with the
-export files. Create your CometChat app in the region where your users' data needs to be stored.
+imported messages link to, and keep them secure too; delete any other copies with the export files. Profile pictures
+keep the links your app set in PubNub, so each one works only while its link does. Create your CometChat app in the
+region where your users' data needs to be stored.
 </Note>
 
 Export your data with PubNub's JavaScript SDK and import it with the CometChat [Data Import API](/rest-api/data-import).
@@ -555,9 +559,16 @@ const listUsers = () => listAll((next) => pubnub.objects.getAllUUIDMetadata({
   include: { customFields: true }, limit: 100, page: { next },
 }));
 
-const listChannels = async () => (await listAll((next) => pubnub.objects.getAllChannelMetadata({
-  include: { customFields: true }, limit: 100, page: { next },
-}))).filter((c) => !c.id.startsWith(INTERNAL));
+// A channel deleted with the soft delete of a Chat SDK version before 1.0.0 keeps its metadata, with the status
+// "deleted". It's left out, and listed.
+const deletedChannels = [];
+const listChannels = async () => {
+  const all = (await listAll((next) => pubnub.objects.getAllChannelMetadata({
+    include: { customFields: true }, limit: 100, page: { next },
+  }))).filter((c) => !c.id.startsWith(INTERNAL));
+  for (const c of all) if (c.status === 'deleted') deletedChannels.push(c.id);
+  return all.filter((c) => c.status !== 'deleted');
+};
 
 const listMembers = (channel) => listAll((next) => pubnub.objects.getChannelMembers({
   channel, include: { customFields: true, statusField: true }, limit: 100, page: { next },
@@ -800,10 +811,6 @@ failed, so you can fix them and run the import again safely. Copy it from
 along with the `cometchat()` helper from [Replace the access-token endpoint](#replace-the-access-token-endpoint).
 
 Use a separate working folder for each source and destination app. Run one importer at a time in that folder.
-If an older `not-removed.json` contains pending removals, back it up and verify the original provider, CometChat App ID,
-region and source room IDs. Wrap the verified entries as
-`{ "provider": "pubnub", "appId": "...", "region": "...", "entries": [...] }`. Preserve each saved `guid` and `uid`
-and set its `source` to the original provider room ID.
 
 ```js
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -824,7 +831,6 @@ const journalScope = { provider: 'pubnub', appId: COMETCHAT_APP_ID, region: COME
 function loadRemovalJournal() {
   if (!existsSync('not-removed.json')) return { entries: [] };
   const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
-  if (Array.isArray(journal) && journal.length === 0) return { entries: [] }; // empty legacy file
   if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
       journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
     throw new Error('Check the original provider, CometChat App ID and region for not-removed.json. Use a separate folder for each import.');
@@ -944,7 +950,10 @@ const trimmed = [...userEntries, ...groupEntries].filter((e) => ['pubnubCustomOm
 
 for (const c of groupChannels) {
   const guid = toCometChatId(c.id);
-  const ids = new Set([...c.members.filter((m) => isJoined(m, c)).map((m) => m.uuid.id), ...c.banned]);
+  // A soft-deleted user is deactivated at the end, which removes them from the groups they're members of (a ban
+  // stays): import their bans, not their memberships, or a repeated run would add those back.
+  const ids = new Set([...c.members.filter((m) => isJoined(m, c) && users.get(m.uuid.id)?.status !== 'deleted')
+    .map((m) => m.uuid.id), ...c.banned]);
   await importAll('members', [...ids].map((id) => {
     const uid = toCometChatId(id);
     return { memberId: `${guid}_member_${uid}`, guid, uid, scope: 'participant', isBanned: c.banned.includes(id) || undefined };
@@ -1056,10 +1065,6 @@ for (const [guid, { source }] of [...toRetry]) {
   }
 }
 
-// Users deleted with the Chat SDK's soft delete are deactivated in CometChat.
-const inactive = [...users.values()].filter((u) => u.status === 'deleted').map((u) => toCometChatId(u.id));
-if (inactive.length) await cometchat('DELETE', '/users', { uidsToDeactivate: inactive });
-
 const tooOldTotal = leftOut.reduce((sum, c) => sum + c.messages, 0);
 console.log(`${tooOldTotal} messages older than your app's archival period were left out`, leftOut);
 if (nearCutoff) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
@@ -1071,10 +1076,16 @@ const pendingPosters = channels.filter((c) => !isPublic(c)).flatMap((c) => c.mem
   .filter((m) => !isJoined(m, c) && c.messages.some((x) => x.uuid === m.uuid.id))
   .map((m) => ({ channel: c.id, user: m.uuid.id })));
 if (pendingPosters.length) console.log(`${pendingPosters.length} pending invitees have posts in the imported history of private groups but aren't members; check whether they should be, and add them in CometChat`, pendingPosters);
+if (deletedChannels.length) console.log(`${deletedChannels.length} soft-deleted channels were left out`, deletedChannels);
 if (notRemoved.length) {
   console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
   throw new Error('Some former members are still in their groups: run the import again to remove them');
 }
+
+// Users deleted with the soft delete of a Chat SDK version before 1.0.0 (status "deleted") are deactivated in
+// CometChat, last, once the run has nothing left to retry. Deactivating a user also removes them from their groups.
+const inactive = [...users.values()].filter((u) => u.status === 'deleted').map((u) => toCometChatId(u.id));
+if (inactive.length) await cometchat('DELETE', '/users', { uidsToDeactivate: inactive });
 ```
 
 Things to know about the import:
@@ -1092,6 +1103,11 @@ Things to know about the import:
   replies to an older message are still imported, and its older replies are counted with it. To bring older history, contact CometChat.
 - **Only channels in App Context are found.** PubNub can't list the channels that have history. If your app published
   to channels without App Context metadata, add their names to `channels` yourself (`{ id, name }`).
+- **Soft-deleted channels and users.** Chat SDK versions before 1.0.0 could soft-delete a channel or a user, which
+  keeps its metadata with the status `deleted` (from 1.0.0, deleting is permanent). A soft-deleted channel is left out
+  and listed. A soft-deleted user is imported, so their messages keep their sender, and deactivated at the end of a run
+  that has nothing left to retry. Deactivating a user removes them from their groups, so the import doesn't add them as
+  members; their group bans are still imported.
 - **Public channels become private groups** unless you set `PUBLIC_CHANNELS_ARE_OPEN` to `true`. A public CometChat
   group can be found, read and joined by every user of your app, so set it only if Access Manager lets anyone read your
   public channels.
