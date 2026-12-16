@@ -48,7 +48,9 @@ app, on the server and in the import, so the same PubNub ID always becomes the s
 ```js title="chat-ids.js"
 export function toCometChatId(id) {
   const raw = String(id);
-  let out = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  // Only A-Z is lowercased. a-z, 0-9, `_` and `-` stay; any other character becomes `_`, one per UTF-16 code unit
+  // (so `😀` gives `__`). Port it exactly that way, so every platform makes the same IDs.
+  let out = raw.replace(/[A-Z]/g, (c) => c.toLowerCase()).replace(/[^a-z0-9_-]/g, '_');
   // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
   // app_system is CometChat's own user, so it is treated as changed.
   if (out !== raw || out.length > 100 || out === 'app_system') {
@@ -350,9 +352,9 @@ export function ChatScreen() {
 </CodeGroup>
 
 Keep your routes. A route like `/channels/:id` can stay as it is: convert the channel ID with `toCometChatId()` and
-existing links keep working after the import. A direct channel has no group, so keep the list of those channels from
-the import on your server and open the conversation with the other member instead. Move the colours and fonts you set
-with PubNub's theme and CSS variables to the UI Kit's [theming](/ui-kit/react/theming).
+existing links keep working after the import. A direct channel has no group, so keep the list of those channels that the
+import writes to `direct-channels.json` on your server, and open the conversation with the other member instead. Move
+the colours and fonts you set with PubNub's theme and CSS variables to the UI Kit's [theming](/ui-kit/react/theming).
 
 PubNub's `ChannelList` could show channels the user belongs to that have no messages yet. `CometChatConversations` lists a
 conversation only once it has a message, so a group with imported members and no messages isn't there until someone
@@ -460,7 +462,8 @@ For a one-to-one conversation (a Chat SDK direct channel), use the other user's 
 `new CometChat.MessagesRequestBuilder().setUID(otherUid)`, and in the listener show a message whose receiver type is
 `CometChat.RECEIVER_TYPE.USER` and that is from the other user, or to them (a message this user sent from another
 device): `message.getSender().getUid() === otherUid || message.getReceiverId() === otherUid`. Those channels have no
-group, so open the conversation with the other member instead. Keep the list of them from the import on your server if your app links to channels by name.
+group, so open the conversation with the other member instead. Keep the list of them that the import writes to
+`direct-channels.json` on your server if your app links to channels by name.
 
 The two SDKs behave differently in a few places:
 
@@ -643,9 +646,11 @@ async function listMessages(channel, since) {
 Files shared through PubNub are kept in PubNub's storage only for your keyset's file retention period. Download each one
 while you export, store it somewhere you control, and import that URL. Download with `downloadFile()`, not the file's
 URL: if the client has your `cryptoModule`, it decrypts the file. A decrypted file comes back without its MIME type, so
-`keepFile()` takes it from the message or the file name. `storeFile()` stands for your own storage upload, such as S3
-or Google Cloud Storage. It returns the file's permanent URL; store each file under a fixed key, so running the import
-again replaces the file instead of adding a copy.
+`keepFile()` takes it from the message or the file name. `storeFile()` stands for your own storage upload, such as S3 or
+Google Cloud Storage. It returns the file's permanent URL. The URL must not be one that anyone can work out from the
+key, because users can see the IDs the keys are made from: name the stored file after an HMAC of the key, made with a
+secret only your server has, so the name can't be guessed but stays the same when the import runs again. Store each file
+under a fixed key, so running the import again replaces the file instead of adding a copy.
 
 ```js
 const missingFiles = []; // files PubNub no longer has
@@ -850,8 +855,26 @@ for (const { guid, source, uid } of savedJournal.entries) {
   toRetry.get(guid).uids.push(uid);
 }
 
-// A public CometChat group can be found, read and joined by every user of your app. Set this to true only if
-// Access Manager lets anyone read your public PubNub channels; otherwise they become private groups.
+// The users already in your CometChat app, deactivated ones included. Only the others are sent: once the app is full,
+// CometChat refuses every user import request with HTTP 402, even one whose users all exist, and every user in a
+// request counts toward the limit before CometChat checks whether it exists.
+// 1,000 users a page (the most CometChat allows), one request a second to stay under its rate limit. AI agents (role
+// @agentic) are listed only when you ask for that role, so they are listed separately.
+async function existingUids() {
+  const uids = new Set();
+  for (const role of ['', '&role=%40agentic']) {
+    for (let page = 1; ; page++) {
+      const users = await cometchat('GET', `/users?withDeactivated=true&perPage=1000&page=${page}${role}`);
+      await new Promise((resolve) => setTimeout(resolve, 1000)); // after every request, the last one too
+      if (!users.length) break;
+      for (const u of users) uids.add(u.uid);
+    }
+  }
+  return uids;
+}
+
+// A public CometChat group can be found and joined by every user of your app, and its members can read it. Set this to
+// true only if Access Manager lets anyone read your public PubNub channels; otherwise they become private groups.
 const PUBLIC_CHANNELS_ARE_OPEN = false;
 const isPublic = (c) => c.type === 'public' && PUBLIC_CHANNELS_ARE_OPEN;
 
@@ -908,6 +931,9 @@ for (const c of channels) {
   }
 }
 const direct = findDirectChannels(channels);
+// The channels that become one-to-one conversations, with their two users: keep this file for your channel links.
+writeFileSync('direct-channels.json', JSON.stringify(channels.filter((c) => direct.has(c.id))
+  .map((c) => ({ channel: c.id, uids: c.members.map((m) => toCometChatId(m.uuid.id)) })), null, 2));
 const groupChannels = channels.filter((c) => !direct.has(c.id));
 assertNoClashes([...users.keys()], [SYSTEM_UID]);
 assertNoClashes(groupChannels.map((c) => c.id));
@@ -930,7 +956,8 @@ for (const u of users.values()) {
       u.custom ?? {}, name),
   });
 }
-await importAll('users', userEntries, (u) => u.uid);
+const existing = await existingUids();
+await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) => u.uid);
 
 const groupEntries = groupChannels.map((c) => {
   const name = c.name || c.id;
@@ -943,8 +970,10 @@ const groupEntries = groupChannels.map((c) => {
   };
 });
 await importAll('groups', groupEntries, (g) => g.guid);
-// Users and groups whose PubNub fields didn't all fit in CometChat's metadata.
-const trimmed = [...userEntries, ...groupEntries].filter((e) => ['pubnubCustomOmitted', 'omittedCustomCount', 'descriptionOmitted', 'emailOmitted', 'externalIdOmitted']
+// Users and groups whose PubNub fields, or full name, didn't all fit in CometChat's metadata.
+const omittedFlags = ['pubnubCustomOmitted', 'omittedCustomCount', 'fullNameOmitted', 'descriptionOmitted',
+  'emailOmitted', 'externalIdOmitted'];
+const trimmed = [...userEntries, ...groupEntries].filter((e) => omittedFlags
   .some((k) => e.metadata?.[k]))
   .map((e) => e.uid ?? e.guid);
 
@@ -1070,7 +1099,10 @@ console.log(`${tooOldTotal} messages older than your app's archival period were 
 if (nearCutoff) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
 if (tooBig.length) console.log(`${tooBig.length} messages were over CometChat's size limits and were left out`, tooBig);
 if (trimmedMessages.length) console.log(`${trimmedMessages.length} messages were imported without some of their fields, which were too big`, trimmedMessages);
-if (trimmed.length) console.log(`${trimmed.length} users and groups had PubNub fields left out of their metadata (too big)`, trimmed);
+if (trimmed.length) {
+  console.log(`${trimmed.length} users and groups had PubNub fields or their full name left out of their metadata`
+    + ' (too big)', trimmed);
+}
 if (missingFiles.length) console.log(`${missingFiles.length} files were no longer in PubNub and were left out`, missingFiles);
 const pendingPosters = channels.filter((c) => !isPublic(c)).flatMap((c) => c.members
   .filter((m) => !isJoined(m, c) && c.messages.some((x) => x.uuid === m.uuid.id))
@@ -1109,26 +1141,31 @@ Things to know about the import:
   that has nothing left to retry. Deactivating a user removes them from their groups, so the import doesn't add them as
   members; their group bans are still imported.
 - **Public channels become private groups** unless you set `PUBLIC_CHANNELS_ARE_OPEN` to `true`. A public CometChat
-  group can be found, read and joined by every user of your app, so set it only if Access Manager lets anyone read your
-  public channels.
+  group can be found and joined by every user of your app, so set it only if Access Manager lets anyone read your public
+  channels. Only a group's members can read its messages, in a public group too. A user who isn't a member yet has to
+  join first, with `CometChat.joinGroup(guid, CometChat.GROUP_TYPE.PUBLIC, '')` (a group's `getHasJoined()` says whether
+  they are a member).
 - **Groups are owned by a system user.** PubNub doesn't record who created a channel, so every group is owned by
   `pubnub-system` and everyone else is a participant. To give someone admin rights, import them with the `admin` or
   `moderator` scope, or change their scope after the import.
-- **Former members stay out.** Importing a message from someone who isn't a member adds them to the group, so the
-  import removes them again afterwards. A removal can leave a "kicked" action message in the group. With **Include Group
-  Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
-  a group's latest activity in the conversation list can be the removal of a former member, counted as unread. If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry the entries
-  in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its current
-  participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. In public groups, everyone who posted stays a
-  member, because anyone could post in an open public channel. The Chat SDK leaves every invited user pending until
-  they call `join()`, including the users added by `createGroupConversation()`. In private groups,
-  pending users aren't imported as members, even if they posted: PubNub keeps no reliable record of when the current
-  invitation was made, so an old post can't tell a new invitee from a former member. The import lists the pending
-  users with posts in the imported history; check whether they should be members and add them in CometChat, and
-  invite the others again if you still want them. In an open public group, a pending user who posted stays a member
-  like any other poster. Both users of a direct channel are imported, invited or not.
-  Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
-  `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
+- **Former members stay out.** Importing a message from someone who isn't a member adds them to the group, so the import
+  removes them again afterwards. The messages they sent stay in the group. A removal can leave a "kicked" action message
+  in the group. With **Include Group Actions** on, as it is by default (see [Chat
+  settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest activity in
+  the conversation list can be the removal of a former member, counted as unread. If a removal fails, the import still
+  tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry
+  the entries in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its
+  current participants keep access to the earlier group history. A saved group that was deleted since, or is no longer
+  the group the import made, is left alone and dropped from the file. In public groups, everyone who posted stays a
+  member, because anyone could post in an open public channel. The Chat SDK leaves every invited user pending until they
+  call `join()`, including the users added by `createGroupConversation()`. In private groups, pending users aren't
+  imported as members, even if they posted: PubNub keeps no reliable record of when the current invitation was made, so
+  an old post can't tell a new invitee from a former member. The import lists the pending users with posts in the
+  imported history; check whether they should be members and add them in CometChat, and invite the others again if you
+  still want them. In an open public group, a pending user who posted stays a member like any other poster. Both users
+  of a direct channel are imported, invited or not. Removing members needs a plan that lets you kick and ban members: on
+  one that doesn't, each removal fails with `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that
+  people have left.
 - **Bans and mutes.** Chat SDK bans are imported as group bans. Mutes have no import field. A moderator's channel mute
   (`setRestrictions()` with `mute`) is meant to stop a user posting while they can still read, which isn't what muting
   does in CometChat (it changes notifications, not who can post), so decide how to handle those users; a ban also stops them reading the
