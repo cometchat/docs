@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseFrontmatter, collectSections, oneLine, build } from './generate-llms.mjs';
 import { checkCorpus } from './check-full-corpus.mjs';
+import { validateFacts, formatFact } from './facts.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./generate-llms.mjs', import.meta.url));
 
@@ -316,4 +317,111 @@ test('a group split by its subgroups gets one heading, with its pages in nav ord
   assert.equal(section.match(/#### Features\n/g).length, 1, section);
   assert.equal(section.match(/#### Features › Extensions\n/g).length, 1, section);
   assert.match(section, /#### Features\n\n- \[F1\][^\n]*\n- \[F2\][^\n]*\n\n#### Features › Extensions\n\n- \[E1\][^\n]*\n- \[E2\]/);
+});
+
+const javascriptFacts = JSON.parse(fs.readFileSync(new URL('./facts/javascript.json', import.meta.url), 'utf8'));
+
+test('JavaScript facts have the agreed thirteen keys and versioned public references', () => {
+  assert.equal(validateFacts(javascriptFacts), javascriptFacts);
+  assert.equal(javascriptFacts.package, '@cometchat/chat-sdk-javascript');
+  assert.match(javascriptFacts.version, /^\d+\.\d+\.\d+$/);
+  assert.deepEqual(Object.keys(javascriptFacts.facts).sort(), [
+    'messages.setLimit', 'conversations.setLimit', 'entities.setLimit', 'users.setUIDs',
+    'media.attachments', 'media.fileSize', 'connection.handlers', 'session.loggedInUser',
+    'receipts.receiver', 'groups.memberScopes', 'errors.rateLimit', 'listeners.beforeInit',
+    'messages.updatedAfter',
+  ].sort());
+  for (const [key, row] of Object.entries(javascriptFacts.facts)) {
+    if (key === 'users.setUIDs') {
+      assert.equal(row.sourceRef, 'server');
+      assert.equal(row.serverSide, true);
+    } else {
+      assert.equal(row.serverSide, false);
+      assert.ok(row.sourceRef.startsWith(`${javascriptFacts.package}@${javascriptFacts.version} `), key);
+      assert.match(row.sourceRef, /CometChat\.d\.ts:\d+|CometChat\.js:1 search \S+/, key);
+    }
+  }
+});
+
+test('facts schema rejects malformed envelopes and every missing or extra row field', () => {
+  for (const field of ['package', 'version', 'facts']) {
+    const data = structuredClone(javascriptFacts);
+    delete data[field];
+    assert.throws(() => validateFacts(data), TypeError, `missing ${field}`);
+  }
+  for (const field of ['package', 'version']) {
+    for (const value of ['', ' ', null, 1]) {
+      assert.throws(() => validateFacts({ ...javascriptFacts, [field]: value }), TypeError);
+    }
+  }
+  for (const data of [null, [], {}, { ...javascriptFacts, extra: true }]) {
+    assert.throws(() => validateFacts(data), TypeError);
+  }
+  for (const facts of [null, [], {}, 'facts']) {
+    assert.throws(() => validateFacts({ ...javascriptFacts, facts }), TypeError);
+  }
+  const row = javascriptFacts.facts['messages.setLimit'];
+  const invalidRows = [null, [], 100, '100', { ...row, extra: true }];
+  for (const field of ['value', 'sourceRef', 'serverSide']) {
+    const missing = { ...row };
+    delete missing[field];
+    invalidRows.push(missing);
+  }
+  for (const sourceRef of ['', ' ', null, 1]) invalidRows.push({ ...row, sourceRef });
+  for (const serverSide of [undefined, null, 'false', 0, 1]) invalidRows.push({ ...row, serverSide });
+  for (const invalid of invalidRows) {
+    assert.throws(() => validateFacts({ ...javascriptFacts, facts: { example: invalid } }), TypeError);
+  }
+  assert.throws(() => validateFacts({ ...javascriptFacts, facts: { ' ': row } }), TypeError);
+});
+
+test('JavaScript limit and upload facts retain numeric values and configurable defaults', () => {
+  const value = (key) => javascriptFacts.facts[key].value;
+  assert.deepEqual(value('messages.setLimit'), { maximum: 100 });
+  assert.deepEqual(value('conversations.setLimit'), {
+    required: true, maximum: 50, default: null,
+    unsetErrorTemplate: 'METHOD_COMPULSORY', unsetErrorCode: 'SET_LIMIT_IS_COMPULSORY',
+  });
+  assert.deepEqual(value('entities.setLimit'), {
+    users: { required: true, maximum: 100 },
+    groups: { required: true, maximum: 100 },
+    groupMembers: { required: true, maximum: 100 },
+  });
+  assert.deepEqual(value('users.setUIDs'), { maximum: 25 });
+  assert.deepEqual(value('media.attachments'), { default: 10, setting: 'file.count.max' });
+  assert.deepEqual(value('media.fileSize'), { defaultBytes: 104857600, display: '100 MB', setting: 'file.size.max' });
+});
+
+test('JavaScript contract facts preserve names, rejection branches and typing differences', () => {
+  const value = (key) => javascriptFacts.facts[key].value;
+  assert.deepEqual(value('connection.handlers'), ['inConnecting', 'onConnected', 'onDisconnected', 'onFeatureThrottled']);
+  assert.deepEqual(value('session.loggedInUser'), {
+    method: 'getLoggedinUser()', resolves: ['User', null], missingUser: { resolves: null },
+    asynchronousStorageReadFailure: { resolves: null },
+    synchronousStorageAccessException: { rejects: 'CometChatException' },
+    inFlightOfflineStartChain: { forwardsRejection: true }, internalMethod: 'getLoggedInUser',
+  });
+  assert.deepEqual(value('receipts.receiver'), { model: 'MessageReceipt', getter: 'getReceiver()', absentGetter: 'getReceiverId()' });
+  assert.deepEqual(value('groups.memberScopes'), { accepted: ['admin', 'moderator', 'participant'], rejected: ['member'] });
+  assert.equal(value('errors.rateLimit'), 'ERR_TOO_MANY_REQUESTS');
+  assert.deepEqual(value('listeners.beforeInit'), {
+    registrationBeforeInit: true, operationalCallsRequireInit: true, operationalExamples: ['login', 'messaging'],
+  });
+  assert.deepEqual(value('messages.updatedAfter'), { runtimeTimestampType: 'number', declaredParameterType: 'string' });
+});
+
+test('formatFact marks only server-enforced facts and renders compound values deterministically', () => {
+  assert.equal(formatFact(javascriptFacts.facts['errors.rateLimit']), 'ERR_TOO_MANY_REQUESTS');
+  assert.equal(formatFact(javascriptFacts.facts['users.setUIDs']), '{"maximum":25} (enforced by the server)');
+  const row = {
+    value: { z: [{ y: 2, a: null }, true], a: { z: 3, b: 'text' } },
+    sourceRef: 'server', serverSide: false,
+  };
+  const original = structuredClone(row);
+  const rendered = '{"a":{"b":"text","z":3},"z":[{"a":null,"y":2},true]}';
+  assert.equal(formatFact(row), rendered);
+  assert.equal(formatFact({ ...row, serverSide: true }), `${rendered} (enforced by the server)`);
+  assert.equal(formatFact({ ...row, value: null }), 'null');
+  assert.deepEqual(row, original);
+  assert.throws(() => formatFact({ ...row, serverSide: 'true' }), TypeError);
 });
