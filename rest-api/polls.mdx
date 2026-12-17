@@ -1,0 +1,127 @@
+---
+title: "Overview"
+description: "Send CometChat polls with the REST API, let users vote, manage poll options and list voters in user and group chats."
+---
+
+A **Poll** is a message with category `message` and type `poll`. It carries a question and 2 to 25 options. Users vote on options, can add options when the poll allows it, and the poll closes by hand or at a set time.
+
+### Send a poll
+
+Send it with [Send message](/rest-api/messages/send-message) (or [Send threaded message](/rest-api/messages/send-threaded-message)), with the poll in `data.poll`:
+
+```json
+{
+  "receiver": "cometchat-guid-1",
+  "receiverType": "group",
+  "category": "message",
+  "type": "poll",
+  "data": {
+    "poll": {
+      "question": "Where should we go for lunch?",
+      "options": ["Pizza", { "text": "Sushi", "metadata": { "emoji": "🍣" } }, "Tacos"],
+      "maxNumberOfVotesPerUser": 2,
+      "lockVotes": false,
+      "anonymous": false,
+      "allowAddOptions": true,
+      "startsAt": 1797490000,
+      "endsAt": 1797500000
+    }
+  }
+}
+```
+
+| Field | Default | Rules |
+| ----- | ------- | ----- |
+| `question` | required | Non-empty, at most 1000 characters. |
+| `options` | required | 2 to 25 options. Each is a string or `{ "text", "metadata" }`. Text is non-empty, at most 255 characters and unique in the poll (case-sensitive). `metadata` is a JSON object of at most 2048 bytes. |
+| `maxNumberOfVotesPerUser` | `1` | From 1 to the number of options. With 1, a new vote replaces the user's earlier vote. |
+| `lockVotes` | `false` | Votes cannot be removed or changed once cast. |
+| `anonymous` | `false` | Voters are never shown to users. |
+| `allowAddOptions` | `false` | Any participant can add options. The creator always can. |
+| `startsAt` | none | Unix time voting opens, at most one year ahead. A time already passed opens the poll at once. |
+| `endsAt` | none | Unix time the poll closes, at most one year ahead. Must be in the future and after `startsAt`. |
+
+Any other key in `data` is ignored, and `data.text` is set to the question. A poll cannot be sent to `multipleReceivers` and cannot be edited: [Update message](/rest-api/messages/update-message) returns `ERR_POLL_NOT_EDITABLE`. An invalid poll, including an `endsAt` that has already passed, returns `ERR_POLL_INVALID_DATA` with the field and reason in `error.details`. The limits on options, text length and metadata size can differ by plan.
+
+### The poll on a message
+
+Every read of a poll message (get, list, thread, search, pinned and saved messages) returns the current poll in `data.poll`:
+
+```json
+"poll": {
+  "question": "Where should we go for lunch?",
+  "options": [
+    { "id": "1", "text": "Pizza", "type": "text" },
+    { "id": "2", "text": "Sushi", "type": "text", "metadata": { "emoji": "🍣" } },
+    { "id": "4", "text": "Burgers", "type": "text", "addedBy": "cometchat-uid-2" }
+  ],
+  "maxNumberOfVotesPerUser": 2,
+  "lockVotes": false,
+  "anonymous": false,
+  "allowAddOptions": true,
+  "endsAt": 1797500000,
+  "results": {
+    "options": {
+      "1": { "count": 3, "votedByMe": true, "voters": [{ "uid": "cometchat-uid-1", "name": "Andrew Joseph" }] },
+      "2": { "count": 0, "votedByMe": false, "voters": [] },
+      "4": { "count": 1, "votedByMe": false, "voters": [{ "uid": "cometchat-uid-2", "name": "George Alan" }] }
+    },
+    "totalVotes": 4,
+    "closed": false,
+    "started": true
+  }
+}
+```
+
+- `options` are in display order. Option ids never change and are never reused.
+- `votedByMe` is about the caller and appears only in the caller's own responses.
+- `voters` shows the newest 4 voters per option. It is never present on anonymous polls. For calls on behalf of a user, it appears only when the user is in the conversation and allowed to list voters.
+- `closed` is true once the poll was closed or its `endsAt` has passed. `started` is false until `startsAt`.
+- `startsAt`, `endsAt`, `metadata`, `addedBy` and `editedAt` are present only when set. `addedBy` is never present on anonymous polls.
+
+### Key behaviors
+
+- **Counts on vote responses.** [Vote](/rest-api/polls/vote-poll), [remove vote](/rest-api/polls/unvote-poll) and [submit votes](/rest-api/polls/submit-poll-votes) return the counts from **before** the request, with `votedByMe` already updated.
+- **Conversations.** The `lastMessage` of a conversation is a poll message with `data.text` only, without `data.poll`. Get the message to read the poll.
+- **Quoted polls.** A message quoting a poll carries the quoted poll without `votedByMe` or `voters`.
+- **Older clients.** Polls are not hidden from message lists. A client that does not know polls sees a message of type `poll` whose `data.text` is the question.
+- **Closing at `endsAt`.** A poll closes at its `endsAt`. Any vote or change after that returns `ERR_POLL_CLOSED`.
+- **Deleting.** Deleting a poll message deletes its options and votes. Poll actions on a deleted poll return `ERR_MESSAGE_ID_NOT_FOUND`.
+- **Polls turned off.** When polls are turned off for an app, sending a poll and every poll action return `ERR_POLLS_DISABLED`.
+- **Older API version.** The v2 API does not support polls: sending one returns `ERR_INVALID_MESSAGE_TYPE`.
+
+### Permissions
+
+Polls add these permissions to [roles and group scopes](/rest-api/rbac-overview). All are allowed by default, except that group participants cannot edit, delete or close polls:
+
+| Permission | Allows |
+| ---------- | ------ |
+| `createPoll` | Sending a poll. |
+| `votePoll` | Voting and submitting votes. |
+| `unvotePoll` | Removing a vote. |
+| `addPollOption` | Adding an option. |
+| `editPollOption` | Renaming and reordering options. |
+| `deletePollOption` | Deleting an option. |
+| `closePoll` | Closing a poll. |
+| `listPollVoters` | Listing voters and seeing `voters` on messages. |
+
+Without roles and permissions configured, anyone in the conversation can vote and add options (where the poll allows it). Only the creator, or a group admin or moderator, can edit, delete options or close the poll. Calls made as the app (Admin API without `onBehalfOf`) skip these checks.
+
+`poll` is also a new value for the `allowedMessageTypes` setting of `sendMessage`, `sendThreadedMessage` and `listMessages`.
+
+### Available operations
+
+| Operation | Method | Endpoint |
+| --------- | ------ | -------- |
+| [Vote on poll option](/rest-api/polls/vote-poll) | `POST` | `/messages/{id}/poll/options/{optionId}/votes` |
+| [Remove vote from poll option](/rest-api/polls/unvote-poll) | `DELETE` | `/messages/{id}/poll/options/{optionId}/votes` |
+| [Submit poll votes](/rest-api/polls/submit-poll-votes) | `PUT` | `/messages/{id}/poll/votes` |
+| [Add poll option](/rest-api/polls/add-poll-option) | `POST` | `/messages/{id}/poll/options` |
+| [Edit poll option](/rest-api/polls/edit-poll-option) | `PUT` | `/messages/{id}/poll/options/{optionId}` |
+| [Reorder poll options](/rest-api/polls/reorder-poll-options) | `PUT` | `/messages/{id}/poll/options/order` |
+| [Delete poll option](/rest-api/polls/delete-poll-option) | `DELETE` | `/messages/{id}/poll/options/{optionId}` |
+| [Close poll](/rest-api/polls/close-poll) | `POST` | `/messages/{id}/poll/close` |
+| [List poll votes](/rest-api/polls/list-poll-votes) | `GET` | `/messages/{id}/poll/votes` |
+| [List votes for poll option](/rest-api/polls/list-poll-option-votes) | `GET` | `/messages/{id}/poll/options/{optionId}/votes` |
+
+The same routes are available on behalf of a user at `/users/{uid}/messages/{id}/poll/...`.
