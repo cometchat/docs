@@ -1,13 +1,15 @@
 // Homepage hero: one copyable prompt that points a coding agent at cometchat.com/skill.md.
 // Options are limited to what @cometchat/skills can actually build.
 // index.mdx wraps this in <Visibility for="humans"> and gives agents the same instruction as text.
-export const HeroPrompt = () => {
+// chat-call.mdx and calls.mdx reuse it with defaultChoice ("chat" / "voice and video calling").
+export const HeroPrompt = ({ defaultChoice } = {}) => {
   const options = [
     { value: "chat", label: "Chat" },
     { value: "voice and video calling", label: "Voice & video calling" },
     { value: "chat and calling", label: "Chat & calling" },
   ];
-  const [choice, setChoice] = useState(options[0].value);
+  const initial = options.find((o) => o.value === defaultChoice) || options[0];
+  const [choice, setChoice] = useState(initial.value);
   const [status, setStatus] = useState("idle"); // idle | copied | failed
   const timer = useRef(null);
   const prompt = `Add ${choice} to my app: cometchat.com/skill.md`;
