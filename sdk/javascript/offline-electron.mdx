@@ -1,0 +1,253 @@
+---
+title: "Use Offline Support in Electron"
+sidebarTitle: "Electron"
+description: "Set up CometChat JavaScript SDK offline support in an Electron app: the SQLite driver, the main-process handlers, the preload (including sandboxed windows), encryption with the OS key store, and troubleshooting."
+---
+
+{/* TL;DR for Agents and Quick Reference */}
+<Accordion title="AI Integration Quick Reference">
+
+```javascript
+// Install: npm install better-sqlite3-multiple-ciphers, then rebuild it for Electron:
+//   npx @electron/rebuild -f -w better-sqlite3-multiple-ciphers
+
+// main.js (main process)
+const { app, BrowserWindow } = require("electron");
+const { registerOfflineIpc } = require("@cometchat/chat-sdk-javascript/electron/main");
+
+app.whenReady().then(() => {
+  registerOfflineIpc({ allowedOrigins: ["file://"] }); // the origins your renderer loads from
+  const win = new BrowserWindow({
+    webPreferences: {
+      // From v4.4.0: the SDK's own preload, which works with sandbox: true.
+      preload: require.resolve("@cometchat/chat-sdk-javascript/electron/sandboxed-preload"),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  win.loadFile("index.html");
+});
+
+// Renderer: the usual init with offline on.
+const appSetting = new CometChat.AppSettingsBuilder()
+  .setRegion("REGION")
+  .setOfflineConfig({ enabled: true, encryption: true })
+  .build();
+await CometChat.init("APP_ID", appSetting);
+
+// After login: "SQLCIPHER" means the Electron store is in use, encrypted.
+CometChat.getOfflineEncryptionStatus().atRest;
+```
+
+</Accordion>
+
+In an Electron app, the SDK keeps the offline cache in a SQLite database in the **main process**, and cached media as files on disk. Your app still calls the SDK in the renderer, which reaches the database over IPC through a small bridge installed by a preload script.
+
+Without that bridge, the SDK can't tell it's running in Electron. It then uses the browser store (IndexedDB) in the renderer, as in a web app. See [Check which store is in use](#check-which-store-is-in-use).
+
+You set up three things, then turn offline on as usual:
+
+1. the SQLite driver;
+2. `registerOfflineIpc()` in the main process;
+3. the bridge, from a preload.
+
+## Requirements
+
+| | Version |
+|---|---|
+| CometChat JavaScript SDK | 4.3.1 or later. The ready-made sandboxed preload (`electron/sandboxed-preload`) is in v4.4.0 and later. |
+| Electron | 20 or later, checked in the main process. On older versions offline stays off. |
+| `better-sqlite3-multiple-ciphers` | 9.0.0 or later. |
+
+The SDK declares `electron`, `better-sqlite3-multiple-ciphers` and (from v4.4.0) `better-sqlite3` as optional peer dependencies with no version range. npm doesn't install optional peers, so you install the driver yourself. The version checks above run when offline opens, not at install time.
+
+## 1. Install the SQLite driver
+
+```bash
+npm install better-sqlite3-multiple-ciphers
+```
+
+It's a native module, so it has to be compiled for your Electron version rather than for Node. Electron Forge and electron-builder do this when they build your app. Otherwise, run this after installing and after every Electron upgrade:
+
+```bash
+npx @electron/rebuild -f -w better-sqlite3-multiple-ciphers
+```
+
+<Note>
+With encryption off, plain `better-sqlite3` works too: the SDK uses it when `better-sqlite3-multiple-ciphers` isn't installed. It can't encrypt, so with `encryption: true` the [`encryptionFailureBehavior`](/sdk/javascript/offline-encryption#choose-what-happens-when-encryption-cannot-run) setting decides what happens. Install `better-sqlite3-multiple-ciphers` if you might turn encryption on.
+</Note>
+
+## 2. Register the handlers in the main process
+
+Call `registerOfflineIpc()` once, when the app is ready and before you create a window. Pass the origins your renderer loads its pages from.
+
+<Tabs>
+<Tab title="TypeScript">
+```typescript
+import { app } from "electron";
+import { registerOfflineIpc } from "@cometchat/chat-sdk-javascript/electron/main";
+
+app.whenReady().then(() => {
+  registerOfflineIpc({ allowedOrigins: ["file://"] });
+  createWindow();
+});
+```
+</Tab>
+<Tab title="JavaScript">
+```javascript
+const { app } = require("electron");
+const { registerOfflineIpc } = require("@cometchat/chat-sdk-javascript/electron/main");
+
+app.whenReady().then(() => {
+  registerOfflineIpc({ allowedOrigins: ["file://"] });
+  createWindow();
+});
+```
+</Tab>
+</Tabs>
+
+Each `allowedOrigins` entry is compared with the page's origin as an exact string:
+
+| Your renderer loads from | `allowedOrigins` entry |
+|---|---|
+| `win.loadFile(...)`: every `file://` page | `"file://"` |
+| A custom protocol, for example `app://bundle/index.html` | `"app://bundle"` |
+| A web URL, for example `https://app.example/chat` | `"https://app.example"`: lower case, no path, no trailing slash |
+| A dev server, for example `http://localhost:5173` | `"http://localhost:5173"` |
+
+Calls must also come from a window's top-level frame. Calls from iframes are always refused.
+
+| Option | Type | Behavior |
+|---|---|---|
+| `allowedOrigins` | `string[]` | Only pages from these origins can open, read or delete the cache, from the first call on. Recommended. |
+| `isTrustedSender` | `(event) => boolean` | Your own check, run for every call after the top-level-frame check. For example, test `event.senderFrame.url` or `event.sender`. Return `true` to allow the call. When you pass it, `allowedOrigins` is ignored. |
+
+With neither option, the SDK trusts the first origin that opens a cache, keeps to it until the app quits, and logs a warning in the main process. Until that first open, any top-level page could open a cache or delete one. Pass `allowedOrigins` to close that gap.
+
+`registerOfflineIpc()` runs once per process. Later calls, and their options, are ignored.
+
+<Warning>
+`allowedOrigins` doesn't stop a window from navigating elsewhere. Load your own page first, and refuse navigation to other origins in the main process with `will-navigate` and `setWindowOpenHandler`. See Electron's [security checklist](https://www.electronjs.org/docs/latest/tutorial/security).
+</Warning>
+
+## 3. Install the bridge from a preload
+
+The bridge adds `window.cometchatDb` and `window.cometchatNative` through `contextBridge`. The window needs `contextIsolation: true` and `nodeIntegration: false`, which are Electron's defaults. Pick the option that matches your app.
+
+### If you don't have a preload (v4.4.0 and later)
+
+Point the window at the SDK's ready-made preload. It's a single file that only requires `electron`, so it works in a sandboxed window (`sandbox: true`, Electron's default since version 20).
+
+```javascript
+const win = new BrowserWindow({
+  webPreferences: {
+    preload: require.resolve("@cometchat/chat-sdk-javascript/electron/sandboxed-preload"),
+    sandbox: true,
+    contextIsolation: true,
+    nodeIntegration: false,
+  },
+});
+```
+
+<Tip>
+If a bundler builds your main process, `require.resolve` must still return a real file path. Leave the SDK out of the main bundle (mark it external), or copy `node_modules/@cometchat/chat-sdk-javascript/dist/electron/sandboxed-preload.js` into your build and point `preload` at the copy.
+</Tip>
+
+### If you have your own preload
+
+Call `installCometChatBridge()` from it:
+
+```javascript
+// preload.js
+const { installCometChatBridge } = require("@cometchat/chat-sdk-javascript/electron/preload");
+
+installCometChatBridge();
+// ...the rest of your preload
+```
+
+In a sandboxed window, a preload can only `require` `electron` and a few built-in modules (`events`, `timers`, `url`). The `require` above then fails with "module not found", and the bridge isn't installed. To keep the sandbox, bundle your preload so the SDK's code is inlined and only `electron` stays external. With webpack, for example:
+
+```javascript
+// webpack.preload.config.js
+module.exports = {
+  target: "electron-preload",
+  entry: "./src/preload.js",
+  externals: { electron: "commonjs electron" },
+  output: { filename: "preload.js", libraryTarget: "commonjs2" },
+};
+```
+
+The other way is `sandbox: false` for that window, which gives up the sandbox's protection.
+
+## 4. Turn offline on in the renderer
+
+Nothing else changes in the renderer. Pass an offline config to `AppSettingsBuilder` before `init`, as on [Enable Offline Support](/sdk/javascript/offline-enable). To encrypt the cache, add `encryption: true` (see [Encrypt the Cache](/sdk/javascript/offline-encryption)).
+
+## Check which store is in use
+
+After login, `getOfflineEncryptionStatus()` tells you which store opened when encryption is on:
+
+```javascript
+const status = CometChat.getOfflineEncryptionStatus();
+status.atRest;      // "SQLCIPHER": the Electron store, encrypted
+                    // "FIELD_AES_GCM": no bridge, so the browser store is in use
+status.keyStorage;  // "KEYSTORE": the key is sealed by the OS key store
+```
+
+With encryption off, `atRest` is `"NONE"` for both stores. Check for the bridge instead: `typeof window.cometchatDb === "object"`.
+
+## Encryption and the OS key store
+
+With `encryption: true`, the whole database is encrypted with SQLCipher. The SDK creates the key and seals it with Electron's `safeStorage`, which uses the operating system's key store:
+
+| OS | Where the key is protected |
+|---|---|
+| macOS | The login Keychain, in an entry named "*your app's name* Safe Storage" |
+| Windows | DPAPI, tied to the Windows user account |
+| Linux | A Secret Service keyring, such as GNOME Keyring or KWallet |
+
+**Linux without a keyring.** Minimal desktops, CI machines and containers often run no keyring. Electron then falls back to a `basic_text` store that doesn't protect the key, and the SDK refuses to use it. With `encryption: true`, no key is created, and `encryptionFailureBehavior` decides what happens: by default, offline stays off for that session. The SDK's error log names the cause.
+
+To fix it, run a keyring (GNOME Keyring or KWallet), or choose one with Electron's `--password-store` switch, for example `--password-store=gnome-libsecret`. With encryption off, offline works without a keyring.
+
+**macOS during development.** The Keychain entry belongs to the Electron binary that created it. After an Electron upgrade, macOS may ask for the login keychain password the first time the new binary reads the key. If you delete the entry, the SDK can't unseal the old key. It then rebuilds the cache and messages sync again from the server, but unsent messages are lost (see [Cache resets on key loss](/sdk/javascript/offline-encryption#cache-resets-on-key-loss)).
+
+**Electron versions.** Electron 45 deprecated `safeStorage`'s synchronous calls, and Electron 46 removes them.
+- From v4.4.0, the SDK uses the asynchronous calls wherever Electron has them (Electron 42 and later), so Electron 45 logs no deprecation warnings.
+- Up to 4.3.x, the SDK works on Electron 46, but on Electron 45 it logs two deprecation warnings when offline opens.
+- A key sealed by the synchronous calls opens with the asynchronous ones, so upgrading the SDK or Electron keeps the cache.
+- Moving an app back below Electron 42 after that can make the SDK rebuild the cache once.
+
+## Where the data lives
+
+| Data | Location |
+|---|---|
+| Database | `<userData>/cometchat-offline/<appId>_<uid>.db`, plus a `.key` file next to it holding the sealed key when encryption is on |
+| Media | `<userData>/cometchat-media/<appId>_<uid>/` |
+
+`<userData>` is `app.getPath("userData")`. The SDK keeps one user's data at a time: when a different user logs in, the previous user's key, database and media are deleted first. Media files are never encrypted (see [What gets encrypted](/sdk/javascript/offline-encryption#what-gets-encrypted)).
+
+## Troubleshooting
+
+The SDK logs each of these in the renderer's console unless a row says otherwise. In every case the app keeps working online.
+
+| What you see | Cause | Fix |
+|---|---|---|
+| `atRest` is `"FIELD_AES_GCM"`, or `window.cometchatDb` is `undefined` | The preload didn't install the bridge, so the SDK uses the browser store. | Check the window's `preload` path. In a sandboxed window, use `electron/sandboxed-preload` or bundle your preload. The renderer console and the `preload-error` event on `webContents` show the preload's error. |
+| Main-process warning: "registerOfflineIpc was given neither `allowedOrigins` nor `isTrustedSender`" | No origin rule was given. | Pass `allowedOrigins`. |
+| "the Electron main process rejected this sender; running online-only" | The page's origin isn't in `allowedOrigins`, `isTrustedSender` returned `false`, or the call came from an iframe. | Add the origin exactly as in the table in step 2. |
+| An error naming `NODE_MODULE_VERSION`, or "built for a different Node ABI" | The driver was compiled for Node, not for your Electron. | Rebuild it with `@electron/rebuild` (step 1). |
+| "offline encryption requires the 'better-sqlite3-multiple-ciphers' package" | Encryption is on, and the cipher driver isn't installed. | Install `better-sqlite3-multiple-ciphers`. |
+| "Electron native backend unavailable, falling back to IndexedDB" | Encryption is off, and neither driver could load. | Install a driver and rebuild it for Electron. |
+| An error mentioning `'basic_text'` or "no keyring" (Linux) | No OS keyring is running. | Run a keyring, or pass `--password-store`. |
+| "needs Electron 20 or later" | The main process runs an older Electron. | Upgrade Electron. |
+| "needs better-sqlite3-multiple-ciphers 9.0.0 or later" | The driver is older than 9.0.0. | Upgrade the driver. |
+
+When encryption can't run, offline stays off for that session by default. With `encryptionFailureBehavior: PLAINTEXT_FALLBACK`, the SDK opens an unencrypted cache instead.
+
+## Next steps
+
+- [Enable Offline Support](/sdk/javascript/offline-enable): the offline config and how to check it's active.
+- [Encrypt the Cache](/sdk/javascript/offline-encryption): encryption status, failure behavior and cache resets.
+- [Configuration & API Reference](/sdk/javascript/offline-reference): every option and API.
