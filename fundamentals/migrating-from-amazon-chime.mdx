@@ -1,0 +1,1268 @@
+---
+title: "Migrating from Amazon Chime SDK Messaging"
+sidebarTitle: "From Amazon Chime SDK Messaging"
+description: "Move an app built on Amazon Chime SDK messaging to CometChat: map app instances, channels and messages to CometChat, replace the chat components, the credentials endpoint and the SDK calls, and import your users, channels and messages."
+canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-amazon-chime"
+---
+
+This guide covers moving an in-app chat built on Amazon Chime SDK messaging to CometChat:
+
+- how Amazon Chime SDK messaging concepts map to CometChat
+- how to replace the chat components, the endpoint that gives your users AWS credentials, and the SDK calls
+- how to bring your users, channels and messages across
+
+The examples use React and JavaScript, with the AWS SDK for JavaScript v3 (`@aws-sdk/client-chime-sdk-messaging` and
+`@aws-sdk/client-chime-sdk-identity`), `amazon-chime-sdk-js` and `amazon-chime-sdk-component-library-react` on the
+Amazon Chime SDK side, and the [React UI Kit](/ui-kit/react/overview) and [JavaScript SDK](/sdk/javascript/overview)
+on the CometChat side. The same steps apply on every platform.
+
+The guide is about the messaging feature of the Amazon Chime SDK. For audio and video calls, see
+[CometChat Calls](/calls/javascript/overview).
+
+## How Amazon Chime SDK maps to CometChat
+
+*Amazon Chime SDK details in this section are as of December 18, 2026.*
+
+| Amazon Chime SDK messaging | CometChat |
+| --- | --- |
+| `AppInstance` | A CometChat app (App ID and Region in the app, REST API key on your server) |
+| Temporary AWS credentials for each user (from Amazon Cognito or your own AWS STS endpoint), and the `ChimeBearer` on each call | `CometChat.init()`, then `CometChat.login(authToken)` with an [auth token](/rest-api/auth-tokens/create) from your server |
+| `AppInstanceUser` (`AppInstanceUserId`, `Name`, `Metadata`) | User (`uid`, `name`, `metadata`) |
+| `AppInstanceBot` | User, with `metadata.chimeBot` set |
+| `AppInstanceAdmin` | Your server, with the REST API key |
+| Channel with `Privacy: PUBLIC` | Public group |
+| Channel with `Privacy: PRIVATE` | Private group |
+| Channel `Mode` (`RESTRICTED` or `UNRESTRICTED`) | What members may do is set per scope in each group (see [Step 3](#step-3-import-your-users-channels-and-messages)); the mode is kept in `metadata.chimeMode` |
+| Elastic channel and its sub-channels | Not imported by the sample in this guide: see [Step 3](#import-into-cometchat) |
+| Channel membership (`DEFAULT`) | Group member (`participant` scope) |
+| Channel membership (`HIDDEN`) | No hidden members: see [Step 3](#import-into-cometchat) |
+| `ChannelModerator` | Group member with the `moderator` scope |
+| `ChannelBan` | Banned group member |
+| `ChannelMessage` (`STANDARD`, `PERSISTENT`) | Text, media or custom message |
+| `CONTROL` or `NON_PERSISTENT` messages (for example, typing signals) | [Typing indicators](/sdk/javascript/typing-indicators) and [transient messages](/sdk/javascript/transient-messages) |
+| Message `Metadata` and `MessageAttributes` | Message `metadata` |
+| `MessagingSession` (WebSocket, from `amazon-chime-sdk-js`) | `MessageListener` and the other SDK listeners |
+| `UpdateChannelReadMarker` | `CometChat.markConversationAsRead()` |
+| Chat components of `amazon-chime-sdk-component-library-react` | [CometChat UI Kit](/ui-kit/react/overview) components: see [Step 1](#step-1-replace-the-ui-components) |
+| Message streaming to Amazon Kinesis | [CometChat webhooks](/fundamentals/webhooks) |
+| Push notifications through Amazon Pinpoint | [CometChat push notifications](/notifications/push-overview) |
+
+### Convert IDs first
+
+A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
+[lowercased automatically](/articles/properties-and-constraints). According to the Amazon Chime SDK API reference for
+`CreateAppInstanceUser` and `CreateChannel`, user and channel IDs are up to 64 characters and can also contain `.`, `:`
+and `@` and upper-case letters, as of December 18, 2026. Your app chose these IDs, so they may be email addresses or IDs from your own database. Convert every
+Amazon Chime SDK ID with one function, and use that same function in the app, on the server and in the import, so the
+same ID always becomes the same CometChat ID:
+
+```js title="chat-ids.js"
+export function toCometChatId(id) {
+  const raw = String(id);
+  // Only A-Z is lowercased. a-z, 0-9, `_` and `-` stay; any other character becomes `_`, one per UTF-16 code unit
+  // (so `😀` gives `__`). Port it exactly that way, so every platform makes the same IDs.
+  let out = raw.replace(/[A-Z]/g, (c) => c.toLowerCase()).replace(/[^a-z0-9_-]/g, '_');
+  // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
+  // app_system is CometChat's own user, so it is treated as changed.
+  if (out !== raw || out.length > 100 || out === 'app_system') {
+    let h = 0;
+    for (const c of raw) h = (Math.imul(31, h) + c.codePointAt(0)) >>> 0;
+    out = `${out.slice(0, 90)}_${h.toString(36)}`;
+  }
+  return out;
+}
+
+// The ID at the end of an AppInstanceUser, AppInstanceBot or channel ARN, such as
+// arn:aws:chime:us-east-1:111122223333:app-instance/{appInstanceId}/user/{userId}
+export function chimeIdOf(arn) {
+  return String(arn).slice(String(arn).lastIndexOf('/') + 1);
+}
+```
+
+An ID that is already valid comes back unchanged, except `app_system`, which CometChat keeps for itself. Keep this
+function exactly the same on every platform you port it to.
+
+## Before you start
+
+*Amazon Chime SDK details in this section are as of December 18, 2026.*
+
+Create a CometChat app and note its **App ID**, **Region** and a **REST API key** (Dashboard → Credentials). The REST
+API key has full access to your app: keep it on your server and never ship it in an app.
+
+### Replace the token endpoint
+
+According to Amazon Chime SDK's documentation on
+authenticating end-user client applications, an app gives each user AWS credentials that are limited to that user's
+`AppInstanceUser`: through Amazon Cognito identity pools, or through your own endpoint that calls AWS STS `AssumeRole`
+with a session tag for the user. The app then sends the user's ARN as the `ChimeBearer` of every call. Replace that
+endpoint with one that creates the CometChat user on first login and returns a CometChat auth token. It uses the
+CometChat REST API key, which must stay on your server.
+
+```js
+const COMETCHAT_API = `https://${COMETCHAT_APP_ID}.api-${COMETCHAT_REGION}.cometchat.io/v3`;
+
+async function cometchat(method, path, body) {
+  const res = await fetch(`${COMETCHAT_API}${path}`, {
+    method,
+    headers: { apikey: COMETCHAT_REST_API_KEY, 'content-type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status}`), { code: json.error?.code });
+  return json.data;
+}
+
+// CometChat names are up to 100 characters: cut a longer one by character, so an emoji isn't cut in half.
+const fitName = (name) => Array.from(name).slice(0, 100).join('');
+
+// The size CometChat's server measures: its JSON writes "/" as "\/" and every non-ASCII character as
+// \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as it writes them:
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.223372036854776e+18).
+// It also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
+const serverBytes = (value) => {
+  let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of the server's size
+  const json = JSON.stringify(value, (k, v) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const keys = Object.keys(v); // an object keyed "0", "1", ... in order reaches the server as a list: [...]
+      return keys.every((key, i) => key === String(i)) ? Object.values(v) : v;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) || (Number.isInteger(v) && Math.abs(v) < 2 ** 63)) return v;
+    const [digits, exponent] = v.toExponential().split('e');
+    if (Number(exponent) >= -4 && Number(exponent) <= 16) return v; // the server writes these as JavaScript does
+    quoted += 1;
+    return `${digits.includes('.') ? digits : `${digits}.0`}e${exponent}`; // as the server writes it
+  });
+  return json.replace(/[\u0080-\uffff]/g, '\\uXXXX').replace(/\//g, '\\/').length - 2 * quoted;
+};
+const METADATA_LIMIT = 5120; // CometChat refuses user, group and message metadata of this many bytes or more
+
+// A user's, group's or message's metadata: your own fields, and the Amazon Chime SDK data under `chimeCustom`, so
+// neither can overwrite the other. CometChat refuses metadata of 5,120 bytes or more. If it doesn't fit, the largest custom
+// fields are left out, and the full name too if it can't fit even without them. The left-out names are listed, as many
+// as fit, with a count when the list is cut.
+function fitMetadata(custom, fields) {
+  const extra = { ...fields };
+  const kept = { ...custom };
+  const omitted = [];
+  let listed = 0; // how many omitted names are listed
+  const metadata = () => ({
+    ...extra,
+    chimeCustom: Object.keys(kept).length ? kept : undefined,
+    chimeCustomOmitted: listed ? omitted.slice(0, listed) : undefined,
+    omittedCustomCount: omitted.length > listed ? omitted.length : undefined,
+  });
+  if (serverBytes(metadata()) < METADATA_LIMIT) return metadata(); // it all fits: nothing to work out
+  const n = Object.keys(kept).length; // if every custom field is left out, only their count is kept
+  if (extra.fullName !== undefined && serverBytes({ ...extra, omittedCustomCount: n || undefined }) >= METADATA_LIMIT) {
+    delete extra.fullName;
+    extra.fullNameOmitted = true;
+  }
+  // The size each field adds, measured as [key, value]: {"0": …} alone would be measured as a list
+  const size = Object.fromEntries(Object.keys(kept).map((key) => [key, serverBytes([key, kept[key]])]));
+  const largestFirst = Object.keys(kept).sort((a, b) => size[b] - size[a]); // worked out once
+  while (serverBytes(metadata()) >= METADATA_LIMIT && largestFirst.length) {
+    const largest = largestFirst.shift();
+    omitted.push(largest);
+    delete kept[largest];
+  }
+  listed = omitted.length; // the whole list, which needs no count, if it fits
+  if (serverBytes(metadata()) >= METADATA_LIMIT) {
+    listed = 0;
+    while (listed < omitted.length - 1) {
+      listed += 1;
+      if (serverBytes(metadata()) >= METADATA_LIMIT) { listed -= 1; break; }
+    }
+  }
+  if (serverBytes(metadata()) >= METADATA_LIMIT) throw new Error(`metadata is 5,120 bytes or more without custom data: ${Object.keys(extra)}`);
+  return metadata();
+}
+
+// A user's or group's name and metadata. A name that was cut is kept whole in metadata.fullName if the metadata still
+// fits; otherwise metadata.fullNameOmitted is set.
+const named = (name, fields, custom = {}) =>
+  ({ name: fitName(name), metadata: fitMetadata(custom, { ...fields, fullName: fitName(name) !== name ? name : undefined }) });
+
+// Replaces the endpoint that returned AWS credentials for the user's AppInstanceUser
+app.post('/chat-token', requireSession, async (req, res) => {
+  const chimeUserId = req.user.chimeUserId;        // the AppInstanceUserId your app used for this person
+  const uid = toCometChatId(chimeUserId);
+  // Your table: CometChat uid -> the AppInstanceUserId it was made from. Only your server writes it.
+  const owner = await db.chatIds.claim(uid, chimeUserId); // saves the pair if uid is new, returns the saved user
+  if (owner !== chimeUserId) return res.status(409).json({ error: 'chat account conflict' });
+  // The app says which CometChat user its SDK is still logged in as: if it's this user, no token is needed. Otherwise
+  // CometChat returns the token it made earlier for this user without a device ID, or makes one if there's none.
+  if (req.query.loggedInAs === uid) return res.json({ uid });
+  try {
+    await cometchat('POST', '/users', { uid, ...named(req.user.name || chimeUserId, { '@private': { chimeUserId } }) });
+  } catch (err) {
+    if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
+  }
+  const { authToken } = await cometchat('POST', `/users/${uid}/auth_tokens`, {});
+  res.json({ authToken, uid }); // the app checks uid against the login the SDK kept
+});
+```
+
+`db.chatIds` stands for a table in your own database. Two Amazon Chime SDK IDs can become the same CometChat ID (for
+example `Ana.Lee` and `ana_lee_…`), so the route only hands out a token for the CometChat user that was made from this
+`AppInstanceUser`. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from
+the app. `claim()` must be atomic: insert the pair only if the uid is new (for example with
+`INSERT … ON CONFLICT DO NOTHING`), then return the user saved for that uid. The import in Step 3 claims every user it
+imports. If your CometChat app already has users that didn't come from Amazon Chime SDK, save their uids in the table
+first with an empty user ID (no `AppInstanceUser` has one), so the route refuses them.
+
+Each part of the credentials your app used has a counterpart:
+
+| Amazon Chime SDK messaging | What it did | In CometChat |
+| --- | --- | --- |
+| Temporary AWS credentials from an Amazon Cognito identity pool or your AWS STS `AssumeRole` endpoint | Let the app call Amazon Chime SDK messaging | An auth token from the `/chat-token` route, used once to log in |
+| An IAM policy limited to the user's `AppInstanceUser` ARN (with a session tag) | Limited the credentials to one user | An auth token is always for one user. The route hands it out only for the uid in `db.chatIds` |
+| `ChimeBearer` (`x-amz-chime-bearer`) on every call | Named the user making the call | The SDK acts as the logged-in user: there's no per-call parameter |
+| Credential expiry | Limited how long the credentials worked | A CometChat auth token doesn't expire on a timer, so the app no longer renews it. It works until you revoke it. Each user keeps at most 100 active auth tokens, and when a new one is created beyond that, the oldest is archived. The SDK keeps the login, and the route asks for a token only when the app isn't still logged in as that user (see [Step 1](#step-1-replace-the-ui-components)) |
+| `chime:Connect` and `GetMessagingSessionEndpoint` for the messaging session | Opened the WebSocket | The SDK opens its own connection after login |
+
+## Step 1: Replace the UI components
+
+*Amazon Chime SDK details in this section are as of December 18, 2026.*
+
+`amazon-chime-sdk-component-library-react` has presentational chat components: your app loads the channels and
+messages with the AWS SDK and passes them in. The [React UI Kit](/ui-kit/react/overview) components load their own
+data from CometChat:
+
+| Amazon Chime SDK component library | CometChat UI Kit |
+| --- | --- |
+| `ChannelList` and `ChannelItem` | `CometChatConversations`, or `CometChatGroups` for every group the user can see |
+| `InfiniteList` of messages, with `ChatBubbleContainer` and `ChatBubble` | `CometChatMessageList` |
+| `EditableChatBubble` | Editing in `CometChatMessageList` (see [Edit a message](/sdk/javascript/edit-message)) |
+| `MessageAttachment` | Media messages in `CometChatMessageList` |
+| Your own input box, which called `SendChannelMessage` | `CometChatMessageComposer` |
+| Your own channel header | `CometChatMessageHeader` |
+| Theme of the component library | [UI Kit theming](/ui-kit/react/theming) |
+
+The UI Kit needs the CometChat SDK to be initialised and logged in before it renders. Do that once, at startup, with
+the auth token from your `/chat-token` route. The SDK keeps the last login in the browser, and that may be another
+account's: someone else may have used your app in the same browser. So reuse it only if it is the CometChat user your
+server returns for the person signed in to your app now, and log it out otherwise:
+
+```tsx title="src/main.tsx"
+import { createRoot } from 'react-dom/client';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatProvider, CometChatUIKit, UIKitSettingsBuilder } from '@cometchat/chat-uikit-react';
+import { chimeMessages } from './chime-messages';
+import App from './App';
+
+// One provider for the whole app, so every chat view shares one UI Kit. The list is made once: a new list on each
+// render would rebuild the plugins.
+const plugins = [chimeMessages];
+
+const settings = new UIKitSettingsBuilder()
+  .setAppId(COMETCHAT_APP_ID)
+  .setRegion(COMETCHAT_REGION)
+  .subscribePresenceForAllUsers()
+  .build();
+
+CometChatUIKit.init(settings)
+  .then(async () => {
+    // The SDK keeps its login in the browser, so it can belong to someone who used this browser before. Your server
+    // says which CometChat user goes with the person signed in now: if it's someone else, log in again.
+    const user = await CometChat.getLoggedinUser();
+    const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(user?.getUid() ?? '')}`, { method: 'POST' });
+    const { authToken, uid } = res.ok ? await res.json() : {};
+    if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+    if (user?.getUid() !== uid) {
+      if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+      if (user) await CometChatUIKit.logout();
+      await CometChatUIKit.loginWithAuthToken(authToken);
+    }
+    createRoot(document.getElementById('root')!).render(
+      <CometChatProvider plugins={plugins}>
+        <App />
+      </CometChatProvider>,
+    );
+  })
+  .catch((err) => {
+    console.error('Chat could not start', err); // show your own error screen: the chat needs a CometChat login
+  });
+```
+
+When a user signs out of your app, call `CometChatUIKit.logout()` as well.
+
+Messages whose content wasn't text (a `ContentType` that isn't `text/…`, such as the JSON that an `AppInstanceBot`
+returns) are imported in Step 3 as custom messages of type `chime`. The `CometChatProvider` in `main.tsx` registers that type
+with the UI Kit, so every chat view can display it. Mount it only there: the components below don't add their own.
+The renderer below shows a placeholder label: replace it with your own markup for the content you want users to see.
+
+```tsx title="src/chime-messages.tsx"
+import type { CometChatMessagePlugin } from '@cometchat/chat-uikit-react';
+
+export const chimeMessages: CometChatMessagePlugin = {
+  id: 'chime-import',
+  messageCategories: ['custom'],
+  messageTypes: ['chime'],
+  renderBubble: () => <span>Message</span>,
+  getLastMessagePreview: () => 'Message',
+};
+```
+
+Then replace the component library's channel list and message list with the conversation list and the message view:
+
+<CodeGroup>
+```tsx Amazon Chime SDK
+import type { ChannelMessageSummary, ChannelSummary } from '@aws-sdk/client-chime-sdk-messaging';
+import {
+  ChannelList,
+  ChannelItem,
+  InfiniteList,
+  ChatBubbleContainer,
+  ChatBubble,
+} from 'amazon-chime-sdk-component-library-react';
+
+// Your app loaded the channels and messages with the AWS SDK, kept them up to date from the messaging session,
+// and passed them in.
+export function Chat({ me, channels, active, messages, loading, onSelect, onLoadMore }: {
+  me: string; channels: ChannelSummary[]; active?: string; messages: ChannelMessageSummary[];
+  loading: boolean; onSelect: (channelArn: string) => void; onLoadMore: () => void;
+}) {
+  return (
+    <div style={{ display: 'flex', height: '600px' }}>
+      <ChannelList style={{ width: 360 }}>
+        {channels.map((c) => (
+          <ChannelItem key={c.ChannelArn} name={c.Name ?? ''} isSelected={c.ChannelArn === active}
+            onClick={() => onSelect(c.ChannelArn!)} />
+        ))}
+      </ChannelList>
+      <InfiniteList style={{ flex: 1 }} onLoad={onLoadMore} isLoading={loading} items={messages.map((m) => (
+        <ChatBubbleContainer key={m.MessageId} timestamp={m.CreatedTimestamp?.toLocaleTimeString()}>
+          <ChatBubble variant={m.Sender?.Arn === me ? 'outgoing' : 'incoming'} senderName={m.Sender?.Name}
+            redacted={m.Redacted}>
+            {m.Content}
+          </ChatBubble>
+        </ChatBubbleContainer>
+      ))} />
+    </div>
+  );
+}
+```
+
+```tsx CometChat
+import { useState } from 'react';
+import type { User, Group, Conversation } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatConversations,
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+} from '@cometchat/chat-uikit-react';
+
+export function Chat() {
+  const [user, setUser] = useState<User>();
+  const [group, setGroup] = useState<Group>();
+  const open = (conversation: Conversation) => {
+    const withWhom = conversation.getConversationWith();
+    if (conversation.getConversationType() === 'user') { setUser(withWhom as User); setGroup(undefined); }
+    else { setGroup(withWhom as Group); setUser(undefined); }
+  };
+  return (
+    <div style={{ display: 'flex', height: '600px' }}>
+      <div style={{ width: 360 }}>
+        <CometChatConversations onItemClick={open} />
+      </div>
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+        {(user || group) && (
+          <>
+            <CometChatMessageHeader user={user} group={group} />
+            <CometChatMessageList user={user} group={group} />
+            <CometChatMessageComposer user={user} group={group} />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+```
+</CodeGroup>
+
+A view of one channel took its channel ARN. In CometChat that channel is a group whose ID is
+`toCometChatId(chimeIdOf(channelArn))`, with the helpers from [`chat-ids.js`](#convert-ids-first). In a TypeScript
+app, add this declaration next to that file, so TypeScript knows their types:
+
+```ts title="src/chat-ids.d.ts"
+export function toCometChatId(id: string): string;
+export function chimeIdOf(arn: string): string;
+```
+
+```tsx
+import { useEffect, useState } from 'react';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+} from '@cometchat/chat-uikit-react';
+import { chimeIdOf, toCometChatId } from './chat-ids';
+
+// Replaces your view of one channel. height is the view's own, in pixels by default: a percentage works only inside
+// a parent that has a height.
+export function ChannelView({ channelArn, height = 600 }: { channelArn: string; height?: number | string }) {
+  const [group, setGroup] = useState<CometChat.Group>();
+  useEffect(() => {
+    let current = true; // false once the channel changes: a slower, older lookup must not replace the new one
+    setGroup(undefined); // show nothing, not the previous channel, until this one is found
+    CometChat.getGroup(toCometChatId(chimeIdOf(channelArn)))
+      .then((found) => { if (current) setGroup(found); }, console.error);
+    return () => { current = false; };
+  }, [channelArn]);
+  if (!group) return null;
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height }}>
+      <CometChatMessageHeader group={group} />
+      <CometChatMessageList group={group} />
+      <CometChatMessageComposer group={group} />
+    </div>
+  );
+}
+```
+
+Keep your routes. A route like `/chat/:channelId` can stay as it is: convert the parameter with `toCometChatId` and
+existing links keep working after the import. Remove the component library's `ThemeProvider` and styles for the chat,
+and apply your colours and fonts with the UI Kit's [theming](/ui-kit/react/theming). If your app still uses the
+component library for meetings, keep it for those.
+
+On other platforms, use the matching UI Kit: [React Native](/ui-kit/react-native/overview),
+[Flutter](/ui-kit/flutter/overview), [iOS](/ui-kit/ios/overview), [Android](/ui-kit/android/overview),
+[Angular](/ui-kit/angular/overview) or [Vue](/ui-kit/vue/overview). They have the same components. For a chat that
+you add to a website without a build, use the [CometChat Widget](/widget/html/overview).
+
+## Step 2: Replace the SDK calls
+
+*Amazon Chime SDK details in this section are as of December 18, 2026.*
+
+If your app draws its own chat screens, keep them and replace the SDK calls. Install
+`@cometchat/chat-sdk-javascript` (see the [JavaScript SDK](/sdk/javascript/overview)) and remove the messaging code
+that used `@aws-sdk/client-chime-sdk-messaging` and the `amazon-chime-sdk-js` messaging session.
+
+<CodeGroup>
+```js Amazon Chime SDK
+import {
+  ChimeSDKMessagingClient,
+  ListChannelMessagesCommand,
+  SendChannelMessageCommand,
+  UpdateChannelReadMarkerCommand,
+  ListChannelMembershipsForAppInstanceUserCommand,
+} from '@aws-sdk/client-chime-sdk-messaging';
+import { ConsoleLogger, DefaultMessagingSession, LogLevel, MessagingSessionConfiguration } from 'amazon-chime-sdk-js';
+
+// credentials: the user's AWS credentials, from Amazon Cognito or your own endpoint
+// CHIME_REGION: the AWS Region of your Amazon Chime SDK app instance
+const client = new ChimeSDKMessagingClient({ region: CHIME_REGION, credentials });
+const session = new DefaultMessagingSession(
+  new MessagingSessionConfiguration(userArn, null, undefined, client),
+  new ConsoleLogger('chat', LogLevel.WARN),
+);
+session.addObserver({
+  messagingSessionDidReceiveMessage: (message) => {
+    if (message.type === 'CREATE_CHANNEL_MESSAGE') showMessage(JSON.parse(message.payload));
+  },
+});
+await session.start();
+
+const page = await client.send(new ListChannelMessagesCommand({ ChannelArn: channelArn, ChimeBearer: userArn, MaxResults: 50 }));
+showMessages(page.ChannelMessages); // newest first; pass page.NextToken for older messages
+
+await client.send(new SendChannelMessageCommand({
+  ChannelArn: channelArn, ChimeBearer: userArn, Content: text, Type: 'STANDARD', Persistence: 'PERSISTENT',
+  ClientRequestToken: crypto.randomUUID(),
+}));
+await client.send(new UpdateChannelReadMarkerCommand({ ChannelArn: channelArn, ChimeBearer: userArn }));
+
+const channels = await client.send(new ListChannelMembershipsForAppInstanceUserCommand({ ChimeBearer: userArn }));
+
+session.stop();
+```
+
+```js CometChat
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { chimeIdOf, toCometChatId } from './chat-ids';
+
+const settings = new CometChat.AppSettingsBuilder()
+  .setRegion(COMETCHAT_REGION)
+  .autoEstablishSocketConnection(true)
+  .build();
+await CometChat.init(COMETCHAT_APP_ID, settings);
+const current = await CometChat.getLoggedinUser(); // kept in the browser: it may be the previous user's
+const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(current?.getUid() ?? '')}`, { method: 'POST' });
+const { authToken, uid } = res.ok ? await res.json() : {};
+if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+if (current?.getUid() !== uid) {
+  if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+  if (current) await CometChat.logout();
+  await CometChat.login(authToken);
+}
+
+// The channel is the group with this GUID.
+const guid = toCometChatId(chimeIdOf(channelArn));
+// The listener gets the messages of every conversation the user is in: show only this channel's.
+const inChannel = (message) => message.getReceiverType() === CometChat.RECEIVER_TYPE.GROUP
+  && message.getReceiverId() === guid;
+CometChat.addMessageListener('chat', new CometChat.MessageListener({
+  onTextMessageReceived: (message) => { if (inChannel(message)) showMessage(message); },
+  onMediaMessageReceived: (message) => { if (inChannel(message)) showMessage(message); },
+  onCustomMessageReceived: (message) => { if (inChannel(message)) showMessage(message); },
+}));
+
+const request = new CometChat.MessagesRequestBuilder().setGUID(guid).setLimit(50).build();
+const messages = await request.fetchPrevious(); // call it again for each older page
+
+const sent = await CometChat.sendMessage(new CometChat.TextMessage(guid, text, CometChat.RECEIVER_TYPE.GROUP));
+showMessage(sent);
+await CometChat.markConversationAsRead(guid, CometChat.RECEIVER_TYPE.GROUP);
+
+const conversations = await new CometChat.ConversationsRequestBuilder().setLimit(30).build().fetchNext();
+
+CometChat.removeMessageListener('chat');
+await CometChat.logout();
+```
+</CodeGroup>
+
+The two SDKs behave differently in a few places:
+
+- **No bearer, no AWS credentials.** Every Amazon Chime SDK call named the user with `ChimeBearer`. After
+  `CometChat.login()`, every call is made as the logged-in user.
+- **Sending.** CometChat's listener isn't called for your own messages, so show the message from the promise that
+  `CometChat.sendMessage()` returns. See [Send a message](/sdk/javascript/send-message).
+- **History and new messages.** The messaging session delivered new messages, and `ListChannelMessages` fetched
+  history with a `NextToken`. In CometChat you fetch history with a `MessagesRequestBuilder` request (keep one per
+  conversation and call `fetchPrevious()` for each older page), and you add new messages from the listener. See
+  [Message history](/sdk/javascript/receive-message#message-history).
+- **Listeners.** Add each listener with a unique ID and remove it when the screen closes, or messages show up twice.
+- **Read state and typing.** `UpdateChannelReadMarker` becomes `CometChat.markConversationAsRead()`. Typing signals
+  that your app sent as `CONTROL` or `NON_PERSISTENT` messages become [typing indicators](/sdk/javascript/typing-indicators),
+  and other signals become [transient messages](/sdk/javascript/transient-messages). See
+  [Delivery and read receipts](/sdk/javascript/delivery-read-receipts).
+- **Channel list.** Instead of `ListChannelMembershipsForAppInstanceUser`, fetch the user's recent conversations with
+  [`ConversationsRequestBuilder`](/sdk/javascript/retrieve-conversations).
+- **Edits and deletes.** `UpdateChannelMessage` becomes [editing a message](/sdk/javascript/edit-message), and
+  `RedactChannelMessage` and `DeleteChannelMessage` become [deleting a message](/sdk/javascript/delete-message).
+- **Creating channels.** `CreateChannel` and `CreateChannelMembership` become [creating a group](/sdk/javascript/create-group)
+  and [adding its members](/sdk/javascript/group-add-members), or the same from your server with the REST API. For a
+  chat between two people, CometChat needs no group: send to the other user's uid.
+
+## Step 3: Import your users, channels and messages
+
+*Amazon Chime SDK details in this section are as of December 18, 2026.*
+
+<Note>
+**Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
+with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
+what you need, keep the export files secure, and delete them once you've checked the import. Keep the copied files that
+imported messages link to, and keep them secure too; delete any other copies with the export files. Create your
+CometChat app in the region where your users' data needs to be stored.
+</Note>
+
+Export your data with the Amazon Chime SDK messaging and identity APIs, through the AWS SDK for JavaScript v3, and import
+it with the CometChat [Data Import API](/rest-api/data-import). Run the import before you release the CometChat version
+of the app.
+
+### Export from Amazon Chime SDK
+
+The export runs on your server, with AWS credentials from the AWS SDK's default credential chain (environment
+variables, a profile or a role). It needs read access only: `chime:ListAppInstanceUsers`, `chime:ListAppInstanceBots`,
+`chime:ListChannels`, `chime:DescribeChannel`, `chime:ListChannelMemberships`, `chime:ListChannelModerators`,
+`chime:ListChannelBans` and `chime:ListChannelMessages`.
+
+Amazon Chime SDK's documentation on making SDK calls from a back-end service
+says the messaging calls are made as an `AppInstanceUser` (the `ChimeBearer`), and that an `AppInstanceUser` promoted
+to `AppInstanceAdmin` has permissions to every channel in the app instance. Only an `AppInstanceAdmin` can list private
+channels with `ListChannels`. So run the export as an admin: set `CHIME_ADMIN_USER_ARN` to an
+`AppInstanceUser` that is an `AppInstanceAdmin` of your app instance (for example, the user your back end already
+uses). The identity calls (`ListAppInstanceUsers`, `ListAppInstanceBots`) take no bearer.
+
+Lists come in pages of up to 50, and each page starts from the `NextToken` of the one before.
+Messages are read oldest first (`SortOrder: 'ASCENDING'`). Amazon Chime SDK answers with `ThrottledClientException`
+(HTTP 429) when you go over its request rate, and the AWS SDK waits and tries again: `maxAttempts` sets how many times.
+
+```js
+import { ChimeSDKIdentityClient, ListAppInstanceUsersCommand, ListAppInstanceBotsCommand } from '@aws-sdk/client-chime-sdk-identity';
+import {
+  ChimeSDKMessagingClient,
+  ListChannelsCommand,
+  DescribeChannelCommand,
+  ListChannelMembershipsCommand,
+  ListChannelModeratorsCommand,
+  ListChannelBansCommand,
+  ListChannelMessagesCommand,
+} from '@aws-sdk/client-chime-sdk-messaging';
+
+// CHIME_REGION is the AWS Region of your Amazon Chime SDK app instance.
+// Throttled requests are retried with a growing wait: up to 10 attempts, and the adaptive mode slows the requests
+// down when Amazon Chime SDK throttles them.
+const identity = new ChimeSDKIdentityClient({ region: CHIME_REGION, maxAttempts: 10, retryMode: 'adaptive' });
+const messaging = new ChimeSDKMessagingClient({ region: CHIME_REGION, maxAttempts: 10, retryMode: 'adaptive' });
+const ChimeBearer = CHIME_ADMIN_USER_ARN; // an AppInstanceUser that is an AppInstanceAdmin of your app instance
+const PAGE_SIZE = 50; // the most Amazon Chime SDK returns per page
+
+// Every page of a list: each page starts from the NextToken of the page before.
+async function listAll(client, Command, input, key) {
+  const items = [];
+  let NextToken;
+  do {
+    const page = await client.send(new Command({ ...input, MaxResults: PAGE_SIZE, NextToken }));
+    items.push(...(page[key] ?? []));
+    NextToken = page.NextToken;
+  } while (NextToken);
+  return items;
+}
+
+const instance = { AppInstanceArn: CHIME_APP_INSTANCE_ARN }; // your app instance's ARN
+const chimeUsers = await listAll(identity, ListAppInstanceUsersCommand, instance, 'AppInstanceUsers');
+const chimeBots = await listAll(identity, ListAppInstanceBotsCommand, instance, 'AppInstanceBots');
+
+// Public and private channels are listed separately. Listing private channels needs an AppInstanceAdmin.
+const channels = new Map(); // channel ARN -> channel
+for (const Privacy of ['PUBLIC', 'PRIVATE']) {
+  for (const c of await listAll(messaging, ListChannelsCommand, { ...instance, Privacy, ChimeBearer }, 'Channels')) {
+    channels.set(c.ChannelArn, c);
+  }
+}
+for (const c of channels.values()) {
+  const input = { ChannelArn: c.ChannelArn, ChimeBearer };
+  c.details = (await messaging.send(new DescribeChannelCommand(input))).Channel;
+  if (c.details.ElasticChannelConfiguration) continue; // elastic channels are left out and listed (see below)
+  c.members = await listAll(messaging, ListChannelMembershipsCommand, input, 'ChannelMemberships'); // DEFAULT only
+  c.hidden = await listAll(messaging, ListChannelMembershipsCommand, { ...input, Type: 'HIDDEN' }, 'ChannelMemberships');
+  c.moderators = await listAll(messaging, ListChannelModeratorsCommand, input, 'ChannelModerators');
+  c.bans = await listAll(messaging, ListChannelBansCommand, input, 'ChannelBans');
+  c.messages = await listAll(messaging, ListChannelMessagesCommand, { ...input, SortOrder: 'ASCENDING' }, 'ChannelMessages');
+}
+```
+
+### Files
+
+Amazon Chime SDK doesn't store files. According to its documentation on
+configuring attachments, an app keeps attachments in its own storage
+(Amazon S3, for example) and puts a reference to each file in the message's metadata. So the import has to know where
+your app put it. `filesOf()` below reads the format that AWS's chat demo uses: `Metadata` is JSON with
+`attachments: [{ fileKey, name, size }]`, where `fileKey` is the key of an object in your own storage (it also reads a
+`type`, if your app adds one). Change it
+to read your app's format. Each file it returns has a `key` (an object in your storage) or a `url`, and a `name`,
+`mimeType` and `size`.
+
+A file that needs your credentials to read, such as an object in a private bucket or a signed (presigned) link, can't
+stay protected after the import: an imported message can only link to a file by its URL, and CometChat's UI Kits and
+SDKs load that URL with a plain request that carries no credentials of yours. That's why, by default, the import
+doesn't copy those files. It leaves them out and lists each one in `filesLeftOut`, with its channel, message ID and file
+name, and saves the list in `files-left-out.json`, readable only by you, so you can deliver them through your own app
+with your own access checks. Only a file on a host you list in `PUBLIC_FILE_HOSTS` (a public host you control, such as
+your CDN) keeps its URL, unless the link is signed.
+
+Set `COPY_CHIME_FILES` to `true` only if it's acceptable for anyone who has a copied file's URL to open it. The import
+then reads each file with `readFile()`, which stands for your own read from your storage with your credentials (it
+returns the file's bytes, or `null` if the file is gone), and stores it with `storeFile()`, your own storage upload,
+which returns the file's permanent URL. The stored name is an HMAC of the file's key, made with `FILE_NAME_SECRET`, a
+secret only your server has: users can see the IDs the keys are made from, so the name can't be guessed, but it stays
+the same when the import runs again. Store each file under that fixed name, so running the import again replaces the
+file instead of adding a copy.
+
+```js
+import { createHmac } from 'node:crypto';
+
+// false: files that need your credentials to read are left out and listed. true: they're copied to your storage,
+// where anyone who has a copied file's URL can open it.
+const COPY_CHIME_FILES = false;
+// Public hosts you control, such as your CDN: files there keep their URLs.
+const PUBLIC_FILE_HOSTS = new Set([/* 'cdn.example.com' */]);
+const filesLeftOut = []; // files that weren't copied
+
+// The files of a message. This reads the format of AWS's chat demo; change it to your app's.
+function filesOf(m) {
+  let metadata;
+  try { metadata = JSON.parse(m.Metadata ?? ''); } catch { return []; }
+  const attachments = Array.isArray(metadata?.attachments) ? metadata.attachments : [];
+  return attachments.map((a) => ({ key: a.fileKey, url: a.url, name: a.name || 'file', mimeType: a.type, size: a.size }));
+}
+
+// A signed link, such as an Amazon S3 presigned URL, works for anyone until it expires.
+const isSigned = (u) => [...u.searchParams.keys()].some((k) => /^(x-amz-signature|x-amz-credential|signature)$/i.test(k));
+
+// Keeps a public file's URL, or copies the file to your storage, or lists it in filesLeftOut ({ leftOut: true }).
+async function keepFile(file, key, owner) {
+  const u = file.url && URL.canParse(file.url) ? new URL(file.url) : null;
+  if (u?.protocol === 'https:' && PUBLIC_FILE_HOSTS.has(u.host) && !u.username && !u.password && !isSigned(u)) {
+    return { url: u.href, mimeType: file.mimeType, size: file.size };
+  }
+  if (!COPY_CHIME_FILES) {
+    filesLeftOut.push({ ...owner, file: file.name });
+    return { leftOut: true };
+  }
+  const buffer = await readFile(file);
+  if (!buffer) {
+    filesLeftOut.push({ ...owner, file: file.name, missing: true });
+    return { leftOut: true };
+  }
+  const mimeType = file.mimeType || 'application/octet-stream';
+  const name = createHmac('sha256', FILE_NAME_SECRET).update(key).digest('hex');
+  const url = await storeFile(`files/${name}`, file.name, mimeType, buffer);
+  if (!url) throw new Error(`Storage returned no permanent URL for ${key}`);
+  return { url, mimeType, size: buffer.length };
+}
+```
+
+### Convert messages
+
+Each Amazon Chime SDK message becomes one or more CometChat messages:
+
+- Its `Content` becomes a text message when the `ContentType` is empty or `text/…`. Markdown stays as written.
+- Content of another type, such as the JSON that an `AppInstanceBot` returns, becomes a
+  [custom message](/sdk/javascript/send-message#custom-message) of type `chime`, with the content and its type in
+  `customData`. The UI Kit plugin from [Step 1](#step-1-replace-the-ui-components) displays it.
+- Each file from `filesOf()` becomes its own media message. Its MIME type decides which kind.
+- The message's `Metadata` and `MessageAttributes` are kept in `metadata.chimeCustom`, beside the Amazon Chime SDK
+  message ID and when it was last edited. If they don't fit in CometChat's 5,120 bytes of metadata, the larger one is left out
+  and named.
+- `CONTROL` messages, redacted messages (Amazon Chime SDK returns them empty), messages that a channel flow didn't
+  deliver (a status other than `SENT`) and targeted messages (which only the sender and the target could see) are left
+  out and listed. A message with nothing to import is left out and listed too, and so is any message over CometChat's
+  size limits.
+- Each CometChat message gets a `muid` made from SHA-256 hashes of the channel ARN and the message ID, so it stays
+  within 100 characters and two messages never share one.
+
+```js
+import { createHash } from 'node:crypto';
+
+const SYSTEM_UID = 'chime-system'; // owns groups whose creator can't own them
+
+// The users already in your CometChat app, deactivated ones included. Only the others are sent: once the app is full,
+// CometChat refuses every user import request with HTTP 402, even one whose users all exist, and every user in a
+// request counts toward the limit before CometChat checks whether it exists.
+// 1,000 users a page (the most CometChat allows), one request a second to stay under its rate limit. AI agents (role
+// @agentic) are listed only when you ask for that role, so they are listed separately.
+async function existingUids() {
+  const uids = new Set();
+  for (const role of ['', '&role=%40agentic']) {
+    for (let page = 1; ; page++) {
+      const users = await cometchat('GET', `/users?withDeactivated=true&perPage=1000&page=${page}${role}`);
+      await new Promise((resolve) => setTimeout(resolve, 1000)); // after every request, the last one too
+      if (!users.length) break;
+      for (const u of users) uids.add(u.uid);
+    }
+  }
+  return uids;
+}
+
+// The CometChat ID of a user, bot or channel ARN.
+const cometId = (arn) => toCometChatId(chimeIdOf(arn));
+
+// A MUID is up to 100 characters. The SHA-256 of the channel ARN and of the message ID (32 hex characters each) keep
+// it short and unique.
+const sha = (id) => createHash('sha256').update(id).digest('hex').slice(0, 32);
+const muidOf = (channelArn, messageId, suffix = '') => `chime-${sha(channelArn)}-${sha(messageId)}${suffix}`;
+
+// `notImported` collects the messages that are left out on purpose, and why.
+async function toCometChatMessages(m, c, notImported) {
+  const leftOut = (reason) => {
+    notImported.push({ channel: c.ChannelArn, id: m.MessageId, reason });
+    return [];
+  };
+  if (m.Type === 'CONTROL') return leftOut('control message');
+  if (m.Redacted) return leftOut('redacted');
+  if (m.Status?.Value && m.Status.Value !== 'SENT') return leftOut(`not delivered (${m.Status.Value})`);
+  if (m.Target?.length) return leftOut('targeted message: only some members could see it');
+  const base = {
+    sender: m.Sender?.Arn ? cometId(m.Sender.Arn) : SYSTEM_UID,
+    receiverType: 'group',
+    receiver: cometId(c.ChannelArn),
+    category: 'message',
+    sentAt: Math.floor(m.CreatedTimestamp.getTime() / 1000), // seconds, not milliseconds
+  };
+  const custom = {};
+  if (m.Metadata) custom.metadata = m.Metadata;
+  if (Object.keys(m.MessageAttributes ?? {}).length) custom.attributes = m.MessageAttributes;
+  const metadata = fitMetadata(custom, {
+    chimeMessageId: m.MessageId,
+    editedAt: m.LastEditedTimestamp?.toISOString(),
+  });
+  const isText = !m.ContentType || /^text\//i.test(m.ContentType);
+  const text = isText ? (m.Content ?? '').trim() : '';
+  const messages = [];
+  if (text) messages.push({ ...base, muid: muidOf(c.ChannelArn, m.MessageId), type: 'text', data: { text, metadata } });
+  if (!isText && m.Content) {
+    messages.push({ ...base, muid: muidOf(c.ChannelArn, m.MessageId), category: 'custom', type: 'chime',
+      data: { customData: { content: m.Content, contentType: m.ContentType }, metadata } });
+  }
+  let filesNotKept = 0;
+  for (const [i, f] of filesOf(m).entries()) {
+    const muid = muidOf(c.ChannelArn, m.MessageId, `-file-${i}`);
+    const file = await keepFile(f, muid, { channel: c.ChannelArn, id: m.MessageId });
+    if (file.leftOut) { filesNotKept += 1; continue; }
+    const mimeType = file.mimeType || 'application/octet-stream';
+    const attachment = {
+      url: file.url,
+      name: f.name,
+      mimeType,
+      extension: [/\.([^.]+)$/.exec(f.name)?.[1], mimeType.split('/')[1]].find((x) => x && x !== '0') || 'bin', // never empty or '0'
+      size: String(file.size ?? 0),
+    };
+    const type = ['image', 'video', 'audio'].find((t) => mimeType.startsWith(`${t}/`)) ?? 'file';
+    messages.push({ ...base, muid, type, data: { attachments: [attachment], metadata } });
+  }
+  if (!messages.length) return leftOut(filesNotKept ? 'only files that were left out' : 'nothing to import');
+  return messages;
+}
+```
+
+### Import into CometChat
+
+Use a separate working directory for each Amazon Chime SDK app instance and CometChat destination. The retry file,
+`not-removed.json`, records the source, destination App ID and region. A mismatch stops the import and leaves the file
+intact. Run one importer there at a time, and pause other changes to destination groups and memberships until the
+import finishes.
+
+Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
+60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
+failed, so you can fix them and run the import again safely. Copy `importAll()` from
+[Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members). The
+`cometchat()`, `fitName()`, `serverBytes()`, `fitMetadata()` and `named()` helpers are on this page, in
+[Replace the token endpoint](#replace-the-token-endpoint), and the import uses the same `db.chatIds` table.
+
+```js
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+
+// CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
+// app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
+const ARCHIVAL_MONTHS = 6;
+const MARGIN_MS = 60 * 60 * 1000; // an hour, because the boundary moves while a request is on its way
+// The oldest message time CometChat accepts right now, plus the margin. CometChat works it out in UTC.
+function oldestAccepted() {
+  if (ARCHIVAL_MONTHS === null) return 0;
+  const d = new Date();
+  d.setUTCMonth(d.getUTCMonth() - ARCHIVAL_MONTHS);
+  return d.getTime() + MARGIN_MS;
+}
+
+// Hidden members are left out and listed, unless you set this to true: then they're imported as ordinary members,
+// whom every member can see.
+const HIDDEN_AS_MEMBERS = false;
+// The user metadata from Amazon Chime SDK is left out, unless you set this to true: then it's kept in
+// metadata.chimeCustom, which every user of your CometChat app can see.
+const COPY_USER_METADATA = false;
+
+// Removals that fail are saved in not-removed.json. Read it before changing the destination.
+const journalScope = { provider: `chime ${CHIME_APP_INSTANCE_ARN}`, appId: COMETCHAT_APP_ID, region: COMETCHAT_REGION };
+function loadRemovalJournal() {
+  if (!existsSync('not-removed.json')) return { entries: [] };
+  const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
+  if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
+      journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
+    throw new Error('Check the original provider, CometChat App ID and region for not-removed.json. Use a separate folder for each import.');
+  }
+  return journal;
+}
+const savedJournal = loadRemovalJournal();
+const toRetry = new Map(); // guid -> { source, uids } whose removal failed on an earlier run
+for (const { guid, source, uid } of savedJournal.entries) {
+  if (typeof guid !== 'string' || !guid || typeof uid !== 'string' || !uid) {
+    throw new Error('Check the saved guid and uid in not-removed.json before retrying');
+  }
+  if (typeof source !== 'string' || !source || (toRetry.has(guid) && toRetry.get(guid).source !== source)) {
+    throw new Error(`Check the original provider ID for ${guid} in your export and correct its source in not-removed.json before retrying`);
+  }
+  if (!toRetry.has(guid)) toRetry.set(guid, { source, uids: [] });
+  toRetry.get(guid).uids.push(uid);
+}
+
+// Stops before anything is imported if two Amazon Chime SDK IDs would become the same CometChat ID.
+function assertNoClashes(ids, reserved = []) {
+  const seen = new Map(reserved.map((id) => [id, '(reserved)']));
+  for (const id of ids) {
+    const converted = toCometChatId(id);
+    if (seen.has(converted)) throw new Error(`${id} and ${seen.get(converted)} both become ${converted}`);
+    seen.set(converted, id);
+  }
+}
+
+// Stops before anything is imported if a GUID this import uses already belongs to a CometChat group it didn't make.
+// A group from an earlier run of the import is fine: its metadata has the same `key`. `made`: [guid, source ID] pairs.
+async function assertGroupsAreOurs(made, key, requireExisting = false) {
+  const source = new Map(made);
+  // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
+  // each of those goes in a different request.
+  const requests = [];
+  const seen = new Map(); // a number -> how many GUIDs so far read as it
+  for (const guid of source.keys()) {
+    const number = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/.test(guid) ? String(Number(guid)) : null;
+    const round = number === null ? 0 : (seen.get(number) ?? 0);
+    if (number !== null) seen.set(number, round + 1);
+    (requests[round] ??= []).push(guid);
+  }
+  for (const guids of requests) {
+    for (let i = 0; i < guids.length; i += 100) {
+      const batch = guids.slice(i, i + 100);
+      // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
+      const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
+      const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      if (requireExisting) {
+        const returned = new Set(found.map((g) => g.guid));
+        const missing = batch.filter((guid) => !returned.has(guid));
+        if (missing.length) throw new Error(`CometChat groups missing after import: ${missing.join(', ')}`);
+      }
+      const foreign = found.filter((g) => g.metadata?.[key] !== source.get(g.guid)).map((g) => g.guid);
+      if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
+    }
+  }
+}
+
+// Importing a message from someone who isn't in the group adds them to it. This removes them again: every sender
+// who isn't in `keep`. It tries every one and returns the removals that failed.
+async function removeFormerMembers(guid, keep, senders) {
+  const failed = [];
+  for (const uid of new Set(senders)) {
+    if (keep.has(uid)) continue;
+    try {
+      await cometchat('DELETE', `/groups/${guid}/members/${uid}`);
+    } catch (err) {
+      // Already removed, or deactivated, on an earlier run.
+      if (err.code !== 'ERR_NOT_A_MEMBER' && err.code !== 'ERR_UID_NOT_FOUND' && err.code !== 'ERR_GUID_NOT_FOUND') failed.push({ guid, uid, error: err.message });
+    }
+  }
+  return failed;
+}
+const notRemoved = []; // former members whose removal failed on this run: the import stops with an error at the end
+// Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
+const saveNotRemoved = () => {
+  const entries = [...notRemoved,
+    ...[...toRetry].flatMap(([guid, { source, uids }]) => uids.map((uid) => ({ guid, source, uid })))];
+  writeFileSync('not-removed.json.tmp', JSON.stringify({ ...journalScope, entries }, null, 2));
+  renameSync('not-removed.json.tmp', 'not-removed.json');
+};
+// Removes a group's former members, with those whose removal failed last time, and saves the ones that failed.
+async function removeAndSave(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) {
+    console.log(`Not retried in ${guid}: the saved entries belong to another source group`, saved.uids);
+    toRetry.delete(guid);
+  }
+  const failed = await removeFormerMembers(guid, keep, [...senders, ...(toRetry.get(guid)?.uids ?? [])]);
+  toRetry.delete(guid);
+  if (failed.length) console.log(`${failed.length} former members could not be removed from ${guid}`, failed);
+  for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
+  saveNotRemoved();
+}
+
+// Elastic channels are left out: their sub-channels are separate conversations (see "Things to know").
+const elasticLeftOut = [...channels.values()].filter((c) => c.details.ElasticChannelConfiguration).map((c) => c.ChannelArn);
+const groupChannels = [...channels.values()].filter((c) => !c.details.ElasticChannelConfiguration);
+
+// Every member, moderator, banned user and sender needs a user, including users deleted from Amazon Chime SDK, who
+// are no longer in the user list. Keyed by ARN, so a user and a bot are never mixed up.
+const users = new Map();
+for (const u of chimeUsers) users.set(u.AppInstanceUserArn, { arn: u.AppInstanceUserArn, name: u.Name, metadata: u.Metadata });
+for (const b of chimeBots) users.set(b.AppInstanceBotArn, { arn: b.AppInstanceBotArn, name: b.Name, metadata: b.Metadata, bot: true });
+for (const c of groupChannels) {
+  const identities = [...c.members, ...c.hidden, ...c.bans].map((x) => x.Member)
+    .concat(c.moderators.map((x) => x.Moderator), c.messages.map((m) => m.Sender));
+  for (const who of identities) if (who?.Arn && !users.has(who.Arn)) users.set(who.Arn, { arn: who.Arn, name: who.Name, deleted: true });
+}
+assertNoClashes([...users.keys()].map(chimeIdOf), [SYSTEM_UID]);
+assertNoClashes(groupChannels.map((c) => chimeIdOf(c.ChannelArn)));
+const expectedGroups = groupChannels.map((c) => [cometId(c.ChannelArn), c.ChannelArn]);
+await assertGroupsAreOurs(expectedGroups, 'chimeChannelArn');
+
+// Claim every uid in your table (see Before you start), so the token route never hands it to someone else. The system
+// user is saved as '(system user)' and each bot as '(bot) <id>', so the route refuses them. An empty user ID is an
+// account that didn't come from Amazon Chime SDK.
+const claimedAs = (u) => (u.bot ? `(bot) ${chimeIdOf(u.arn)}` : chimeIdOf(u.arn));
+for (const [uid, chimeUserId] of [[SYSTEM_UID, '(system user)'], ...[...users.values()].map((u) => [cometId(u.arn), claimedAs(u)])]) {
+  const owner = await db.chatIds.claim(uid, chimeUserId);
+  if (owner !== chimeUserId) throw new Error(`${uid} already belongs to Amazon Chime SDK user "${owner}"`);
+}
+
+const userEntries = [{ uid: SYSTEM_UID, name: 'System' }];
+for (const u of users.values()) {
+  userEntries.push({
+    uid: cometId(u.arn),
+    ...named(u.name || chimeIdOf(u.arn), { '@private': { chimeArn: u.arn }, chimeBot: u.bot || undefined },
+      COPY_USER_METADATA && u.metadata ? { metadata: u.metadata } : {}),
+  });
+}
+const existing = await existingUids();
+await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) => u.uid);
+// Users deleted from Amazon Chime SDK: never owners or members, and deactivated at the end.
+const inactive = new Set([...users.values()].filter((u) => u.deleted).map((u) => cometId(u.arn)));
+
+const isListed = (list, arn) => list.some((x) => (x.Member ?? x.Moderator)?.Arn === arn);
+// The channel's creator owns the group while still a member and a moderator, and not deleted; otherwise the system
+// user does. The owner gets admin rights in CometChat, so no one gets more rights than they had.
+function ownerOf(c) {
+  const arn = c.details.CreatedBy?.Arn;
+  return arn && isListed(c.members, arn) && isListed(c.moderators, arn) && !inactive.has(cometId(arn))
+    ? cometId(arn) : SYSTEM_UID;
+}
+const membersOf = (c) => (HIDDEN_AS_MEMBERS ? [...c.members, ...c.hidden] : c.members);
+
+await importAll('groups', groupChannels.map((c) => ({
+  guid: cometId(c.ChannelArn),
+  ...named(c.Name || chimeIdOf(c.ChannelArn), { chimeChannelArn: c.ChannelArn, chimeMode: c.Mode },
+    c.Metadata ? { metadata: c.Metadata } : {}),
+  type: c.Privacy === 'PUBLIC' ? 'public' : 'private',
+  owner: ownerOf(c),
+  createdAt: c.details.CreatedTimestamp ? Math.floor(c.details.CreatedTimestamp.getTime() / 1000) : undefined,
+})), (g) => g.guid);
+// A duplicate GUID can appear after the initial check. Verify all imported groups before adding members or messages.
+await assertGroupsAreOurs(expectedGroups, 'chimeChannelArn', true);
+
+const hiddenLeftOut = [];     // hidden members, when HIDDEN_AS_MEMBERS is false
+const moderatorsLeftOut = []; // moderators who weren't members of the channel
+const keepOf = new Map();     // guid -> the uids that stay in the group
+for (const c of groupChannels) {
+  const guid = cometId(c.ChannelArn);
+  const owner = ownerOf(c);
+  const member = (uid, fields) => ({ memberId: `${guid}_member_${uid}`, guid, uid, ...fields });
+  const entries = [];
+  for (const { Member } of membersOf(c)) {
+    const uid = cometId(Member.Arn);
+    if (uid === owner || inactive.has(uid)) continue; // the group import already made the owner an admin
+    entries.push(member(uid, { scope: isListed(c.moderators, Member.Arn) ? 'moderator' : 'participant' }));
+  }
+  if (!HIDDEN_AS_MEMBERS) for (const { Member } of c.hidden) hiddenLeftOut.push({ channel: c.ChannelArn, user: Member.Arn });
+  for (const { Moderator } of c.moderators) {
+    if (!isListed(membersOf(c), Moderator.Arn)) moderatorsLeftOut.push({ channel: c.ChannelArn, user: Moderator.Arn });
+  }
+  for (const { Member } of c.bans) {
+    if (!inactive.has(cometId(Member.Arn))) entries.push(member(cometId(Member.Arn), { scope: 'participant', isBanned: true }));
+  }
+  keepOf.set(guid, new Set([SYSTEM_UID, owner, ...entries.map((e) => e.uid)]));
+  await importAll('members', entries, (e) => e.memberId);
+}
+
+const DATA_LIMIT = 66560; // CometChat refuses message data of this many bytes or more, as its server measures them
+// With advanced moderation on, it also refuses text of 5,120 bytes or more. If your app doesn't use advanced
+// moderation, set this to false so long messages are kept.
+const ADVANCED_MODERATION = true;
+const TEXT_LIMIT = ADVANCED_MODERATION ? 5120 : Infinity;
+// Whether CometChat accepts a message's data, as its server measures it.
+const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata ?? {}) < METADATA_LIMIT
+  && serverBytes(data.text ?? '') < TEXT_LIMIT;
+
+const notImported = []; // messages left out on purpose, and why
+const tooOld = [];      // messages older than the archival period and its margin, per channel
+let nearCutoff = 0;     // messages within MARGIN_MS of the limit, left out to be safe (not counted in tooOld)
+const tooBig = [];      // messages CometChat would refuse, and why
+const trimmedMessages = []; // messages imported without some of their metadata
+const muids = new Map(); // MUID -> the Amazon Chime SDK message it was made from
+for (const c of groupChannels) {
+  const guid = cometId(c.ChannelArn);
+  const since = oldestAccepted(); // again, just before importing: the cutoff moves on while the import runs
+  const createdAt = (m) => m.CreatedTimestamp.getTime();
+  const recent = c.messages.filter((m) => createdAt(m) >= since);
+  const near = c.messages.filter((m) => createdAt(m) < since && createdAt(m) >= since - MARGIN_MS).length;
+  const older = c.messages.length - recent.length - near;
+  if (older) tooOld.push({ channel: c.ChannelArn, messages: older });
+  nearCutoff += near;
+  const messages = [];
+  for (const m of recent) {
+    const rows = await toCometChatMessages(m, c, notImported);
+    const kept = rows.filter((row) => fits(row.data)); // a row CometChat would refuse is never sent
+    for (const row of rows.filter((row) => !kept.includes(row))) {
+      tooBig.push({ channel: c.ChannelArn, id: m.MessageId, muid: row.muid, reason: "over CometChat's size limits" });
+    }
+    messages.push(...kept);
+    const { chimeCustomOmitted: fields, omittedCustomCount: count } = kept[0]?.data.metadata ?? {};
+    if (fields || count) trimmedMessages.push({ channel: c.ChannelArn, id: m.MessageId, fields, count });
+  }
+  for (const m of messages) { // two Amazon Chime SDK messages with one MUID would import as one: stop instead
+    const source = `${c.ChannelArn} ${m.data.metadata.chimeMessageId}`;
+    const other = muids.get(m.muid.toLowerCase());
+    if (other) throw new Error(`${other} and ${source} both get the MUID ${m.muid}`);
+    muids.set(m.muid.toLowerCase(), source);
+  }
+  try {
+    await importAll('messages', messages, (m) => m.muid);
+  } finally {
+    // Also when some messages failed, so nobody stays in a group they had left while you fix the import.
+    await removeAndSave(guid, c.ChannelArn, keepOf.get(guid), messages.map((m) => m.sender));
+  }
+}
+
+// Saved removals for groups this run didn't import. Only in a group this import made: one deleted since, or that is
+// no longer the group made for that channel, is left alone and dropped from the file.
+for (const [guid, { source }] of [...toRetry]) {
+  const group = await cometchat('GET', `/groups/${encodeURIComponent(guid)}`).catch((err) => {
+    if (err.code === 'ERR_GUID_NOT_FOUND') return null;
+    throw err;
+  });
+  if (group?.metadata?.chimeChannelArn === source) await removeAndSave(guid, source, new Set([SYSTEM_UID]), []);
+  else {
+    console.log(`Not retried in ${guid}: the group was deleted, or isn't the one this import made`, toRetry.get(guid).uids);
+    toRetry.delete(guid);
+    saveNotRemoved();
+  }
+}
+
+const tooOldCount = tooOld.reduce((sum, c) => sum + c.messages, 0);
+console.log(`${tooOldCount} messages older than your app's archival period were left out`, tooOld);
+if (nearCutoff > 0) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
+console.log(`${notImported.length} messages were left out on purpose`, notImported);
+if (tooBig.length) console.log(`${tooBig.length} messages were over CometChat's size limits and were left out`, tooBig);
+if (trimmedMessages.length) {
+  console.log(`${trimmedMessages.length} messages were imported without some of their metadata, which was too big`, trimmedMessages);
+}
+if (elasticLeftOut.length) console.log(`${elasticLeftOut.length} elastic channels were left out`, elasticLeftOut);
+console.log(`${hiddenLeftOut.length} hidden members were left out`, hiddenLeftOut);
+if (moderatorsLeftOut.length) console.log(`${moderatorsLeftOut.length} moderators who weren't members were left out`, moderatorsLeftOut);
+// The whole list, readable only by you, replaced on every run (empty when nothing was left out).
+rmSync('files-left-out.json.tmp', { force: true }); // a new file, so it's created readable only by you
+writeFileSync('files-left-out.json.tmp', JSON.stringify(filesLeftOut, null, 2), { mode: 0o600, flag: 'wx' });
+renameSync('files-left-out.json.tmp', 'files-left-out.json');
+if (filesLeftOut.length) console.log(`${filesLeftOut.length} files were left out (saved in files-left-out.json)`);
+if (notRemoved.length) {
+  console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
+  throw new Error('Some former members are still in their groups: run the import again to remove them');
+}
+
+// Users deleted from Amazon Chime SDK are deactivated in CometChat: last, once the run has nothing left to retry.
+if (inactive.size) await cometchat('DELETE', '/users', { uidsToDeactivate: [...inactive] });
+```
+
+Things to know about the import:
+
+- **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
+  once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
+  Deactivating users in CometChat doesn't free room. Users deleted from Amazon Chime SDK count too, because their old
+  messages need a sender.
+- **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
+  CometChat support to turn it on.
+- **Messages older than your app's archival period are rejected.** The period is 6 months by default, and CometChat can
+  change it for your app: set `ARCHIVAL_MONTHS` to match, or to `null` if your app keeps all history. The import counts
+  the messages it leaves out for that reason, in each channel and in total, and how many of them were within the hour of
+  margin it keeps. To bring older history, contact CometChat before you import.
+- **History that Amazon Chime SDK no longer has can't be imported.** According to Amazon Chime SDK's documentation on
+  message retention and message types, messages past your app
+  instance's retention period are deleted permanently, as are messages and channels a user deletes, and `NON_PERSISTENT`
+  messages aren't kept in a channel's history. The same documentation on message retention says messages can be restored within 30 days of setting or changing a retention period, as of
+  December 18, 2026: if you changed it in the last 30 days, check your retention settings before you export. If you stream
+  messages to Amazon Kinesis and keep an archive of them, you can import older history from that archive, with the same
+  message conversion.
+- **Messages left out on purpose** are listed in `notImported` with their channel, ID and reason: `CONTROL` messages,
+  redacted messages, messages a channel flow didn't deliver, targeted messages, and messages with nothing to import,
+  such as one whose only files were left out. According to Amazon Chime SDK's documentation on
+  `ChannelMessage`, only the sender and the target can see a targeted message, and an administrator can't. The export
+  lists messages as your admin user, so a targeted message that user can't see isn't expected in the export, or in `notImported`, at all.
+  In your rehearsal, check how `ListChannelMessages` treats those messages before you rely on it.
+- **Elastic channels** are left out and listed in `elasticLeftOut`. According to Amazon Chime SDK's documentation on
+  elastic channels, an elastic channel splits its members into sub-channels, and messages never cross from one
+  sub-channel to another. One
+  CometChat group would show every message to every member, so the sample doesn't import them. To bring one across,
+  import each sub-channel as its own group: list its sub-channels with `ListSubChannels`, and pass the `SubChannelId`
+  to `ListChannelMembershipsCommand` and `ListChannelMessagesCommand`.
+- **Hidden members** are left out and listed in `hiddenLeftOut`: CometChat has no hidden members, and importing them as
+  members would show them to everyone in the group. Set `HIDDEN_AS_MEMBERS` to `true` to import them as ordinary
+  members.
+- **Roles.** Moderators who are members become members with the `moderator` scope. Moderators who weren't members of
+  the channel are left out and listed in `moderatorsLeftOut`. The channel's creator owns the group while still a member
+  and a moderator, and not deleted; otherwise the system user `chime-system` owns it. An `AppInstanceAdmin` has no
+  counterpart in a group: your server does those tasks with the REST API key.
+- **Who can post and add members.** In CometChat, what members may do is set per scope (`admin`, `moderator` or
+  `participant`) in each group: with [scope-based permissions](/rest-api/rbac-overview#sbac-scope-based-access-control)
+  you can, for example, deny `sendMessage` to a scope. A channel's `Mode` is kept in `metadata.chimeMode`, so you can
+  set the same rules for groups that came from `RESTRICTED` or `UNRESTRICTED` channels.
+- **Public channels.** According to Amazon Chime SDK's documentation on
+  authorization by role, any user can find a public channel and read its
+  messages, but only members can post. A public CometChat group can be found and joined by any user, who can then post.
+  If that isn't what you want, import those channels as private groups (`type: 'private'`).
+- **Banned users** come in as banned members, so they can't rejoin the group.
+- **Former members stay out.** Importing a message from someone who left a channel adds them to the group, so the import
+  removes them again afterwards. A removal can leave a "kicked" action message in the group. With
+  **Include Group Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
+  a group's latest activity in the conversation list can be the removal of a former member, counted as unread. If a
+  removal fails, the import still tries the others, lists the failures and stops with an error at the end. It saves them
+  in `not-removed.json`: run it again from the same folder and it retries them. A saved group that was deleted since, or
+  is no longer the group the import made, is left alone and dropped from the file. Removing members needs a plan that
+  lets you kick and ban members: on one that doesn't, each removal fails with `ERR_PLAN_RESTRICTION`, so check your plan
+  before you import channels that people have left.
+- **Deleted users.** Members, senders and banned users who are no longer in the user list get a CometChat user named as
+  in their messages, aren't made members, and are deactivated at the end of the import.
+- **Bots.** Each `AppInstanceBot` becomes a user with `metadata.chimeBot` set, so its messages keep their sender. The
+  bot's logic stays with your Amazon Lex bot until you replace it, for example with a
+  [CometChat AI agent](/sdk/javascript/ai-agents). A user and a bot with the same ID would become the same CometChat
+  user: the import stops instead.
+- **Other users can see profiles.** A user's name, avatar and metadata are visible to the other users of your app. The
+  user's ARN is kept in `metadata["@private"]`, which CometChat shows only to that user and to your server. The user
+  `Metadata` from Amazon Chime SDK is left out unless you set `COPY_USER_METADATA` to `true`; it is then visible to
+  everyone. A user with no name is named after their ID: if your IDs are email addresses, set names from your own user
+  records before you import.
+- **Long names and large metadata.** Names over 100 characters are cut, and the full name is kept in
+  `metadata.fullName`. Channel and message metadata is kept in `metadata.chimeCustom`, so it can't overwrite the
+  import's own fields. CometChat metadata must stay under 5,120 bytes, measured as its server encodes it (an emoji takes 12
+  bytes). When it doesn't fit, the import leaves out the largest fields and lists their names in `chimeCustomOmitted`,
+  and lists the messages that lost some in `trimmedMessages`. Messages over 66,560 bytes of data, or, with advanced
+  moderation on, 5,120 bytes of text, are left out and listed in `tooBig`. If your app doesn't use advanced moderation,
+  set `ADVANCED_MODERATION` to `false`.
+- **Not imported:** read markers, channel membership preferences, push notification preferences, channel flows,
+  retention and expiration settings, and edit history (only the latest version of each message is exported, with
+  `metadata.editedAt`). See [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
+- **Request rates.** Amazon Chime SDK limits requests per channel and per bearer, so a large export takes a while. The
+  AWS SDK slows down and retries throttled requests; if the export still stops with `ThrottledClientException`, run it
+  again.
+- **Large apps.** The export keeps every channel's messages in memory. For a very large app, import each channel's
+  messages as soon as you've read them.
+
+## Step 4: Switch over
+
+*Amazon Chime SDK details in this section are as of December 18, 2026.*
+
+The simplest switch is a short maintenance window: stop sending to Amazon Chime SDK, run the import, release the
+CometChat version of your app, and require users to update. Rehearse the whole import first in a separate CometChat
+test app. Then run the real import once, in the window, into your production app: a second run into the same app
+doesn't pick up messages that were edited, redacted or deleted, or members who left, after the first.
+
+If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new
+Amazon Chime SDK message to CometChat (Amazon Chime SDK can stream messages to an Amazon Kinesis data stream), and each
+CometChat message back to Amazon Chime SDK. The
+[Socket.IO guide](/fundamentals/migrating-from-socketio#step-2-mirror-new-messages-both-ways)
+shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
+
+Push notifications move too. Amazon Chime SDK messaging sent them through Amazon Pinpoint, to devices your app
+registered with `RegisterAppInstanceUserEndpoint`. Set up [CometChat push notifications](/notifications/push-overview)
+for each platform. Device push tokens aren't part of the import: when a user logs in to the CometChat version of your
+app, register the device's token with CometChat, as [Push notifications](/notifications/push-overview) describes.
+
+Once everyone has moved, remove the endpoint or Amazon Cognito setup that gave your users AWS credentials, the IAM roles
+for Amazon Chime SDK messaging, the message streaming configuration and the push notification setup.
+
+## Limits to plan for
+
+*Amazon Chime SDK details in this section are as of December 18, 2026.*
+
+| Limit | Value |
+| --- | --- |
+| Amazon Chime SDK messaging API | Up to 50 items per page; rate limits per channel and per bearer (for example, `ListChannelMessages` 30 requests per second per channel, and 10 requests per second per `AppInstanceUser` in US East (N. Virginia), 5 in Europe (Frankfurt)), then HTTP 429 |
+| Amazon Chime SDK messages | `STANDARD` content up to 4 KB, metadata up to 1,024 characters; `CONTROL` messages up to 30 bytes |
+| Data Import API | 50 entries per request, 60 requests per minute |
+| Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
+| Imported messages | Within your app's archival period (6 months by default); message data under 66,560 bytes, and text under 5,120 bytes with advanced moderation on |
+| Repeated `muid` on import | Refused with `ERR_IMPORT_MUID_ALREADY_EXISTS`; the `importAll` helper counts it as done, so you can run the import again |
+| Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
+| Message `muid` | Up to 100 characters |
+| User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
+| Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
+
+See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit, and AWS's
+documentation on Amazon Chime SDK endpoints and quotas for theirs.
+
+## About this guide
+
+This guide was last checked on December 18, 2026 against `@aws-sdk/client-chime-sdk-messaging` and
+`@aws-sdk/client-chime-sdk-identity` 3.1193.0, `amazon-chime-sdk-js` 3.33.0 and
+`amazon-chime-sdk-component-library-react` 3.13.0, and CometChat's JavaScript SDK 4.3.1 and React UI Kit 7.5.0.
+Third-party APIs, features and limits change over time, so check the provider's current documentation before you
+migrate.
+
+All third-party product names and trademarks mentioned in this documentation belong to their respective owners. They
+are referenced solely for identification and to assist developers in migrating their existing integrations to
+CometChat. CometChat is not affiliated with, sponsored by, or endorsed by the referenced providers. Third-party APIs,
+features, and services are subject to their respective terms and may change over time.
+
+## Related
+
+- [Data Import and Migration](/fundamentals/data-import-and-migration)
+- [Webhooks](/fundamentals/webhooks)
+- [Properties and constraints](/articles/properties-and-constraints)
