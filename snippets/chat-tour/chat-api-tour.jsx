@@ -70,6 +70,7 @@ export const ChatApiTour = () => {
   const listRef = useRef(null);
   const running = useRef({});
   const pageRef = useRef(null);
+  const netEntries = useRef([]); // recent CometChat API requests, from the browser's resource timing
   const stepsRef = useRef(null);
 
   const guid = guidRef.current;
@@ -749,6 +750,33 @@ const reasons = await CometChat.getFlagReasons();
   const canContinue = isFinal ? false : !!(currentResult && currentResult.status === "done");
   const maxReachable = Math.min(done, total);
 
+  // The CometChat API hosts the SDK calls (REST and extensions), not the SDK download or metrics.
+  const isApiRequest = (e) => {
+    try {
+      const host = new URL(e.name).hostname;
+      return /(^|\.)(cometchat\.io|cc-cluster-2\.io)$/.test(host) && !/^metrics-/.test(host);
+    } catch (err) {
+      return false;
+    }
+  };
+  // Network time of the step's last successful API request, as the browser's network panel shows
+  // it. The whole step can take longer: loading the SDK, waiting for moderation, retries.
+  const networkMs = (t0) => {
+    let list = netEntries.current;
+    try {
+      list = list.concat(performance.getEntriesByType("resource"));
+    } catch (e) {
+      /* no resource timing: fall back to the step time */
+    }
+    let best = null;
+    list.forEach((e) => {
+      if (e.startTime < t0 || !isApiRequest(e)) return;
+      if (typeof e.responseStatus === "number" && e.responseStatus >= 400) return;
+      if (!best || e.responseEnd > best.responseEnd) best = e;
+    });
+    return best ? Math.max(1, Math.round(best.duration)) : null;
+  };
+
   const runStep = async (s) => {
     if (!configured || running.current[s.id]) return;
     const prior = results[s.id];
@@ -766,8 +794,11 @@ const reasons = await CometChat.getFlagReasons();
     const t0 = performance.now();
     try {
       const out = await s.exec();
+      const total = Math.round(performance.now() - t0);
       const wrapped = out && Object.prototype.hasOwnProperty.call(out, "response") ? out : { response: out, note: null };
-      setResults((r) => ({ ...r, [s.id]: { status: "done", ms: Math.round(performance.now() - t0), response: wrapped.response, note: wrapped.note } }));
+      await new Promise((r) => setTimeout(r, 50)); // let the last request's timing entry arrive
+      const net = networkMs(t0);
+      setResults((r) => ({ ...r, [s.id]: { status: "done", ms: net == null ? total : net, net: net != null, total, response: wrapped.response, note: wrapped.note } }));
     } catch (e) {
       if (s.onError) s.onError(e);
       const error = e && (e.code || e.message) ? { code: e.code, message: e.message || String(e) } : { message: String(e) };
@@ -875,6 +906,22 @@ const reasons = await CometChat.getFlagReasons();
       window.removeEventListener("resize", fit);
       if (ro) ro.disconnect();
     };
+  }, []);
+
+  // Collect the API requests' timings as they finish (the page's own timing buffer can be full).
+  useEffect(() => {
+    if (typeof PerformanceObserver === "undefined") return;
+    let obs;
+    try {
+      obs = new PerformanceObserver((l) => {
+        const add = l.getEntries().filter(isApiRequest);
+        if (add.length) netEntries.current = netEntries.current.concat(add).slice(-50);
+      });
+      obs.observe({ type: "resource" });
+    } catch (e) {
+      return;
+    }
+    return () => obs.disconnect();
   }, []);
 
   // Restore saved progress after a refresh and reconnect the SDK so the tour carries on.
@@ -1574,7 +1621,7 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
                       <>
                         <div className="cct-resp-h">
                           <span>Response</span>
-                          <span>{res.ms} ms</span>
+                          <span title={res.net ? `Network time of the API request. The whole step took ${res.total} ms.` : undefined}>{res.ms} ms</span>
                         </div>
                         <pre className="cct-pre" style={{ paddingTop: 4 }}>
                           <code>{highlight(JSON.stringify(res.response, null, 2))}</code>
