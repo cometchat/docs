@@ -15,9 +15,9 @@ export const ChatApiTour = () => {
   // Polls extensions, and an AI Moderation rule that blocks profanity (step 8). Without them the
   // steps still run and their notes explain what is missing.
   const TOUR_CONFIG = {
-    appId: "YOUR_APP_ID",
-    region: "YOUR_REGION",
-    authToken: "YOUR_USER_AUTH_TOKEN",
+    appId: "267879a77f4b29cd",
+    region: "in",
+    authToken: "cometchat-uid-6_179759395765ae6511015cf8463e101deed2ea25",
   };
 
   const SDK_VERSION = "4.3.1";
@@ -200,6 +200,20 @@ export const ChatApiTour = () => {
         }
       }, ms)
     );
+  };
+
+  // Right after approval the server can still refuse replies and reactions to the message for a
+  // moment (ERR_MESSAGE_NO_ACCESS), so retry those a few times before giving up.
+  const retryNoAccess = async (fn) => {
+    const delays = [600, 1000, 1500, 2500, 4000];
+    for (let i = 0; ; i++) {
+      try {
+        return await fn();
+      } catch (e) {
+        if (!e || e.code !== "ERR_MESSAGE_NO_ACCESS" || i >= delays.length) throw e;
+        await new Promise((r) => setTimeout(r, delays[i]));
+      }
+    }
   };
 
   const rememberStatus = (m) => {
@@ -409,7 +423,7 @@ updated.getReactions(); // [{ reaction, count, reactedByMe }]`,
         const id = String(firstMessage.current.getId());
         const waited = statusRef.current[id] === "pending";
         if (waited) await waitForModeration(id, 20000);
-        const updated = await CC.addReaction(id, reaction);
+        const updated = await retryNoAccess(() => CC.addReaction(id, reaction));
         upsert(updated);
         return {
           response: {
@@ -465,9 +479,11 @@ await CometChat.sendMessage(reply);`,
           waited = true;
           await waitForModeration(String(parent.getId()), 20000);
         }
-        const reply = new CC.TextMessage(guid, "On it, first draft by Friday.", CC.RECEIVER_TYPE.GROUP);
-        reply.setParentMessageId(parent.getId());
-        const sent = await CC.sendMessage(reply);
+        const sent = await retryNoAccess(() => {
+          const reply = new CC.TextMessage(guid, "On it, first draft by Friday.", CC.RECEIVER_TYPE.GROUP);
+          reply.setParentMessageId(parent.getId());
+          return CC.sendMessage(reply);
+        });
         rememberStatus(sent);
         upsert(sent);
         const pid = String(parent.getId());
@@ -746,7 +762,9 @@ const reasons = await CometChat.getFlagReasons();
     };
   }, [open]);
 
-  // Best effort: delete this visit's group when the page goes away, so demo groups don't pile up.
+  // Best effort: delete this visit's group when the page is unloaded, so demo groups don't pile up.
+  // Only on pagehide: an effect cleanup can also run while the tour stays on screen (a dev reload
+  // re-runs effects and keeps state), and deleting there broke the steps that followed.
   useEffect(() => {
     const cleanup = (e) => {
       if (e && e.persisted) return; // kept in the back/forward cache: the tour may come back
@@ -768,7 +786,6 @@ const reasons = await CometChat.getFlagReasons();
         CC.removeMessageListener(EVENTS_LISTENER_ID);
         CC.removeConnectionListener && CC.removeConnectionListener(LISTENER_ID);
       }
-      cleanup();
     };
   }, []);
 
