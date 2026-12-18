@@ -34,7 +34,8 @@ export const ChatApiTour = () => {
     !!TOUR_CONFIG.region && !/^YOUR_/.test(TOUR_CONFIG.region) &&
     !!TOUR_CONFIG.authToken && !/^YOUR_/.test(TOUR_CONFIG.authToken);
 
-  const [open, setOpen] = useState(false);
+  const open = true; // the tour is the page itself (API Tour tab), not an overlay
+  const [pageHeight, setPageHeight] = useState(null);
   const [step, setStep] = useState(0);
   const [results, setResults] = useState({}); // stepId -> { status, ms, response, error, note }
   const [connection, setConnection] = useState("offline"); // offline | connecting | connected
@@ -64,9 +65,8 @@ export const ChatApiTour = () => {
   const typingTimer = useRef(null);
   const listRef = useRef(null);
   const running = useRef({});
-  const closeRef = useRef(null);
-  const overlayRef = useRef(null);
-  const returnFocus = useRef(null);
+  const pageRef = useRef(null);
+  const stepsRef = useRef(null);
 
   const guid = guidRef.current;
   const cfg = TOUR_CONFIG;
@@ -379,7 +379,7 @@ const user = await CometChat.login(authToken);`,
       title: "Create a group",
       body: (
         <>
-          <p>Groups hold messages and members. Give each one a GUID, a name and a type: public groups are open to anyone, password groups need the password, and private groups are join-by-invite.</p>
+          <p>Groups hold messages and members. Give each one a GUID, a name and a type: public groups are open to anyone, password groups need the password, and private groups are invite-only. The tour uses a private group, so only you can see it.</p>
           <p>The description is shown by the UI Kits, and anything in <code>metadata</code>, like <code>topic</code> here, is stored with the group as custom data.</p>
         </>
       ),
@@ -389,16 +389,16 @@ const user = await CometChat.login(authToken);`,
         `const group = new CometChat.Group(
   "${guid}",
   "API Tour",
-  CometChat.GROUP_TYPE.PUBLIC,
+  CometChat.GROUP_TYPE.PRIVATE,
 );
 group.setDescription("Getting started with CometChat");
 group.setMetadata({ topic: "Getting started with CometChat" }); // custom data
 
 const created = await CometChat.createGroup(group);`,
-      note: "createGroup makes you the group's owner, with the admin scope, and joins you to it. Other users join public groups with CometChat.joinGroup.",
+      note: "createGroup makes you the group's owner, with the admin scope, and joins you to it. Add other users to a private group with CometChat.addMembersToGroup.",
       exec: async () => {
         const CC = sdk.current;
-        const g = new CC.Group(guid, "API Tour", CC.GROUP_TYPE.PUBLIC);
+        const g = new CC.Group(guid, "API Tour", CC.GROUP_TYPE.PRIVATE);
         g.setDescription("Getting started with CometChat");
         g.setMetadata({ topic: "Getting started with CometChat" });
         const created = await CC.createGroup(g);
@@ -791,44 +791,17 @@ const reasons = await CometChat.getFlagReasons();
   };
 
   // ── effects ──────────────────────────────────────────────────────────────────────────────────
+  // Fill the window below the docs header so the tour reads as a full page.
   useEffect(() => {
-    const fromHash = () => {
-      if (window.location.hash === "#start-tour") setOpen(true);
+    const fit = () => {
+      if (!pageRef.current) return;
+      const top = pageRef.current.getBoundingClientRect().top + window.scrollY;
+      setPageHeight(Math.max(560, window.innerHeight - top));
     };
-    fromHash();
-    window.addEventListener("hashchange", fromHash);
-    return () => window.removeEventListener("hashchange", fromHash);
+    fit();
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
   }, []);
-
-  useEffect(() => {
-    if (!open) return;
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    returnFocus.current = document.activeElement;
-    setTimeout(() => closeRef.current && closeRef.current.focus(), 0);
-    const onKey = (e) => {
-      if (e.key === "Escape") close();
-      if (e.key !== "Tab" || !overlayRef.current) return;
-      const items = [...overlayRef.current.querySelectorAll("a[href], button:not([disabled]), input, [tabindex]:not([tabindex='-1'])")].filter((el) => el.offsetParent !== null);
-      if (!items.length) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      document.body.style.overflow = prev;
-      window.removeEventListener("keydown", onKey);
-      const back = returnFocus.current;
-      if (back && back.focus && document.contains(back)) back.focus();
-    };
-  }, [open]);
 
   // Restore saved progress after a refresh and reconnect the SDK so the tour carries on.
   // The group is kept across refreshes; it is deleted when the visitor restarts or the save expires.
@@ -854,7 +827,6 @@ const reasons = await CometChat.getFlagReasons();
       setReaction(saved.reaction || REACTIONS[0]);
       setEvents(saved.events || []);
       setListening(!!saved.listening);
-      if (saved.open) setOpen(true);
     }
     setHydrated(true);
     if (fresh && configured && saved.results && saved.results.connect) {
@@ -915,8 +887,9 @@ const reasons = await CometChat.getFlagReasons();
   }, []);
 
   useEffect(() => {
-    const active = open && document.querySelector('.cct-steps [aria-current="step"]');
-    if (active && active.scrollIntoView) active.scrollIntoView({ block: "nearest", inline: "center" });
+    const list = stepsRef.current;
+    const active = list && list.querySelector('[aria-current="step"]');
+    if (active && list.scrollWidth > list.clientWidth) list.scrollLeft = active.offsetLeft - list.clientWidth / 2 + active.clientWidth / 2;
   }, [step, open]);
 
   useEffect(() => {
@@ -966,10 +939,6 @@ const reasons = await CometChat.getFlagReasons();
 
   const anyRunning = Object.values(results).some((r) => r && r.status === "running");
 
-  const close = () => {
-    setOpen(false);
-    if (window.location.hash === "#start-tour") history.replaceState(null, "", window.location.pathname + window.location.search);
-  };
 
   // ── rendering helpers ────────────────────────────────────────────────────────────────────────
   const highlight = (code) => {
@@ -1162,11 +1131,6 @@ const reasons = await CometChat.getFlagReasons();
   ];
 
   const css = `
-.cct-launch{border:1px solid rgba(0,0,0,.08);border-radius:16px;padding:24px;background:#fff}
-html.dark .cct-launch{background:#0f1117;border-color:rgba(255,255,255,.1)}
-.cct-launch ol{list-style:none;margin:16px 0;padding:0;counter-reset:s}
-.cct-launch li{display:flex;align-items:center;gap:10px;padding:6px 0;color:#374151}
-html.dark .cct-launch li{color:#d1d5db}
 .cct-num{width:22px;height:22px;flex:none;border-radius:999px;border:1px solid #d1d5db;display:inline-flex;align-items:center;justify-content:center;font-size:11px;color:#6b7280}
 .cct-btn{display:inline-flex;align-items:center;gap:6px;border-radius:8px;padding:8px 14px;font-weight:500;font-size:14px;border:1px solid transparent;cursor:pointer;line-height:1.2;text-decoration:none!important}
 .cct-btn:disabled{opacity:.5;cursor:not-allowed}
@@ -1174,8 +1138,8 @@ html.dark .cct-launch li{color:#d1d5db}
 .cct-primary:hover:not(:disabled){background:#5a44c8}
 .cct-ghost{background:transparent;border-color:#d1d5db;color:#374151!important}
 html.dark .cct-ghost{border-color:#4b5563;color:#e5e7eb!important}
-.cct-overlay{position:fixed;inset:0;z-index:2147483000;background:#f6f6f8;color:#111827;font-size:15px}
-html.dark .cct-overlay{background:#08090c;color:#e5e7eb}
+.cct-page{position:relative;min-height:560px;height:calc(100vh - 120px);background:#f6f6f8;color:#111827;font-size:15px}
+html.dark .cct-page{background:#08090c;color:#e5e7eb}
 .cct-grid{display:grid;grid-template-columns:240px minmax(0,1fr) 400px;gap:12px;padding:12px;height:100%;box-sizing:border-box}
 .cct-panel{background:#fff;border:1px solid rgba(0,0,0,.07);border-radius:16px;min-height:0;display:flex;flex-direction:column}
 html.dark .cct-panel{background:#0f1117;border-color:rgba(255,255,255,.08)}
@@ -1185,9 +1149,7 @@ html.dark .cct-panel{background:#0f1117;border-color:rgba(255,255,255,.08)}
 .cct-bar{height:3px;background:#eceef2;border-radius:3px;margin-bottom:12px;overflow:hidden}
 .cct-bar span{display:block;height:100%;background:#6852D6;transition:width .3s}
 .cct-steps{list-style:none;margin:0;padding:0;overflow:auto;flex:1}
-.cct-steps li,.cct-launch li{list-style:none;margin:0;padding-left:0}
-.cct-steps li::before,.cct-steps li::marker,.cct-launch li::before,.cct-launch li::marker{content:none!important;display:none!important}
-.cct-steps button{width:100%;display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;background:none;border:0;text-align:left;color:#6b7280;font-size:14px;cursor:pointer}
+.cct-steps li,.cct-steps li::before,.cct-steps li::marker,.cct-steps button{width:100%;display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;background:none;border:0;text-align:left;color:#6b7280;font-size:14px;cursor:pointer}
 .cct-steps button:disabled{cursor:default}
 .cct-steps button.cct-active{background:#f1effc;color:#111827}
 html.dark .cct-steps button.cct-active{background:rgba(104,82,214,.2);color:#fff}
@@ -1195,10 +1157,10 @@ html.dark .cct-steps button.cct-active{background:rgba(104,82,214,.2);color:#fff
 html.dark .cct-steps button.cct-done{color:#e5e7eb}
 .cct-active .cct-num{border-color:#6852D6;color:#6852D6}
 .cct-done .cct-num{background:#6852D6;border-color:#6852D6;color:#fff}
-.cct-restart{margin-top:8px;background:none;border:0;padding:6px 10px;text-align:left;font-size:13px;color:#6852D6;cursor:pointer;border-radius:8px}
-.cct-restart:hover:not(:disabled){background:#f1effc}
-html.dark .cct-restart:hover:not(:disabled){background:rgba(104,82,214,.2)}
-.cct-restart:disabled{opacity:.5;cursor:default}
+.cct-reset{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;background:none;border:0;padding:0;color:#6b7280;cursor:pointer;border-radius:8px}
+.cct-reset:hover:not(:disabled){background:#f1effc;color:#6852D6}
+html.dark .cct-reset:hover:not(:disabled){background:rgba(104,82,214,.2);color:#c4b5fd}
+.cct-reset:disabled{opacity:.35;cursor:default}
 .cct-skill{margin-top:12px;border:1px solid rgba(0,0,0,.08);border-radius:10px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#4b5563;display:flex;gap:8px;align-items:flex-start;justify-content:space-between}
 html.dark .cct-skill{border-color:rgba(255,255,255,.1);color:#9ca3af}
 .cct-main{overflow:hidden}
@@ -1312,10 +1274,8 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
 .cct-final-list code{font-size:13px;color:#6852D6;background:none;border:0;padding:0}
 .cct-plats{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
 .cct-tabs{display:none}
-.cct-close{background:none;border:0;cursor:pointer;font-size:18px;color:#6b7280;padding:4px 8px;border-radius:6px}
-.cct-close:hover{background:rgba(0,0,0,.05)}
 .cct-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
-.cct-overlay :focus-visible{outline:2px solid #6852D6;outline-offset:2px}
+.cct-page :focus-visible{outline:2px solid #6852D6;outline-offset:2px}
 @media (max-width:1100px){
   .cct-grid{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr);overflow:auto}
   .cct-side .cct-steps{display:flex;overflow-x:auto;gap:4px}
@@ -1331,41 +1291,6 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
 }
 `;
 
-  // ── launcher (on the page) ───────────────────────────────────────────────────────────────────
-  const launcher = (
-    <div className="cct-launch">
-      <div className="cct-eyebrow">Chat API tour</div>
-      <div style={{ fontSize: 14, color: "#6b7280", marginTop: 4 }}>{total} steps, each a live call to the CometChat API</div>
-      <ol>
-        {steps.map((s, i) => (
-          <li key={s.id}>
-            <span className="cct-num">{i + 1}</span>
-            {s.nav}
-          </li>
-        ))}
-      </ol>
-      <button
-        type="button"
-        className="cct-btn cct-primary"
-        onClick={() => {
-          if (done === total) restart();
-          setOpen(true);
-        }}
-      >
-        {done > 0 && done < total ? "Resume the tour →" : "Start the tour →"}
-      </button>
-    </div>
-  );
-
-  if (!open) {
-    return (
-      <div id="tour">
-        <style>{css}</style>
-        {launcher}
-      </div>
-    );
-  }
-
   const res = currentResult;
   const goto = (i) => {
     setStep(i);
@@ -1375,14 +1300,18 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
   return (
     <div id="tour">
       <style>{css}</style>
-      {launcher}
-      <div className="cct-overlay" role="dialog" aria-modal="true" aria-label="Chat API tour" ref={overlayRef}>
+      <div className="cct-page" aria-label="Chat API tour" ref={pageRef} style={pageHeight ? { height: pageHeight } : undefined}>
         <div className="cct-grid">
           {/* Steps */}
           <aside className="cct-panel cct-side">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <span className="cct-eyebrow">Chat API tour</span>
-              <button type="button" className="cct-close" onClick={close} aria-label="Close the tour" ref={closeRef}>✕</button>
+              <button type="button" className="cct-reset" onClick={restart} disabled={done === 0 || anyRunning} aria-label="Restart the tour" title="Restart the tour">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M3 12a9 9 0 1 0 3-6.7" />
+                  <path d="M3 4v5h5" />
+                </svg>
+              </button>
             </div>
             <div className="cct-progress">
               <span>Progress</span>
@@ -1393,7 +1322,7 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
             <div className="cct-bar">
               <span style={{ width: (done / total) * 100 + "%" }} />
             </div>
-            <ul className="cct-steps">
+            <ul className="cct-steps" ref={stepsRef}>
               {steps.map((s, i) => {
                 const isDone = results[s.id] && results[s.id].status === "done";
                 const cls = i === step ? "cct-active" : isDone ? "cct-done" : "";
@@ -1413,11 +1342,6 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
                 </button>
               </li>
             </ul>
-            {done > 0 && (
-              <button type="button" className="cct-restart" onClick={restart} disabled={anyRunning}>
-                ↺ Start over
-              </button>
-            )}
             <div className="cct-skill">
               <span>
                 &gt;_ Add chat to my app:
