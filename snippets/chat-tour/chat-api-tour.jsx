@@ -1074,9 +1074,7 @@ html.dark .cct-steps button.cct-done{color:#e5e7eb}
 .cct-restart:hover:not(:disabled){background:#f1effc}
 html.dark .cct-restart:hover:not(:disabled){background:rgba(104,82,214,.2)}
 .cct-restart:disabled{opacity:.5;cursor:default}
-.cct-skill{margin-top:12px;border:1px solid rgba(0,0,0,.08);border-radius:10px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#4b5563;display:flex;gap:8px;align-items:flex-start;justify-content:space-between}
-html.dark .cct-skill{border-color:rgba(255,255,255,.1);color:#9ca3af}
-.cct-main{overflow:hidden}
+html.dark .cct-main{overflow:hidden}
 .cct-scroll{overflow:auto;padding:28px 32px;flex:1}
 .cct-chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
 .cct-chips a{font-size:12px;border:1px solid rgba(0,0,0,.1);border-radius:8px;padding:4px 10px;color:#374151;text-decoration:none}
@@ -1195,8 +1193,7 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
   .cct-grid{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr);overflow:auto}
   .cct-side .cct-steps{display:flex;overflow-x:auto;gap:4px}
   .cct-side .cct-steps button{white-space:nowrap}
-  .cct-skill{display:none}
-  .cct-tabs{display:flex;gap:6px;background:#eceef2;border-radius:10px;padding:4px}
+    .cct-tabs{display:flex;gap:6px;background:#eceef2;border-radius:10px;padding:4px}
   html.dark .cct-tabs{background:#1c1f28}
   .cct-tabs button{flex:1;border:0;border-radius:8px;padding:6px;background:none;cursor:pointer;color:inherit;font-size:14px}
   .cct-tabs button[aria-pressed=true]{background:#fff;color:#111827}
@@ -1293,16 +1290,6 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
                 ↺ Start over
               </button>
             )}
-            <div className="cct-skill">
-              <span>
-                &gt;_ Add chat to my app:
-                <br />
-                cometchat.com/skill.md
-              </span>
-              <button type="button" className="cct-icon" onClick={() => copy("skill", "Add chat to my app: cometchat.com/skill.md")} aria-label="Copy prompt">
-                {copied === "skill" ? "Copied" : "Copy"}
-              </button>
-            </div>
           </aside>
 
           <div className="cct-tabs" role="group" aria-label="Show">
