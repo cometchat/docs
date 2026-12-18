@@ -826,7 +826,19 @@ const reasons = await CometChat.getFlagReasons();
     };
     fit();
     window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
+    // The layout above the tour can change without a window resize (e.g. when the docs banner is
+    // dismissed), so re-fit when the header or the page body changes size. A re-fit that lands on the
+    // same height changes nothing, so this settles after one pass.
+    const nav = document.getElementById("navbar");
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(fit) : null;
+    if (ro) {
+      if (nav) ro.observe(nav);
+      ro.observe(document.body);
+    }
+    return () => {
+      window.removeEventListener("resize", fit);
+      if (ro) ro.disconnect();
+    };
   }, []);
 
   // Restore saved progress after a refresh and reconnect the SDK so the tour carries on.
@@ -1202,6 +1214,7 @@ html.dark .cct-reset:hover:not(:disabled){background:rgba(104,82,214,.2);color:#
 .cct-reset:disabled{opacity:.35;cursor:default}
 .cct-skill{flex:none;margin-top:12px;border:1px solid rgba(0,0,0,.08);border-radius:10px;padding:8px 6px 10px 10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.55;color:#4b5563;min-width:0}
 .cct-skill-head{display:flex;align-items:center;justify-content:space-between;gap:4px;white-space:nowrap}
+.cct-skill-head span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .cct-skill-url{display:block;padding-right:4px;font-weight:500;color:#111827;overflow-wrap:anywhere}
 html.dark .cct-skill-url{color:#f3f4f6}
 .cct-copy{flex:none;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:7px;background:none;color:#6b7280;cursor:pointer}
@@ -1330,10 +1343,10 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
   .cct-nav{position:sticky;bottom:0;z-index:2;background:#fff;border-radius:0 0 16px 16px}
   html.dark .cct-nav{background:#0f1117}
   .cct-preview .cct-phone{flex:none;height:620px}
-  .cct-side .cct-steps{display:flex;overflow-x:auto;gap:4px;scrollbar-width:none}
+  .cct-side .cct-steps{display:flex;overflow-x:auto;gap:4px;scrollbar-width:none;-webkit-mask-image:linear-gradient(to right,transparent 0,#000 18px,#000 calc(100% - 28px),transparent 100%);mask-image:linear-gradient(to right,transparent 0,#000 18px,#000 calc(100% - 28px),transparent 100%)}
   .cct-side .cct-steps::-webkit-scrollbar{display:none}
   .cct-side .cct-steps button{white-space:nowrap}
-  .cct-skill{display:none}
+  .cct-skill{margin-top:10px}
   .cct-tabs{display:flex;gap:6px;background:#eceef2;border-radius:10px;padding:4px}
   html.dark .cct-tabs{background:#1c1f28}
   .cct-tabs button{flex:1;border:0;border-radius:8px;padding:6px;background:none;cursor:pointer;color:inherit;font-size:14px}
