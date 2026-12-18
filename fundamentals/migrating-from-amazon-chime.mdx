@@ -1,6 +1,6 @@
 ---
-title: "Migrating from Amazon Chime SDK"
-sidebarTitle: "From Amazon Chime SDK"
+title: "Migrating from Amazon Chime SDK Messaging"
+sidebarTitle: "From Amazon Chime SDK Messaging"
 description: "Move an app built on Amazon Chime SDK messaging to CometChat: map app instances, channels and messages to CometChat, replace the chat components, the credentials endpoint and the SDK calls, and import your users, channels and messages."
 canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-amazon-chime"
 ---
@@ -133,12 +133,12 @@ const serverBytes = (value) => {
     quoted += 1;
     return `${digits.includes('.') ? digits : `${digits}.0`}e${exponent}`; // as the server writes it
   });
-  return json.replace(/[\u0080-￿]/g, '\\uXXXX').replace(/\//g, '\\/').length - 2 * quoted;
+  return json.replace(/[\u0080-\uffff]/g, '\\uXXXX').replace(/\//g, '\\/').length - 2 * quoted;
 };
 const METADATA_LIMIT = 5120; // CometChat refuses user, group and message metadata of this many bytes or more
 
 // A user's, group's or message's metadata: your own fields, and the Amazon Chime SDK data under `chimeCustom`, so
-// neither can overwrite the other. CometChat refuses metadata of 5 KB or more. If it doesn't fit, the largest custom
+// neither can overwrite the other. CometChat refuses metadata of 5,120 bytes or more. If it doesn't fit, the largest custom
 // fields are left out, and the full name too if it can't fit even without them. The left-out names are listed, as many
 // as fit, with a count when the list is cut.
 function fitMetadata(custom, fields) {
@@ -174,7 +174,7 @@ function fitMetadata(custom, fields) {
       if (serverBytes(metadata()) >= METADATA_LIMIT) { listed -= 1; break; }
     }
   }
-  if (serverBytes(metadata()) >= METADATA_LIMIT) throw new Error(`metadata is 5 KB or more without custom data: ${Object.keys(extra)}`);
+  if (serverBytes(metadata()) >= METADATA_LIMIT) throw new Error(`metadata is 5,120 bytes or more without custom data: ${Object.keys(extra)}`);
   return metadata();
 }
 
@@ -218,7 +218,7 @@ Each part of the credentials your app used has a counterpart:
 | Temporary AWS credentials from an Amazon Cognito identity pool or your AWS STS `AssumeRole` endpoint | Let the app call Amazon Chime SDK messaging | An auth token from the `/chat-token` route, used once to log in |
 | An IAM policy limited to the user's `AppInstanceUser` ARN (with a session tag) | Limited the credentials to one user | An auth token is always for one user. The route hands it out only for the uid in `db.chatIds` |
 | `ChimeBearer` (`x-amz-chime-bearer`) on every call | Named the user making the call | The SDK acts as the logged-in user: there's no per-call parameter |
-| Credential expiry | Limited how long the credentials worked | A CometChat auth token has no expiry, so the app no longer renews it. It works until you revoke it, or until the user has 100 newer active tokens: each user keeps at most 100, and the oldest are archived. The SDK keeps the login, and the route asks for a token only when the app isn't still logged in as that user (see [Step 1](#step-1-replace-the-ui-components)) |
+| Credential expiry | Limited how long the credentials worked | A CometChat auth token doesn't expire on a timer, so the app no longer renews it. It works until you revoke it. Each user keeps at most 100 active auth tokens, and when a new one is created beyond that, the oldest is archived. The SDK keeps the login, and the route asks for a token only when the app isn't still logged in as that user (see [Step 1](#step-1-replace-the-ui-components)) |
 | `chime:Connect` and `GetMessagingSessionEndpoint` for the messaging session | Opened the WebSocket | The SDK opens its own connection after login |
 
 ## Step 1: Replace the UI components
@@ -288,9 +288,9 @@ CometChatUIKit.init(settings)
 When a user signs out of your app, call `CometChatUIKit.logout()` as well.
 
 Messages whose content wasn't text (a `ContentType` that isn't `text/…`, such as the JSON that an `AppInstanceBot`
-returns) are imported as custom messages of type `chime`. The `CometChatProvider` in `main.tsx` registers that type
+returns) are imported in Step 3 as custom messages of type `chime`. The `CometChatProvider` in `main.tsx` registers that type
 with the UI Kit, so every chat view can display it. Mount it only there: the components below don't add their own.
-Replace the label with your app's renderer for the content you intend members to see.
+The renderer below shows a placeholder label: replace it with your own markup for the content you want users to see.
 
 ```tsx title="src/chime-messages.tsx"
 import type { CometChatMessagePlugin } from '@cometchat/chat-uikit-react';
@@ -453,6 +453,7 @@ import {
 import { ConsoleLogger, DefaultMessagingSession, LogLevel, MessagingSessionConfiguration } from 'amazon-chime-sdk-js';
 
 // credentials: the user's AWS credentials, from Amazon Cognito or your own endpoint
+// CHIME_REGION: the AWS Region of your Amazon Chime SDK app instance
 const client = new ChimeSDKMessagingClient({ region: CHIME_REGION, credentials });
 const session = new DefaultMessagingSession(
   new MessagingSessionConfiguration(userArn, null, undefined, client),
@@ -576,7 +577,7 @@ that an `AppInstanceUser` promoted to `AppInstanceAdmin` has permissions to ever
 `AppInstanceUser` that is an `AppInstanceAdmin` of your app instance (for example, the user your back end already
 uses). The identity calls (`ListAppInstanceUsers`, `ListAppInstanceBots`) take no bearer.
 
-Lists come in pages of up to 50, as of December 18, 2026, and each page starts from the `NextToken` of the one before.
+Lists come in pages of up to 50, and each page starts from the `NextToken` of the one before.
 Messages are read oldest first (`SortOrder: 'ASCENDING'`). Amazon Chime SDK answers with `ThrottledClientException`
 (HTTP 429) when you go over its request rate, and the AWS SDK waits and tries again: `maxAttempts` sets how many times.
 
@@ -592,6 +593,7 @@ import {
   ListChannelMessagesCommand,
 } from '@aws-sdk/client-chime-sdk-messaging';
 
+// CHIME_REGION is the AWS Region of your Amazon Chime SDK app instance.
 // Throttled requests are retried with a growing wait: up to 10 attempts, and the adaptive mode slows the requests
 // down when Amazon Chime SDK throttles them.
 const identity = new ChimeSDKIdentityClient({ region: CHIME_REGION, maxAttempts: 10, retryMode: 'adaptive' });
@@ -611,7 +613,7 @@ async function listAll(client, Command, input, key) {
   return items;
 }
 
-const instance = { AppInstanceArn: CHIME_APP_INSTANCE_ARN };
+const instance = { AppInstanceArn: CHIME_APP_INSTANCE_ARN }; // your app instance's ARN
 const chimeUsers = await listAll(identity, ListAppInstanceUsersCommand, instance, 'AppInstanceUsers');
 const chimeBots = await listAll(identity, ListAppInstanceBotsCommand, instance, 'AppInstanceBots');
 
@@ -715,7 +717,7 @@ Each Amazon Chime SDK message becomes one or more CometChat messages:
   `customData`. The UI Kit plugin from [Step 1](#step-1-replace-the-ui-components) displays it.
 - Each file from `filesOf()` becomes its own media message. Its MIME type decides which kind.
 - The message's `Metadata` and `MessageAttributes` are kept in `metadata.chimeCustom`, beside the Amazon Chime SDK
-  message ID and when it was last edited. If they don't fit in CometChat's 5 KB of metadata, the larger one is left out
+  message ID and when it was last edited. If they don't fit in CometChat's 5,120 bytes of metadata, the larger one is left out
   and named.
 - `CONTROL` messages, redacted messages (Amazon Chime SDK returns them empty), messages that a channel flow didn't
   deliver (a status other than `SENT`) and targeted messages (which only the sender and the target could see) are left
@@ -810,16 +812,17 @@ async function toCometChatMessages(m, c, notImported) {
 
 ### Import into CometChat
 
-Use a separate working directory for each Amazon Chime SDK app instance and CometChat destination. The retry file
-records the source, destination App ID and region. A mismatch stops the import and leaves the file intact. Run one
-importer there at a time, and pause other changes to destination groups and memberships until the import finishes.
+Use a separate working directory for each Amazon Chime SDK app instance and CometChat destination. The retry file,
+`not-removed.json`, records the source, destination App ID and region. A mismatch stops the import and leaves the file
+intact. Run one importer there at a time, and pause other changes to destination groups and memberships until the
+import finishes.
 
 Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
-failed, so you can fix them and run the import again safely. Copy it from
-[Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members),
-along with the `cometchat()`, `fitName()`, `serverBytes()`, `fitMetadata()` and `named()` helpers and your `db.chatIds`
-table from [Before you start](#replace-the-token-endpoint).
+failed, so you can fix them and run the import again safely. Copy `importAll()` from
+[Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members). The
+`cometchat()`, `fitName()`, `serverBytes()`, `fitMetadata()` and `named()` helpers are on this page, in
+[Replace the token endpoint](#replace-the-token-endpoint), and the import uses the same `db.chatIds` table.
 
 ```js
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -1188,7 +1191,7 @@ Things to know about the import:
   records before you import.
 - **Long names and large metadata.** Names over 100 characters are cut, and the full name is kept in
   `metadata.fullName`. Channel and message metadata is kept in `metadata.chimeCustom`, so it can't overwrite the
-  import's own fields. CometChat metadata must stay under 5 KB, measured as its server encodes it (an emoji takes 12
+  import's own fields. CometChat metadata must stay under 5,120 bytes, measured as its server encodes it (an emoji takes 12
   bytes). When it doesn't fit, the import leaves out the largest fields and lists their names in `chimeCustomOmitted`,
   and lists the messages that lost some in `trimmedMessages`. Messages over 66,560 bytes of data, or, with advanced
   moderation on, 5,120 bytes of text, are left out and listed in `tooBig`. If your app doesn't use advanced moderation,
@@ -1219,7 +1222,8 @@ shows this pattern for a backend you run yourself. For help setting it up, [cont
 
 Push notifications move too. Amazon Chime SDK messaging sent them through Amazon Pinpoint, to devices your app
 registered with `RegisterAppInstanceUserEndpoint`. Set up [CometChat push notifications](/notifications/push-overview)
-for each platform: each device registers again with CometChat when the user logs in to the new version of your app.
+for each platform. Device push tokens aren't part of the import: when a user logs in to the CometChat version of your
+app, register the device's token with CometChat, as [Push notifications](/notifications/push-overview) describes.
 
 Once everyone has moved, remove the endpoint or Amazon Cognito setup that gave your users AWS credentials, the IAM roles
 for Amazon Chime SDK messaging, the message streaming configuration and the push notification setup.
@@ -1228,8 +1232,6 @@ for Amazon Chime SDK messaging, the message streaming configuration and the push
 
 *Amazon Chime SDK details in this section are as of December 18, 2026.*
 
-Values for Amazon Chime SDK (the first two rows) are as of December 18, 2026.
-
 | Limit | Value |
 | --- | --- |
 | Amazon Chime SDK messaging API | Up to 50 items per page; rate limits per channel and per bearer (for example, `ListChannelMessages` 30 requests per second per channel, and 10 requests per second per `AppInstanceUser` in US East (N. Virginia), 5 in Europe (Frankfurt)), then HTTP 429 |
@@ -1237,10 +1239,10 @@ Values for Amazon Chime SDK (the first two rows) are as of December 18, 2026.
 | Data Import API | 50 entries per request, 60 requests per minute |
 | Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
 | Imported messages | Within your app's archival period (6 months by default); message data under 66,560 bytes, and text under 5,120 bytes with advanced moderation on |
+| Repeated `muid` on import | Refused with `ERR_IMPORT_MUID_ALREADY_EXISTS`; the `importAll` helper counts it as done, so you can run the import again |
 | Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
 | Message `muid` | Up to 100 characters |
 | User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
-| Repeated `muid` on Send message | Not rejected: retry only messages without a CometChat ID |
 | Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
 
 See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit, and the
