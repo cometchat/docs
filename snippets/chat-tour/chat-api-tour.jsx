@@ -25,6 +25,10 @@ export const ChatApiTour = () => {
   const LISTENER_ID = "cometchat-api-tour-preview";
   const EVENTS_LISTENER_ID = "api-tour";
   const REACTIONS = ["❤️", "👍", "😂", "😮"];
+  // Progress is saved in the browser so a refresh picks up where the visitor left off.
+  const STORAGE_KEY = `cometchat-api-tour:chat:${TOUR_CONFIG.appId}`;
+  const CLEANUP_KEY = `cometchat-api-tour:cleanup:${TOUR_CONFIG.appId}`;
+  const SAVE_TTL_MS = 24 * 60 * 60 * 1000;
   const configured =
     !!TOUR_CONFIG.appId && !/^YOUR_/.test(TOUR_CONFIG.appId) &&
     !!TOUR_CONFIG.region && !/^YOUR_/.test(TOUR_CONFIG.region) &&
@@ -49,7 +53,9 @@ export const ChatApiTour = () => {
 
   const sdk = useRef(null);
   const guidRef = useRef("tour-" + Math.random().toString(36).slice(2, 10));
-  const firstMessage = useRef(null);
+  const firstMessageId = useRef(null);
+  const connectingRef = useRef(null);
+  const [hydrated, setHydrated] = useState(false);
   const threadParentRef = useRef(null);
   const eventSeq = useRef(0);
   const moderationWaiters = useRef({});
@@ -133,7 +139,7 @@ export const ChatApiTour = () => {
     });
   };
 
-  const forThisGroup = (m) => m && m.getReceiverType && m.getReceiverType() === "group" && m.getReceiverId && m.getReceiverId() === guid;
+  const forThisGroup = (m) => m && m.getReceiverType && m.getReceiverType() === "group" && m.getReceiverId && m.getReceiverId() === guidRef.current;
 
   const logEvent = (name, detail) => {
     eventSeq.current += 1;
@@ -155,7 +161,7 @@ export const ChatApiTour = () => {
           logEvent("onMessageEdited", poll ? `poll results: ${poll.options.map((o) => `${o.text} ${o.count}`).join(", ")}` : `message ${m.getId()} edited`);
         },
         onMessageModerated: (m) => forThisGroup(m) && logEvent("onMessageModerated", `message ${m.getId()} is ${m.getModerationStatus()}`),
-        onTypingStarted: (t) => t.getReceiverId() === guid && logEvent("onTypingStarted", `${t.getSender().getName()} is typing`),
+        onTypingStarted: (t) => t.getReceiverId() === guidRef.current && logEvent("onTypingStarted", `${t.getSender().getName()} is typing`),
         onMessageReactionAdded: (r) => {
           const reaction = r.getReaction && r.getReaction();
           const emoji = reaction && reaction.getReaction ? reaction.getReaction() : "";
@@ -188,6 +194,71 @@ export const ChatApiTour = () => {
 
   // onMessageModerated is the source of truth; if it has not arrived after a few seconds, read the
   // message once more so the preview never stays stuck on "pending".
+  const readJson = (key, fallback) => {
+    try {
+      const raw = window.localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch (e) {
+      return fallback;
+    }
+  };
+  const writeJson = (key, value) => {
+    try {
+      if (value == null) window.localStorage.removeItem(key);
+      else window.localStorage.setItem(key, JSON.stringify(value));
+    } catch (e) {
+      /* storage full or blocked: the tour still works, it just won't resume */
+    }
+  };
+
+  // Groups from earlier tries that could not be deleted at the time (no connection yet).
+  const queueGroupDelete = (g) => {
+    if (!g) return;
+    const list = readJson(CLEANUP_KEY, []);
+    if (!list.includes(g)) writeJson(CLEANUP_KEY, [...list, g].slice(-20));
+  };
+  const flushGroupDeletes = (CC) => {
+    const list = readJson(CLEANUP_KEY, []).filter((g) => g !== guidRef.current);
+    writeJson(CLEANUP_KEY, null);
+    list.forEach((g) =>
+      Promise.resolve()
+        .then(() => CC.deleteGroup(g))
+        .catch(() => {})
+    );
+  };
+
+  // Initialize the SDK and log the demo user in. Shared by step 1 and by resuming after a refresh.
+  const connectSdk = () => {
+    if (connectingRef.current) return connectingRef.current;
+    const attempt = (async () => {
+      setConnection("connecting");
+      const CC = await loadSdk();
+      await CC.init(
+        cfg.appId,
+        new CC.AppSettingsBuilder().setRegion(cfg.region).subscribePresenceForAllUsers().autoEstablishSocketConnection(true).build()
+      );
+      attachListeners(CC);
+      // Start from a fresh session: a session restored from an earlier visit can miss events.
+      if (await CC.getLoggedinUser()) await CC.logout();
+      const user = await CC.login(cfg.authToken);
+      sdk.current = CC;
+      statusRef.current.uid = user.getUid();
+      setMe({ uid: user.getUid(), name: user.getName(), avatar: user.getAvatar && user.getAvatar() });
+      setConnection("connected");
+      flushGroupDeletes(CC);
+      return user;
+    })();
+    connectingRef.current = attempt;
+    attempt.then(
+      () => (connectingRef.current = null),
+      () => {
+        connectingRef.current = null;
+        setConnection("offline");
+      }
+    );
+    return attempt;
+  };
+
   const checkModerationLater = (id) => {
     [4000, 9000, 16000].forEach((ms) =>
       setTimeout(async () => {
@@ -263,7 +334,7 @@ export const ChatApiTour = () => {
   };
 
   // ── steps ────────────────────────────────────────────────────────────────────────────────────
-  const firstId = firstMessage.current ? firstMessage.current.getId() : "message.getId()";
+  const firstId = firstMessageId.current || "message.getId()";
   const steps = [
     {
       id: "connect",
@@ -296,20 +367,7 @@ const authToken = "${cfg.authToken}";
 const user = await CometChat.login(authToken);`,
       note: "This tour signs in a shared demo user with a ready-made auth token. In your app, your backend creates auth tokens with the REST API key, so the key never reaches the client.",
       exec: async () => {
-        setConnection("connecting");
-        const CC = await loadSdk();
-        sdk.current = CC;
-        await CC.init(
-          cfg.appId,
-          new CC.AppSettingsBuilder().setRegion(cfg.region).subscribePresenceForAllUsers().autoEstablishSocketConnection(true).build()
-        );
-        attachListeners(CC);
-        // Start from a fresh session: a session restored from an earlier visit can miss events.
-        if (await CC.getLoggedinUser()) await CC.logout();
-        const user = await CC.login(cfg.authToken);
-        statusRef.current.uid = user.getUid();
-        setMe({ uid: user.getUid(), name: user.getName(), avatar: user.getAvatar && user.getAvatar() });
-        setConnection("connected");
+        const user = await connectSdk();
         return { uid: user.getUid(), name: user.getName(), role: user.getRole && user.getRole(), status: "online" };
       },
       onError: () => setConnection("offline"),
@@ -388,7 +446,7 @@ const sent = await CometChat.sendMessage(message);`,
         m.setMetadata({ customField: "123" });
         const sent = await CC.sendMessage(m);
         rememberStatus(sent);
-        firstMessage.current = sent;
+        firstMessageId.current = String(sent.getId());
         upsert(sent);
         const lp = linkPreviewOf(sent);
         const res = { id: sent.getId(), text: sent.getText(), type: sent.getType(), metadata: { customField: (sent.getMetadata() || {}).customField } };
@@ -414,13 +472,13 @@ const sent = await CometChat.sendMessage(message);`,
       extra: "reaction",
       file: "reaction.js",
       run: "Add reaction",
-      code: () => `const updated = await CometChat.addReaction(${firstMessage.current ? `"${firstId}"` : "sent.getId()"}, "${reaction}");
+      code: () => `const updated = await CometChat.addReaction(${firstMessageId.current ? `"${firstId}"` : "sent.getId()"}, "${reaction}");
 
 updated.getReactions(); // [{ reaction, count, reactedByMe }]`,
       note: "CometChat.removeReaction takes the same arguments and removes it again.",
       exec: async () => {
         const CC = sdk.current;
-        const id = String(firstMessage.current.getId());
+        const id = String(firstMessageId.current);
         const waited = statusRef.current[id] === "pending";
         if (waited) await waitForModeration(id, 20000);
         const updated = await retryNoAccess(() => CC.addReaction(id, reaction));
@@ -659,6 +717,13 @@ const reasons = await CometChat.getFlagReasons();
     const prior = results[s.id];
     if (prior && prior.status === "done") return;
     running.current[s.id] = true;
+    if (s.id !== "connect" && !sdk.current) {
+      try {
+        await connectSdk();
+      } catch (e) {
+        /* the step below reports the error */
+      }
+    }
     setResults((r) => ({ ...r, [s.id]: { status: "running" } }));
     if (s.id === "poll" || s.id === "events" || s.id === "moderate") setThreadOf(null);
     const t0 = performance.now();
@@ -765,24 +830,81 @@ const reasons = await CometChat.getFlagReasons();
     };
   }, [open]);
 
-  // Best effort: delete this visit's group when the page is unloaded, so demo groups don't pile up.
-  // Only on pagehide: an effect cleanup can also run while the tour stays on screen (a dev reload
-  // re-runs effects and keeps state), and deleting there broke the steps that followed.
+  // Restore saved progress after a refresh and reconnect the SDK so the tour carries on.
+  // The group is kept across refreshes; it is deleted when the visitor restarts or the save expires.
   useEffect(() => {
-    const cleanup = (e) => {
-      if (e && e.persisted) return; // kept in the back/forward cache: the tour may come back
-      const CC = sdk.current;
-      const g = groupRef.current;
-      if (CC && g) {
-        groupRef.current = null;
-        Promise.resolve()
-          .then(() => CC.deleteGroup(g))
-          .catch(() => {});
-      }
-    };
-    window.addEventListener("pagehide", cleanup);
+    const saved = readJson(STORAGE_KEY, null);
+    const fresh = saved && saved.v === 1 && Date.now() - (saved.savedAt || 0) < SAVE_TTL_MS;
+    if (saved && !fresh) {
+      if (saved.guid && saved.results && saved.results.group) queueGroupDelete(saved.guid);
+      writeJson(STORAGE_KEY, null);
+    }
+    if (fresh && configured) {
+      guidRef.current = saved.guid;
+      groupRef.current = saved.group ? saved.guid : null;
+      firstMessageId.current = saved.firstMessageId || null;
+      statusRef.current = { ...(saved.statuses || {}) };
+      eventSeq.current = (saved.events || []).reduce((max, e) => Math.max(max, e.key || 0), 0);
+      setResults(saved.results || {});
+      setStep(saved.step || 0);
+      setMe(saved.me || null);
+      setGroup(saved.group || null);
+      setMessages(saved.messages || {});
+      setThreadOf(saved.threadOf || null);
+      setReaction(saved.reaction || REACTIONS[0]);
+      setEvents(saved.events || []);
+      setListening(!!saved.listening);
+      if (saved.open) setOpen(true);
+    }
+    setHydrated(true);
+    if (fresh && configured && saved.results && saved.results.connect) {
+      connectSdk().then(
+        () => {
+          const CC = sdk.current;
+          if (saved.listening) addTourListener(CC);
+          Object.keys(statusRef.current).forEach((id) => statusRef.current[id] === "pending" && checkModerationLater(id));
+        },
+        () => {
+          /* offline: the next step run retries the connection */
+        }
+      );
+    }
+  }, []);
+
+  // Save progress whenever it changes.
+  useEffect(() => {
+    if (!hydrated || !configured) return;
+    const doneResults = {};
+    Object.keys(results).forEach((k) => {
+      if (results[k] && results[k].status === "done") doneResults[k] = results[k];
+    });
+    if (!Object.keys(doneResults).length) {
+      writeJson(STORAGE_KEY, null);
+      return;
+    }
+    const statuses = { ...statusRef.current };
+    delete statuses.uid;
+    writeJson(STORAGE_KEY, {
+      v: 1,
+      savedAt: Date.now(),
+      guid: guidRef.current,
+      step,
+      open,
+      results: doneResults,
+      me,
+      group,
+      messages,
+      threadOf,
+      reaction,
+      events,
+      listening,
+      firstMessageId: firstMessageId.current,
+      statuses,
+    });
+  }, [hydrated, results, step, open, me, group, messages, threadOf, reaction, events, listening]);
+
+  useEffect(() => {
     return () => {
-      window.removeEventListener("pagehide", cleanup);
       const CC = sdk.current;
       if (CC) {
         CC.removeMessageListener(LISTENER_ID);
@@ -816,10 +938,13 @@ const reasons = await CometChat.getFlagReasons();
           .then(() => CC.deleteGroup(old))
           .catch(() => {});
       }
+    } else if (old) {
+      queueGroupDelete(old);
     }
+    writeJson(STORAGE_KEY, null);
     groupRef.current = null;
     guidRef.current = "tour-" + Math.random().toString(36).slice(2, 10);
-    firstMessage.current = null;
+    firstMessageId.current = null;
     threadParentRef.current = null;
     statusRef.current = {};
     moderationWaiters.current = {};
@@ -1074,7 +1199,9 @@ html.dark .cct-steps button.cct-done{color:#e5e7eb}
 .cct-restart:hover:not(:disabled){background:#f1effc}
 html.dark .cct-restart:hover:not(:disabled){background:rgba(104,82,214,.2)}
 .cct-restart:disabled{opacity:.5;cursor:default}
-html.dark .cct-main{overflow:hidden}
+.cct-skill{margin-top:12px;border:1px solid rgba(0,0,0,.08);border-radius:10px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#4b5563;display:flex;gap:8px;align-items:flex-start;justify-content:space-between}
+html.dark .cct-skill{border-color:rgba(255,255,255,.1);color:#9ca3af}
+.cct-main{overflow:hidden}
 .cct-scroll{overflow:auto;padding:28px 32px;flex:1}
 .cct-chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
 .cct-chips a{font-size:12px;border:1px solid rgba(0,0,0,.1);border-radius:8px;padding:4px 10px;color:#374151;text-decoration:none}
@@ -1193,7 +1320,8 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
   .cct-grid{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr);overflow:auto}
   .cct-side .cct-steps{display:flex;overflow-x:auto;gap:4px}
   .cct-side .cct-steps button{white-space:nowrap}
-    .cct-tabs{display:flex;gap:6px;background:#eceef2;border-radius:10px;padding:4px}
+  .cct-skill{display:none}
+  .cct-tabs{display:flex;gap:6px;background:#eceef2;border-radius:10px;padding:4px}
   html.dark .cct-tabs{background:#1c1f28}
   .cct-tabs button{flex:1;border:0;border-radius:8px;padding:6px;background:none;cursor:pointer;color:inherit;font-size:14px}
   .cct-tabs button[aria-pressed=true]{background:#fff;color:#111827}
@@ -1290,6 +1418,16 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
                 ↺ Start over
               </button>
             )}
+            <div className="cct-skill">
+              <span>
+                &gt;_ Add chat to my app:
+                <br />
+                cometchat.com/skill.md
+              </span>
+              <button type="button" className="cct-icon" onClick={() => copy("skill", "Add chat to my app: cometchat.com/skill.md")} aria-label="Copy prompt">
+                {copied === "skill" ? "Copied" : "Copy"}
+              </button>
+            </div>
           </aside>
 
           <div className="cct-tabs" role="group" aria-label="Show">
