@@ -35,7 +35,7 @@ Enterprise, unless you bought a longer storage period. Messages Tencent no longe
 | One-to-one conversation (`C2C`) | A one-to-one conversation between two users (no group) |
 | Work (`Private`), Public, Meeting (`ChatRoom`) and Community groups | Group: public if anyone can join it without approval, otherwise private |
 | Audio-video group (`AVChatRoom`) | Public group (not imported by this guide) |
-| Group owner, admins and members | Owner (admin in restricted-history groups), `admin` and `participant` scopes |
+| Group owner, admins and members | Owner, `admin` and `participant` scopes (where members can't see messages from before they joined, a system user owns the group and the Tencent owner is an admin) |
 | `chat.sendMessage(chat.createTextMessage(...))` | `CometChat.sendMessage()` |
 | Message `cloudCustomData` | Message `metadata.tencentData.cloudCustomData` |
 | `chat.getMessageList()` | `MessagesRequestBuilder` |
@@ -74,8 +74,15 @@ export function toCometChatId(id) {
 }
 ```
 
-An ID that is already valid, such as `team-42`, comes back unchanged. Zero, numeric aliases and CometChat's reserved `app_system` get a suffix. Rehearse with this mapping before creating accounts. Keep this function exactly the same on every
-platform you port it to.
+An ID that is already valid, such as `team-42`, comes back unchanged. Zero, numeric aliases and CometChat's reserved
+`app_system` get a suffix.
+
+This function differs from the one in the other migration guides on purpose: it also gives a suffix to numeric IDs that
+aren't plain positive whole numbers, because CometChat's server compares numeric UIDs by value when it checks personal
+blocks, so `1` and `01` would be the same ID there, and `0` counts as empty.
+
+Run `toCometChatId()` over your real user and group IDs and check the results before you import anything. Keep this
+function exactly the same on every platform you port it to.
 
 ## Before you start
 
@@ -92,6 +99,8 @@ You need:
   signed by an app admin), and your app's
   [server API domain](https://www.tencentcloud.com/document/product/1047/34620), which depends on the region your app
   is in (for example `adminapisgp.im.qcloud.com` for Singapore).
+- **Your media origins.** The HTTPS hosts that your messages' file URLs use. You set them in `TENCENT_MEDIA_ORIGINS`, as
+  [Export from Tencent](#export-from-tencent) explains: with none set, the first attachment stops the export.
 - **Your list of user IDs.** Tencent's docs, as of December 17, 2026, don't describe a way to list all the users of an
   app, so the export starts from the user IDs in your own database.
 
@@ -139,7 +148,7 @@ const serverBytes = (value) => {
 };
 
 // A user's, group's or message's metadata: your own fields, and the Tencent fields under `tencentData`, so neither can
-// overwrite the other. CometChat refuses metadata of 5 KB or more, measured as above.
+// overwrite the other. CometChat refuses metadata of 5,120 bytes or more, measured as above.
 // If it doesn't fit, the largest Tencent fields are left out, and the full name too if it can't fit even without them.
 // The left-out names are listed, as many as fit, with a count when the list is cut.
 function fitMetadata(attributes, fields) {
@@ -173,7 +182,7 @@ function fitMetadata(attributes, fields) {
       if (serverBytes(metadata()) >= 5120) { listed -= 1; break; }
     }
   }
-  if (serverBytes(metadata()) >= 5120) throw new Error(`metadata is 5 KB or more without attributes: ${Object.keys(extra)}`);
+  if (serverBytes(metadata()) >= 5120) throw new Error(`metadata is 5,120 bytes or more without attributes: ${Object.keys(extra)}`);
   return metadata();
 }
 
@@ -199,9 +208,10 @@ app.post('/chat-token', requireSession, async (req, res) => {
 });
 ```
 
-`db.chatIds` stands for a table in your own database. Two Tencent user IDs can become the same CometChat ID (for
-example `Ana` and `ana_…`), so the route only hands out a token for the CometChat user that was made from this Tencent
-user. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from the app.
+`db.chatIds` stands for a table in your own database. Two different Tencent user IDs can become the same CometChat ID, but
+only if they convert to exactly the same string, which is rare: `Ana` becomes `ana_` followed by a short hash, so a
+different ID would have to be that exact string. The import's `assertNoClashes()` stops it before anything is imported
+if that happens. The route only hands out a token for the CometChat user that was made from this Tencent user. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from the app.
 `claim()` must be atomic: insert the pair only if the uid is new (for example with `INSERT … ON CONFLICT DO NOTHING`),
 then return the Tencent user saved for that uid. The import below claims every user it imports. If your CometChat app
 already has users that didn't come from Tencent, save their uids in the table first with an empty Tencent user ID (no
@@ -209,7 +219,8 @@ Tencent user has one), so the route refuses them.
 
 The app no longer logs in again with a new UserSig when Tencent logs it out because the UserSig expired (the
 `KICKED_OUT` event with `KICKED_OUT_USERSIG_EXPIRED`): a CometChat auth token doesn't expire on a timer, and the SDK
-keeps the user logged in. So the app tells the route which CometChat user its SDK is still logged in as
+keeps the user logged in. Each user keeps at most 100 active auth tokens, and when a new one is created, the oldest is
+archived. So the app tells the route which CometChat user its SDK is still logged in as
 (`loggedInAs`), and the route sends a token only when the app has to log in again.
 
 ## Step 1: Replace the UI components
@@ -479,7 +490,7 @@ The two SDKs behave differently in a few places:
 <Note>
 **Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
 with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
-what you need, keep the export files secure, and delete them once you've checked the import. Keep the copied files that
+what you need, keep the export files secure, and delete them once you've checked the import. If you copy files, keep the copies that
 imported messages link to, and keep them secure too; delete any other copies with the export files. Profile pictures and
 group icons keep the links your app set in Tencent, so each one works only while its link does. Create your CometChat
 app in the region where your users' data needs to be stored.
@@ -506,11 +517,12 @@ a paid add-on on every edition but the Free Trial, which can't be extended. Audi
 history. CometChat's own limit also applies: it imports messages from within your app's archival period, 6 months by
 default.
 
-Tencent's docs don't describe a list of one-to-one conversations for the whole app. The server API lists each user's
+Tencent's docs don't describe a list of one-to-one conversations for the whole app, so the export finds them one user at a
+time. The server API lists each user's
 [recent conversations](https://www.tencentcloud.com/document/product/1047/43087), and, as of December 17, 2026, Tencent keeps
 [100 recent contacts per user by default](https://www.tencentcloud.com/document/product/1047/34381): up to 500 on the
 Pro, Pro Plus and Enterprise editions, set in the console. A user who chatted with more people than that in the storage
-period can have one-to-one conversations the export doesn't find. To find more pairs, read Tencent's
+period can have one-to-one conversations the export doesn't find. The sample doesn't read the hourly files. To find more pairs yourself, read Tencent's
 [message history download](https://www.tencentcloud.com/document/product/1047/34885): an hourly file of the app's
 one-to-one messages (or, in a separate request, its group messages) for the last 7 days, by Beijing-time hour, as of
 December 18, 2026. According to Tencent's docs, error 1004 means the file hasn't been generated yet or no message was
@@ -778,23 +790,40 @@ expired). Tencent's docs don't say that a message has the same `MsgKey` on both 
 check in your rehearsal that a message both users still have is imported once. If the import lists most one-to-one
 messages as one-sided, the keys differ between sides.
 
-Download each image, file, voice message and video while you export, store it somewhere you control, and import that
-URL. `storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's
-permanent URL. Store new uploads under the supplied `tcf-` key. It identifies the source message and element,
-filename, MIME type and bytes. Reuse the existing object for an identical retry. Tencent's docs give no
-status code for a missing file, so the export treats an HTTP 404 as a file Tencent no longer has.
+Files that users sent are stored by Tencent, and a message has a link to each one. An imported message can only link to
+a file by its URL, and CometChat's UI Kits and SDKs load that URL with a plain request that carries no credentials of
+yours. So CometChat can't apply your own access checks to a copied file: anyone who has its URL can open it.
+
+That's why, by default, the import doesn't copy files stored on Tencent. It leaves them out and lists each one in
+`filesLeftOut`, with its conversation, message key and file name, so you can deliver them through your own app with your
+own access checks. Set `COPY_TENCENT_FILES` to `true` only if it's acceptable for anyone who has a file's URL to open
+it. The import then downloads each image, file, voice message and video while you export, stores it somewhere you
+control, and imports that URL. Choose before your first import: a message that's already imported isn't imported again,
+so turning it on later adds the file messages that were left out.
+
+`storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent
+URL. It receives an object key that starts with `tcf-`: `keepFile()` makes it from a SHA-256 of the source message and
+element, the filename, the MIME type and the file's bytes. Store new uploads under that key, and reuse the existing
+object for an identical retry. Tencent's docs give no status code for a missing file, so the export treats an HTTP 404
+as a file Tencent no longer has.
 
 The sender can supply a media URL. Configure the exact HTTPS media origins you have verified for your Tencent app
 in `TENCENT_MEDIA_ORIGINS`, including the port if applicable. Read them from your own messages' media URLs: Tencent's
-docs don't list the media hosts. With no configured origin, the first attachment stops the export. Every redirect must also match an approved origin.
-Tencent's docs don't say whether or when a file link expires. The export copies media from each history response
-to your private storage before requesting the next page. A refused download stops export so you can recover the
+docs don't list the media hosts. With no configured origin, the first attachment stops the export, even when
+`COPY_TENCENT_FILES` is `false`, because the origins tell the import which files are stored on Tencent. Every redirect
+must also match an approved origin. Tencent's docs don't say whether or when a file link expires. When
+`COPY_TENCENT_FILES` is `true`, the export copies media from each history response to your private storage before
+requesting the next page. A refused download stops export so you can recover the
 file from a fresh link or your archive. When an archive is configured, the importer attempts to recover a refused
 download before stopping. Signed query parameters are excluded from diagnostics. Keep staged objects
 private and publish only attachments referenced by imported messages.
 
 ```js
 import { createHash } from 'node:crypto';
+// false: files stored on Tencent are left out and listed. true: they're copied to your storage, where anyone who has a
+// file's URL can open it.
+const COPY_TENCENT_FILES = false;
+const filesLeftOut = []; // files stored on Tencent that weren't copied
 const TENCENT_MEDIA_ORIGINS = new Set([]); // add exact verified origins, e.g. 'https://1400000000-sg.rich.my-imcloud.com'
 const isTencentFile = (u) => u.protocol === 'https:' && !u.username && !u.password && TENCENT_MEDIA_ORIGINS.has(u.origin);
 const fileLabel = (url) => {
@@ -802,10 +831,12 @@ const fileLabel = (url) => {
   return parsed ? parsed.origin + parsed.pathname : '(invalid URL)';
 };
 
-// Copies a message's file to your storage. Returns null if Tencent no longer has it, and { notOnTencent: true } for a
-// URL that isn't on Tencent's file storage, which isn't downloaded.
+// Copies a message's file to your storage. Returns null if Tencent no longer has it, { notOnTencent: true } for a
+// URL that isn't on Tencent's file storage, which isn't downloaded, and { leftOut: true } for a file on Tencent when
+// COPY_TENCENT_FILES is false.
 async function keepFile(url, key, name) {
   let u = url && URL.canParse(url) ? new URL(url) : null;
+  if (u && isTencentFile(u) && !COPY_TENCENT_FILES) return { leftOut: true };
   for (let redirects = 0; u && isTencentFile(u); redirects++) {
     let res;
     try { res = await fetch(u, { redirect: 'manual' }); } // each redirect is checked like the first URL
@@ -839,7 +870,9 @@ Each element of a Tencent message (`MsgBody`) becomes one CometChat message:
 
 - A one-to-one message goes to the other user; a group message goes to the group.
 - Text (`TIMTextElem`) becomes a text message. Images, files, voice messages and videos (`TIMImageElem`,
-  `TIMFileElem`, `TIMSoundElem`, `TIMVideoFileElem`) become media messages with the file copied to your storage.
+  `TIMFileElem`, `TIMSoundElem`, `TIMVideoFileElem`) become media messages. Files stored on Tencent are left out by
+  default, or copied to your storage first if you set `COPY_TENCENT_FILES`. A message that has only left-out files and no
+  text isn't imported.
   Locations (`TIMLocationElem`), stickers (`TIMFaceElem`), custom messages (`TIMCustomElem`) and merged-forward
   messages (`TIMRelayElem`) become [custom messages](/sdk/javascript/send-message#custom-message) of type `location`,
   `tencent-face`, `tencent-custom` and `tencent-relay` that keep the whole element in `customData`. Any other element
@@ -960,6 +993,10 @@ async function toCometChatMessages(m, notImported) {
       if (c.Text?.trim()) messages.push({ ...base, muid, category: 'message', type: 'text', data: { text: c.Text, metadata } });
     } else if (media) {
       const file = m.staged[i];
+      if (file?.leftOut) {
+        filesLeftOut.push({ conversation: conversationId, id: m.key, file: media.name });
+        continue;
+      }
       if (!media.url && !file?.url) {
         notImported.push({ id: m.key, to: m.to, reason: 'no file URL (sent with an old SDK)' });
         continue;
@@ -1076,7 +1113,8 @@ async function appendArchivedMessages(exported, archive, groupIds, excluded) {
 ```
 
 For a normalized archive record, `toCometChatMessages()` stages any unstaged media from the same verified Tencent
-origins. To include an archive in the import, replace `null` at the marked line below with an iterable of
+origins. To include an archive in the import, replace `null` in the line `const archive = null;` of the import script under
+[Import into CometChat](#import-into-cometchat) with an iterable of
 `{ message, retainedFiles, visibleTo, groupVisibility }` records. Supply one reconciled final state for each message.
 For an archive-only group message, set `groupVisibility` to `'visible'` only when you verified it was an ordinary
 message still visible in the group at cutover. Tencent's `IsPlaceMsg: 1` can mean cloud retention expiry or
@@ -1097,7 +1135,7 @@ missing attachment, look up your retained file by the original conversation, mes
 checks the sender, recipient, timestamp, element type and available size. It requires matching Tencent file UUIDs
 or, when both UUIDs are absent, an exact match of the original message bodies. A file with a usable staged URL is
 kept. If the live URL has expired but your archive has a working Tencent URL for the matching file, stage that
-URL in your archive reader with `await keepFile(archivedUrl, archiveStorageKey, filename)`. Use a separate,
+URL in your archive reader (with `COPY_TENCENT_FILES` set to `true`) with `await keepFile(archivedUrl, archiveStorageKey, filename)`. Use a separate,
 immutable key in your private archive storage. Check that the returned descriptor has a permanent `url`, then add
 it to `retainedFiles` at the original element index. Supplying the archive URL alone leaves the overlapping attachment
 unrecovered. Media on archive-only records can still use their Tencent URLs.
@@ -1113,8 +1151,8 @@ Import users, then groups, then members, then messages. The `importAll` helper s
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
 failed, so you can fix them and run the import again safely. Copy it from
 [Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members),
-along with the `cometchat()`, `fitName()`, `serverBytes()` and `fitMetadata()` helpers and your `db.chatIds` table from
-[Before you start](#replace-the-token-endpoint). `yourUserIds()` stands for a query that returns the Tencent user ID
+along with the `cometchat()`, `fitName()`, `serverBytes()` and `fitMetadata()` helpers. Use the same `db.chatIds` table
+as in [Before you start](#replace-the-token-endpoint). `yourUserIds()` stands for a query that returns the Tencent user ID
 of every user in your own database.
 
 Pause other writers that create, replace or change groups in the destination during import. Run one importer at a time. Use a separate folder for each source app and destination CometChat App ID and region,
@@ -1530,6 +1568,9 @@ const tooOldCount = tooOld.reduce((sum, c) => sum + c.messages, 0);
 console.log(`${tooOldCount} messages older than your app's archival period were left out`, tooOld);
 if (nearCutoff > 0) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
 console.log(`${notImported.length} messages, or parts of them, were left out on purpose`, notImported);
+if (filesLeftOut.length) {
+  console.log(`${filesLeftOut.length} files stored on Tencent were left out (COPY_TENCENT_FILES is false)`, filesLeftOut);
+}
 if (oneSided.length) {
   console.log(`${oneSided.length} one-to-one messages only one of the two users still had were ${KEEP_ONE_SIDED ? 'imported for both' : 'left out'}`, oneSided);
 }
@@ -1546,8 +1587,11 @@ if (inactive.size) await cometchat('DELETE', '/users', { uidsToDeactivate: [...i
 Things to know about the import:
 
 - **History is limited by Tencent.** Only the messages Tencent still keeps can be exported (see
-  [How much history you can bring](#how-much-history-you-can-bring)), and only files Tencent still has. Messages whose
-  file is gone are listed in `notImported`.
+  [How much history you can bring](#how-much-history-you-can-bring)), and, if you copy files, only files Tencent still has.
+  Messages whose file is gone are listed in `notImported`.
+- **Files stored on Tencent are left out by default.** CometChat can't apply your access checks to a copied file, so the
+  import lists those files instead of copying them. Set `COPY_TENCENT_FILES` to `true` to copy them to your storage,
+  where anyone who has a file's URL can open it. Choose before your first import.
 - **One-to-one conversations are found per user.** The export finds them from each user's recent conversations, which
   Tencent keeps for a user's most recent contacts (100 by default, as of December 17, 2026). Users who aren't in `yourUserIds()` or in a group
   are only found through someone else's conversations.
@@ -1572,35 +1616,42 @@ Things to know about the import:
   counts the messages it left out for this, per conversation and in total. CometChat counts the months in UTC, and the
   limit moves while a request is on its way, so it leaves out messages within an hour of the limit too, to be safe, and
   says how many. This matters if you extended Tencent's storage period past 6 months.
-- **Roles.** CometChat adds a group's owner at import time. For every group with restricted history, `tencent-system`
-  takes ownership and the current Tencent owner becomes an admin with their original `JoinTime`. A missing source join
-  time stops the import. If an earlier import already assigned that group to a different owner, the preflight stops.
-  Reconcile its ownership and member join times or use a fresh destination before retrying. The system user also owns
-  groups with a missing owner, and groups whose owner's Tencent account was deleted, because that user is deactivated at
-  the end. Other current owners keep ownership. Tencent group admins become
-  CometChat admins, who can also change other members' scopes. Use `'moderator'` for Tencent admins if they should
-  have fewer permissions. The import does not preserve mutes. To give a group with restricted history back to its
-  Tencent owner, change its `owner` with [Update group](/rest-api/groups/update) after the final import, not before:
-  the import checks that `tencent-system` owns these groups, and stops when one has another owner. The new owner must
-  be a member, and `tencent-system` stays in the group as an admin.
-- **History before joining.** Members keep the time they joined (`JoinTime`), and each user is created as of their
-  first join, because CometChat refuses a member who joined before the user existed. Verify the setting for every
-  non-Community group type in your Tencent console and set `HISTORY_BEFORE_JOIN` accordingly. For each Community,
-  check the effective permissions of its members and permission groups. Add its original ID and uniform setting to
-  `COMMUNITY_HISTORY`. Leave mixed or unverified communities out of that map: the importer stops before writing any
-  data until you design an appropriate mapping. On retries it also verifies stored memberships' join times before
-  importing history. [Tencent permission groups](https://www.tencentcloud.com/document/product/1047/59829).
-  For a type set to `false`, the import denies `listMessages.historyBeforeJoin` for participants, moderators and
-  admins. This takes three requests per group. The importer waits a minute when CometChat rate-limits a request.
-  Before cutover, check visibility with a member who joined after a known message. CometChat applies this permission
-  to the message list, not to the conversation list: a group's preview is its latest message (of the kinds your
-  [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts) include), so a member who
-  joined after it would see it there. Where that would happen, the import adds a note from the system user ("Earlier
-  messages in this group were imported."), dated at the latest join, which becomes the preview.
-  In your rehearsal, check as a late joiner that the note is the preview and isn't counted as unread.
-  [Tencent group types](https://www.tencentcloud.com/document/product/1047/33529) ·
-  [CometChat scope permissions](/rest-api/rbac-overview#hide-group-messages-sent-before-a-member-joined) ·
-  [CometChat rate limits](/rest-api/rate-limits)
+- **Roles.** CometChat adds a group's owner at import time.
+  - For every group with restricted history, `tencent-system` takes ownership and the current Tencent owner becomes an
+    admin with their original `JoinTime`. A missing source join time stops the import.
+  - If an earlier import already assigned that group to a different owner, the preflight stops. Reconcile its ownership
+    and member join times or use a fresh destination before retrying.
+  - The system user also owns groups with a missing owner, and groups whose owner's Tencent account was deleted, because
+    that user is deactivated at the end. Other current owners keep ownership.
+  - Tencent group admins become CometChat admins, who can also change other members' scopes. Use `'moderator'` for
+    Tencent admins if they should have fewer permissions.
+  - The import does not preserve mutes.
+  - To give a group with restricted history back to its Tencent owner, change its `owner` with
+    [Update group](/rest-api/groups/update) after the final import, not before: the import checks that `tencent-system`
+    owns these groups, and stops when one has another owner. The new owner must be a member, and `tencent-system` stays
+    in the group as an admin.
+- **History before joining.**
+  - Members keep the time they joined (`JoinTime`), and each user is created as of their first join, because CometChat
+    refuses a member who joined before the user existed.
+  - Verify the setting for every non-Community group type in your Tencent console and set `HISTORY_BEFORE_JOIN`
+    accordingly.
+  - For each Community, check the effective permissions of its members and permission groups. Add its original ID and
+    uniform setting to `COMMUNITY_HISTORY`. Leave mixed or unverified communities out of that map: the importer stops
+    before writing any data until you design an appropriate mapping. See
+    [Tencent permission groups](https://www.tencentcloud.com/document/product/1047/59829).
+  - On retries, the importer also verifies stored memberships' join times before importing history.
+  - For a type set to `false`, the import denies `listMessages.historyBeforeJoin` for participants, moderators and
+    admins. This takes three requests per group. The importer waits a minute when CometChat rate-limits a request.
+  - Before cutover, check visibility with a member who joined after a known message.
+  - CometChat applies this permission to the message list, not to the conversation list: a group's preview is its latest
+    message (of the kinds your
+    [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts) include), so a member
+    who joined after it would see it there. Where that would happen, the import adds a note from the system user
+    ("Earlier messages in this group were imported."), dated at the latest join, which becomes the preview.
+  - In your rehearsal, check as a late joiner that the note is the preview and isn't counted as unread.
+  - See [Tencent group types](https://www.tencentcloud.com/document/product/1047/33529) ·
+    [CometChat scope permissions](/rest-api/rbac-overview#hide-group-messages-sent-before-a-member-joined) ·
+    [CometChat rate limits](/rest-api/rate-limits).
 - **Destination group capacity.** The sample defaults to 300 members with all features enabled. Set `MAX_MEMBERS` to 100,000 only for a destination configured without receipts and typing indicators. A Tencent community holds up to 100,000 members by default, or 1,000,000 on Tencent's higher editions
   ([group overview](https://www.tencentcloud.com/document/product/1047/33529), as of December 17, 2026), so the import
   stops before importing anything and names any group that would be larger. The total includes the system user wherever
@@ -1649,9 +1700,9 @@ Things to know about the import:
 *Tencent Cloud Chat details in this section are as of December 17, 2026.*
 
 The simplest switch is a short maintenance window: stop sending to Tencent, run the import, release the CometChat
-version of your app, and require users to update. Rehearse the whole import first in a separate CometChat test app.
-Use a separate working folder for the production app and run its import during the window. A second run into the same app doesn't pick
-up messages that were edited or recalled, or members who left, after the first.
+version of your app, and require users to update. Rehearse the whole import first in a separate CometChat test app, then run the real import in the window, with a separate
+working folder for the production app. Running it again is safe if you need to retry, but a second run into the same
+app doesn't pick up messages that were edited or recalled, or members who left, after the first.
 
 If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new
 Tencent message to CometChat (with Tencent's after-send webhooks), and each CometChat message back to Tencent. The
@@ -1664,13 +1715,11 @@ describes. If you set up push notifications in Tencent Cloud Chat, devices that 
 so a user with both versions installed can get the same message twice until everyone has moved. Then turn off
 push notifications in Tencent Cloud Chat.
 
-Once everyone has moved, remove the Tencent webhooks, the UserSig endpoint and the secret key from your server.
+Once everyone has moved, remove the Tencent webhooks, the UserSig endpoint (the route that signs Tencent logins) and the secret key from your server.
 
 ## Limits to plan for
 
 *Tencent Cloud Chat details in this section are as of December 17, 2026.*
-
-Values for Tencent Cloud Chat (the first four rows) are as of December 17, 2026.
 
 | Limit | Value |
 | --- | --- |
@@ -1678,12 +1727,15 @@ Values for Tencent Cloud Chat (the first four rows) are as of December 17, 2026.
 | Tencent recent conversations | A user's 100 most recent contacts by default, up to 500 on Pro, Pro Plus and Enterprise |
 | Tencent server API | Group list: 1 request per second; most other requests: 200 per second |
 | Tencent group history | 20 messages per request |
+| Group members | 300 per CometChat group with all features on; up to 100,000 without receipts and typing indicators |
 | Data Import API | 50 entries per request, 60 requests per minute |
-| Group members | 100,000 per CometChat group (without receipts and typing indicators) |
 | Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
-| Imported messages | Within your app's archival period (6 months by default) |
+| Imported messages | Within your app's archival period (6 months by default); message data under 66,560 bytes, and text under 5,120 bytes with advanced moderation on |
+| Repeated `muid` on import | Refused with `ERR_IMPORT_MUID_ALREADY_EXISTS`; the `importAll` helper counts it as done, so you can run the import again |
+| Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
+| Message `muid` | Up to 100 characters |
 | User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
-| Names and metadata | Names up to 100 characters; metadata under 5,120 bytes and message data under 66,560 bytes, as CometChat's server measures them; text under 5,120 bytes with advanced moderation |
+| Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
 
 See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit.
 
