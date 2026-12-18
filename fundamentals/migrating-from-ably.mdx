@@ -193,8 +193,10 @@ app.post('/chat-token', requireSession, async (req, res) => {
 });
 ```
 
-`db.chatIds` stands for a table in your own database. Two Ably client IDs can become the same CometChat ID (for
-example `Ana.Lee` and `ana_lee_…`), so the route only hands out a token for the CometChat user that was made from this
+`db.chatIds` stands for a table in your own database. Two different Ably client IDs can become the same CometChat ID, but only if
+they convert to exactly the same string, which is rare: `Ana.Lee` becomes `ana_lee_` followed by a short hash, so a
+different client ID would have to be that exact string. The import's `assertNoClashes()` stops it before anything is
+imported if that happens. The route only hands out a token for the CometChat user that was made from this
 client ID. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from the
 app. `claim()` must be atomic: insert the pair only if the uid is new (for example with
 `INSERT … ON CONFLICT DO NOTHING`), then return the client ID saved for that uid. The import below claims every user it
@@ -202,8 +204,9 @@ imports. If your CometChat app already has users that didn't come from Ably, sav
 empty client ID (no Ably client has one), so the route refuses them.
 
 The capabilities in your Ably tokens decided which rooms a user could use. In CometChat, a user can read and post in a
-private group only while they're a member, and the import below adds the members. A CometChat auth token stays valid
-until you revoke it or the user has 100 newer ones (CometChat keeps only the 100 most recent active), so the app no longer needs to renew tokens.
+private group only while they're a member, and the import below adds the members. A CometChat auth token doesn't expire
+on a timer, so the app no longer needs to renew tokens. Each user keeps at most 100 active auth tokens, and when a new one
+is created, the oldest is archived.
 
 ## Step 1: Replace the UI components
 
@@ -369,7 +372,7 @@ export function RoomList({ onOpen }: { onOpen: (group: CometChat.Group) => void 
 
 In Ably, anyone your app let attach to a public room could read it. In CometChat, only a group's members can read its
 messages, in a public group too. The import makes only the room's `members`, and the senders of the messages it
-imports, members. For a public room with no member list, it makes everyone in the fetched history a member, including
+imports, members. For a room whose `kind` is `'public'` and that has no member list (see [Step 3](#step-3-import-your-users-rooms-and-messages)), it makes everyone in the fetched history a member, including
 users whose only record there is a deletion. Before you open a public room for a user who isn't a member, join it for
 them:
 
@@ -616,8 +619,8 @@ Each Ably message becomes one CometChat message:
   other user. It stays a group if its history has messages from anyone else, so those messages aren't lost, or if the
   same two users have more than one such room, so their histories don't merge.
 - The message's `metadata` is kept in the CometChat message's `metadata.ablyMetadata` (in `customData` for a custom
-  message). Its `headers` and Ably's message serial are kept in `metadata.ablyHeaders` and `metadata.ablySerial` of
-  every message. Metadata that is too big loses its largest fields; see [Import into CometChat](#import-into-cometchat).
+  message). Ably's message serial is kept in `metadata.ablySerial`, and its `headers`, if it has any, in
+  `metadata.ablyHeaders`, of each message. Metadata that is too big loses its largest fields; see [Import into CometChat](#import-into-cometchat).
 
 ```js
 const SYSTEM_UID = 'ably-system'; // owns the groups: Ably's docs list no creator for a room
@@ -670,7 +673,8 @@ function toCometChatMessage(m, r, direct) {
     receiver = pair.find((uid) => uid !== sender);
   }
   const hasHeaders = Object.keys(m.headers).length > 0;
-  const ablyFields = { ablyHeaders: hasHeaders ? m.headers : undefined, ablySerial: m.serial }; // on every message
+  // The serial is on every message, the headers only if there are any.
+  const ablyFields = { ablyHeaders: hasHeaders ? m.headers : undefined, ablySerial: m.serial };
   const base = {
     muid: toCometChatId(m.serial),
     sender,
@@ -692,8 +696,8 @@ Import users, then groups, then members, then messages. The `importAll` helper s
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
 failed, so you can fix them and run the import again safely. Copy it from
 [Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members),
-along with the `cometchat()`, `fitName()`, `serverBytes()`, `named()` and `fitMetadata()` helpers and your `db.chatIds` table from
-[Replace the token endpoint](#replace-the-token-endpoint).
+along with the `cometchat()`, `fitName()`, `serverBytes()`, `named()` and `fitMetadata()` helpers. Use the same
+`db.chatIds` table as in [Replace the token endpoint](#replace-the-token-endpoint).
 
 Use a separate working folder for each source and destination app. Run one importer at a time in that folder.
 
@@ -949,17 +953,20 @@ Things to know about the import:
   `ably-system` and everyone else is a participant. To give someone admin rights, import them with the `admin` or
   `moderator` scope, or change their scope after the import.
 - **Former members stay out.** Importing a message from someone who isn't in `members` adds them to the group, so the
-  import removes them again afterwards. Their messages stay. In public groups, everyone who posted stays a member. When
-  a room becomes direct, its current participants keep access to the earlier group history.
-  A removal can leave a "kicked" action message in the group. With **Include Group Actions** on, as it is by default
-  (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
-  activity in the conversation list can be the removal of a former member, counted as unread. Removing members needs a
-  plan that lets you kick and ban members: on one that doesn't, each removal fails with `ERR_PLAN_RESTRICTION`, so check
-  your plan before you import groups that people have left.
-  If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. Run it
-  again from the same folder to retry the entries in `not-removed.json`, even after those messages pass the archival
-  cutoff. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped
-  from the file.
+  import removes them again afterwards.
+  - Their messages stay.
+  - In public groups, everyone who posted stays a member.
+  - When a room becomes direct, its current participants keep access to the earlier group history.
+  - A removal can leave a "kicked" action message in the group. With **Include Group Actions** on, as it is by default
+    (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
+    activity in the conversation list can be the removal of a former member, counted as unread.
+  - Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
+    `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
+  - If a removal fails, the import still tries the others, lists the failures, saves them in `not-removed.json` and
+    stops with an error at the end.
+  - To retry, run the import again from the same folder: it retries the entries in `not-removed.json`, even after those
+    messages pass the archival cutoff. A saved group that was deleted since, or is no longer the group the import made,
+    is left alone and dropped from the file.
 - **Large messages.** A message CometChat would refuse for its size, as its server measures it, is left out, and the
   import lists it: 66,560 bytes of data or more, or, with advanced moderation on, 5,120 bytes of text or more (set
   `ADVANCED_MODERATION` to `false` if your app doesn't use it). A message whose metadata would be 5,120 bytes or more
@@ -1004,6 +1011,21 @@ so a user with both versions installed can get the same message twice until ever
 push notifications in Ably.
 
 Once everyone has moved, remove the Ably integration rules, the token endpoint and the Ably API key.
+
+## Limits to plan for
+
+| Limit | Value |
+| --- | --- |
+| Data Import API | 50 entries per request, 60 requests per minute |
+| Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
+| Imported messages | Within your app's archival period (6 months by default); message data under 66,560 bytes, and text under 5,120 bytes with advanced moderation on |
+| Repeated `muid` on import | Refused with `ERR_IMPORT_MUID_ALREADY_EXISTS`; the `importAll` helper counts it as done, so you can run the import again |
+| Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
+| Message `muid` | Up to 100 characters |
+| User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
+| Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
+
+See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit.
 
 ## About this guide
 
