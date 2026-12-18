@@ -5,19 +5,20 @@
 // inside the component.
 export const ChatApiTour = () => {
   // ─── Configuration ──────────────────────────────────────────────────────────────────────────────
-  // Fill these in with the demo app and the demo user's auth token. Until they are set, the tour
+  // Fill these in with the demo app and the tour session service. Until they are set, the tour
   // shows a "not configured yet" notice and runs nothing.
-  //   appId     Dashboard → your app → Credentials → App ID
-  //   region    "us", "eu" or "in" (the region shown next to the App ID)
-  //   authToken an auth token for the demo user, created with the REST API
-  //             (POST /v3/users/{uid}/auth_tokens) or in the dashboard. Visitors share this user.
+  //   appId       Dashboard → your app → Credentials → App ID
+  //   region      "us", "eu" or "in" (the region shown next to the App ID)
+  //   sessionUrl  the tour session endpoint (POST /tour/session on the docs MCP server). It holds
+  //               the app's REST API key, creates a separate demo user for each visitor and returns
+  //               { uid, authToken, expiresAt }. No auth token is written into this page.
   // The demo app needs these turned on for every step to show its full result: Link Preview and
   // Polls extensions, and an AI Moderation rule that blocks profanity (step 8). Without them the
   // steps still run and their notes explain what is missing.
   const TOUR_CONFIG = {
     appId: "267879a77f4b29cd",
     region: "in",
-    authToken: "cometchat-uid-6_179759395765ae6511015cf8463e101deed2ea25",
+    sessionUrl: "YOUR_SESSION_URL",
   };
 
   const SDK_VERSION = "4.3.1";
@@ -28,11 +29,13 @@ export const ChatApiTour = () => {
   // Progress is saved in the browser so a refresh picks up where the visitor left off.
   const STORAGE_KEY = `cometchat-api-tour:chat:${TOUR_CONFIG.appId}`;
   const CLEANUP_KEY = `cometchat-api-tour:cleanup:${TOUR_CONFIG.appId}`;
+  // This browser's own demo user, from the session service. Kept until shortly before it expires.
+  const SESSION_KEY = `cometchat-api-tour:session:${TOUR_CONFIG.appId}`;
   const SAVE_TTL_MS = 24 * 60 * 60 * 1000;
   const configured =
     !!TOUR_CONFIG.appId && !/^YOUR_/.test(TOUR_CONFIG.appId) &&
     !!TOUR_CONFIG.region && !/^YOUR_/.test(TOUR_CONFIG.region) &&
-    !!TOUR_CONFIG.authToken && !/^YOUR_/.test(TOUR_CONFIG.authToken);
+    !!TOUR_CONFIG.sessionUrl && !/^YOUR_/.test(TOUR_CONFIG.sessionUrl);
 
   const open = true; // the tour is the page itself (API Tour tab), not an overlay
   const [pageHeight, setPageHeight] = useState(null);
@@ -228,6 +231,25 @@ export const ChatApiTour = () => {
     );
   };
 
+  // This visitor's demo user. Each browser gets its own user from the session service, so visitors
+  // never share a user, its groups or its messages. The server removes tour users after a day.
+  const getSession = async (renew) => {
+    const saved = readJson(SESSION_KEY, null);
+    if (!renew && saved && saved.uid && saved.authToken && saved.expiresAt - Date.now() > 10 * 60 * 1000) return saved;
+    writeJson(SESSION_KEY, null);
+    const res = await fetch(cfg.sessionUrl, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    if (!res.ok) {
+      const err = new Error(res.status === 429 ? "Too many tour sessions from this network. Try again in an hour." : "The tour could not start a session. Try again in a moment.");
+      err.code = res.status === 429 ? "TOUR_RATE_LIMITED" : "TOUR_SESSION_FAILED";
+      throw err;
+    }
+    const s = await res.json();
+    if (!s || !s.uid || !s.authToken) throw Object.assign(new Error("The tour could not start a session."), { code: "TOUR_SESSION_FAILED" });
+    const session = { uid: s.uid, authToken: s.authToken, expiresAt: Number(s.expiresAt) || Date.now() + 12 * 60 * 60 * 1000 };
+    writeJson(SESSION_KEY, session);
+    return session;
+  };
+
   // Initialize the SDK and log the demo user in. Shared by step 1 and by resuming after a refresh.
   const connectSdk = () => {
     if (connectingRef.current) return connectingRef.current;
@@ -241,7 +263,16 @@ export const ChatApiTour = () => {
       attachListeners(CC);
       // Start from a fresh session: a session restored from an earlier visit can miss events.
       if (await CC.getLoggedinUser()) await CC.logout();
-      const user = await CC.login(cfg.authToken);
+      const cached = !!readJson(SESSION_KEY, null);
+      let user;
+      try {
+        user = await CC.login((await getSession(false)).authToken);
+      } catch (e) {
+        if (!cached || (e && /^TOUR_/.test(e.code || ""))) throw e;
+        // The saved demo user was removed by the server's cleanup or its token is no longer valid:
+        // this browser starts over with a new demo user.
+        user = await CC.login((await getSession(true)).authToken);
+      }
       sdk.current = CC;
       statusRef.current.uid = user.getUid();
       setMe({ uid: user.getUid(), name: user.getName(), avatar: user.getAvatar && user.getAvatar() });
@@ -362,11 +393,12 @@ export const ChatApiTour = () => {
     .build(),
 );
 
-// Created by your backend with your REST API key.
-const authToken = "${cfg.authToken}";
+// Your backend creates the user's auth token with your REST API key
+// (POST /v3/users/{uid}/auth_tokens), so the key never reaches the client.
+const { authToken } = await fetch("/api/chat-token").then((r) => r.json());
 
 const user = await CometChat.login(authToken);`,
-      note: "This tour signs in a shared demo user with a ready-made auth token. In your app, your backend creates auth tokens with the REST API key, so the key never reaches the client.",
+      note: "This tour gives you your own demo user, created for this browser by a small backend that holds the REST API key. Nobody else sees your groups or messages, and the demo user is deleted after a day.",
       exec: async () => {
         const user = await connectSdk();
         return { uid: user.getUid(), name: user.getName(), role: user.getRole && user.getRole(), status: "online" };
@@ -402,6 +434,7 @@ const created = await CometChat.createGroup(group);`,
         const g = new CC.Group(guid, "API Tour", CC.GROUP_TYPE.PRIVATE);
         g.setDescription("Getting started with CometChat");
         g.setMetadata({ topic: "Getting started with CometChat" });
+        g.setTags(["api-tour"]); // lets the tour's cleanup job find and delete it later
         const created = await CC.createGroup(g);
         groupRef.current = guid;
         setGroup({ guid, name: created.getName(), description: created.getDescription() });
@@ -869,7 +902,9 @@ const reasons = await CometChat.getFlagReasons();
     setHydrated(true);
     if (fresh && configured && saved.results && saved.results.connect) {
       connectSdk().then(
-        () => {
+        (user) => {
+          // A new demo user replaced the saved one (the old one expired): its group is gone too.
+          if (saved.me && saved.me.uid && user.getUid() !== saved.me.uid) return restart();
           const CC = sdk.current;
           if (saved.listening) addTourListener(CC);
           Object.keys(statusRef.current).forEach((id) => statusRef.current[id] === "pending" && checkModerationLater(id));
