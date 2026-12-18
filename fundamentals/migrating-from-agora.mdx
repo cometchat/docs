@@ -54,10 +54,15 @@ Messages and files Agora no longer has can't be exported. Read
 
 A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
 [lowercased automatically](/articles/properties-and-constraints). Agora user IDs can contain `.`. Agora's docs tell you not to use
-uppercase letters and don't say whether IDs ignore case, or whether every endpoint gives one user in the same case (`Ana.Lee`
-or `ana.lee`). Convert every Agora user ID and group ID with one function that reads it in lower case,
-and use that same function in the app, on the server and in the import, so the same Agora user always becomes the same
-CometChat user:
+uppercase letters, but they don't say whether IDs ignore case, or whether every endpoint gives one user in the same case
+(`Ana.Lee` or `ana.lee`). To be safe, the import treats IDs that differ only in case as the same. Convert every Agora
+user ID and group ID with one function that reads it in lower case, and use that same function in the app, on the
+server and in the import, so the same Agora user always becomes the same CometChat user.
+
+This function differs from the one in the other migration guides on purpose. It lowercases the whole ID first, because
+Agora's docs don't say whether IDs ignore case. It also changes numeric IDs: CometChat's server compares numeric UIDs
+by value when it checks personal blocks, so `1` and `01` would be the same ID there, and `0` counts as empty. That's why
+only plain positive whole numbers of up to 15 digits stay as they are, and every other numeric ID gets a suffix.
 
 ```js title="chat-ids.js"
 export function toCometChatId(id) {
@@ -77,7 +82,7 @@ export function toCometChatId(id) {
 }
 ```
 
-A canonical positive numeric ID of up to 15 digits comes back unchanged. Zero, other numeric spellings and CometChat's reserved `app_system` get a suffix. Rehearse with this mapping before creating accounts. Keep this function exactly the
+A canonical positive numeric ID of up to 15 digits comes back unchanged. Zero, other numeric spellings and CometChat's reserved `app_system` get a suffix. Run `toCometChatId()` over your real user and group IDs and check the results before you import anything. Keep this function exactly the
 same on every platform you port it to.
 
 ## Before you start
@@ -142,7 +147,7 @@ const serverBytes = (value) => {
 
 // A user's, group's or message's metadata: your own fields, and the Agora fields (a message's `ext`, a group's
 // description and custom data) under `agoraData`, so neither can overwrite the other. CometChat refuses metadata of
-// 5 KB or more, measured as above.
+// 5,120 bytes or more, measured as above.
 // If it doesn't fit, the largest Agora fields are left out, and the full name too if it can't fit even without them.
 // The left-out names are listed, as many as fit, with a count when the list is cut.
 function fitMetadata(attributes, fields) {
@@ -176,13 +181,13 @@ function fitMetadata(attributes, fields) {
       if (serverBytes(metadata()) >= 5120) { listed -= 1; break; }
     }
   }
-  if (serverBytes(metadata()) >= 5120) throw new Error(`metadata is 5 KB or more without attributes: ${Object.keys(extra)}`);
+  if (serverBytes(metadata()) >= 5120) throw new Error(`metadata is 5,120 bytes or more without attributes: ${Object.keys(extra)}`);
   return metadata();
 }
 
 // Replaces the endpoint that returned an Agora user token
 app.post('/chat-token', requireSession, async (req, res) => {
-  const agoraUsername = req.user.id.toLowerCase(); // the Agora user ID you built the token for (Agora ignores case)
+  const agoraUsername = req.user.id.toLowerCase(); // the Agora user ID you built the token for, read in lower case
   const uid = toCometChatId(agoraUsername);
   // Your table: CometChat uid -> the Agora user it was made from. Only your server writes it.
   const owner = await db.chatIds.claim(uid, agoraUsername); // saves the pair if uid is new, returns the saved user
@@ -202,16 +207,18 @@ app.post('/chat-token', requireSession, async (req, res) => {
 });
 ```
 
-`db.chatIds` stands for a table in your own database. Two Agora user IDs can become the same CometChat ID (for example
-`ana.lee` and `ana_lee_…`), so the route only hands out a token for the CometChat user that was made from this Agora
-user. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from the app.
+`db.chatIds` stands for a table in your own database. Two different Agora user IDs can become the same CometChat ID, but only
+if they convert to exactly the same string, which is rare: `ana.lee` becomes `ana_lee_` followed by a short hash, so a
+different ID would have to be that exact string. The import's `assertNoClashes()` stops it before anything is imported
+if that happens. The route only hands out a token for the CometChat user that was made from this Agora user. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from the app.
 `claim()` must be atomic: insert the pair only if the uid is new (for example with `INSERT … ON CONFLICT DO NOTHING`),
 then return the Agora user saved for that uid. The import below claims every user it imports. If your CometChat app
 already has users that didn't come from Agora, save their uids in the table first with an empty Agora user ID (no Agora
 user has one), so the route refuses them.
 
 The app no longer renews tokens on `onTokenWillExpire`: a CometChat auth token doesn't expire on a timer, and the SDK
-keeps the user logged in. So the app tells the route which CometChat user its SDK is still logged in as
+keeps the user logged in. Each user keeps at most 100 active auth tokens, and when a new one is created, the oldest is
+archived. So the app tells the route which CometChat user its SDK is still logged in as
 (`loggedInAs`), and the route sends a token only when the app has to log in again.
 
 ## Step 1: Replace the UI components
@@ -538,8 +545,9 @@ async function agora(path, body) {
 }
 
 const page = (cursor) => (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '');
-// Agora's docs don't say whether IDs ignore case or whether every endpoint gives one user in the same case, so every ID
-// is read in lower case: one Agora user is always one CometChat user.
+// Agora's docs don't say whether IDs ignore case or whether every endpoint gives one user in the same case, so the
+// import treats IDs that differ only in case as the same: every ID is read in lower case, and one Agora user is always
+// one CometChat user.
 const lc = (id) => String(id).toLowerCase();
 
 // Every user, with their display name and avatar. Users banned from the app have `activated: false`.
@@ -902,8 +910,9 @@ Each message body in Agora's history becomes one CometChat message:
 - The message's `ext` is kept in the CometChat message `metadata.agoraData`, next to Agora's message ID, so neither can
   overwrite the other. When it would take the metadata to 5,120 bytes or more, its largest fields are left out, the
   message is imported without them, and the list names them.
-- Each message gets a MUID made from a hash of its conversation and its Agora message ID, so two messages never share
-  one. The import stops, naming both, if they ever do.
+- Each message gets a MUID that starts with `ag-` and holds the first 32 characters of the conversation's SHA-256 and
+  the Agora message ID, so two messages never share one. A message ID that is long, or has characters other than letters,
+  digits and `_`, is replaced by its own SHA-256 first. The import stops, naming both messages, if two ever share one.
 
 ```js
 import { createHash } from 'node:crypto';
@@ -949,8 +958,9 @@ const TEXT_LIMIT = ADVANCED_MODERATION ? 5120 : Infinity;
 const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata ?? {}) < 5120
   && serverBytes(data.text ?? '') < TEXT_LIMIT;
 
-// Agora's history keeps recalled messages and the original text of edited ones. From your own records, list the
-// IDs of recalled messages, and the latest text of each edited message by its ID.
+// Agora's history file may still hold recalled messages and the original text of edited ones, so the import takes your
+// word for them. From your own records, list the IDs of recalled messages, and the latest text of each edited message
+// by its ID.
 const RECALLED = new Set([]); // for example: ['1631027278546734706']
 const EDITED = new Map([]); // for example: [['1631027201799360122', 'The text after the edit']]; text messages only
 const ignoredEdits = []; // EDITED entries that weren't applied, and why
@@ -1042,8 +1052,11 @@ Import users, then groups, then members, then messages. The `importAll` helper s
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
 failed, so you can fix them and run the import again safely. Copy it from
 [Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members),
-along with the `cometchat()`, `fitName()`, `serverBytes()` and `fitMetadata()` helpers and your `db.chatIds` table from
-[Before you start](#replace-the-token-endpoint).
+along with the `cometchat()`, `fitName()`, `serverBytes()` and `fitMetadata()` helpers. Use the same `db.chatIds` table
+as in [Before you start](#replace-the-token-endpoint).
+
+Save the Step 3 code as `migrate.mjs`: the export, the message conversion and this import, in the order they appear on
+this page. Step 4 runs it with `--archive-freeze` and `--final`.
 
 Pause other writers that create, replace or change groups in the destination during import. Run one importer at a time. Use a separate folder for each source app and destination CometChat App ID and region,
 including separate rehearsal and production folders. Keep `not-removed.json` with the app that created it.
@@ -1401,8 +1414,8 @@ Things to know about the import:
   for it and import its messages the same way. A reply in a thread is listed in `notImported` with its parent message
   (`parent`) and group (`group`). Agora delivers thread messages to the thread's members: someone who leaves or is
   removed from a thread no longer gets them ([thread management](https://docs.agora.io/en/realtime-media/im/build/build-groups-rooms-and-threads/threading/thread-management),
-  as of December 17, 2026). Imported as an ordinary message, a reply would be shown to everyone in the group, so do that
-  only where that's acceptable. A message sent to a
+  as of December 17, 2026). The import leaves replies out. If you import one yourself as an ordinary message, it would be shown to everyone in the
+  group, so do that only where that's acceptable. A message sent to a
   group ID that isn't in the group list is listed with that ID.
 - **Edited and recalled messages.** Agora's docs don't say whether a history file still holds a message that was
   recalled, or the original text of one that was edited. Assume it does. Only the messages you list in `RECALLED` and `EDITED` are left out or corrected, so
@@ -1426,7 +1439,7 @@ Things to know about the import:
 
 *Agora Chat details in this section are as of December 17, 2026.*
 
-Rehearse the import in a separate CometChat app. At cutover, stop source sends and edits and immediately run
+Rehearse the import in a separate CometChat test app. At cutover, stop source sends and edits and immediately run
 `node migrate.mjs --archive-freeze` in a private production folder separate from the rehearsal. It saves the completed,
 oldest hours inside the verified export window in `agora-freeze-hours/` before they expire. Keep that directory and its
 progress file `agora-freeze.json` together in private storage. Both phases resume from the first unfinished hour using
@@ -1454,8 +1467,9 @@ that long, keep both systems in sync instead, as described below.
 
 `--final` combines the snapshot with every remaining hour through freeze, checks for provider errors and deduplicates by
 message ID. The completed hours are saved before user and group export so subsequent import retries can reuse them.
-Reconcile the oldest and newest expected message IDs and counts against your source records. Resolve newly writable
-muted memberships before release and require users to update. Rerunning into an existing app does not apply later edits,
+Reconcile the oldest and newest expected message IDs and counts against your source records. Members who were muted
+in Agora can post in CometChat, so decide what to do about them before you release (ban them if they must not post), and
+require users to update. Rerunning into an existing app does not apply later edits,
 recalls or membership changes.
 
 If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new Agora
@@ -1475,8 +1489,6 @@ Once everyone has moved, remove the Agora webhooks, the user-token endpoint and 
 
 *Agora Chat details in this section are as of December 17, 2026.*
 
-Values for Agora Chat (the first five rows) are as of December 17, 2026.
-
 | Limit | Value |
 | --- | --- |
 | Agora message history | 7 days (Free), 90 days (Starter), 180 days (Pro), as agreed (Enterprise) |
@@ -1486,9 +1498,12 @@ Values for Agora Chat (the first five rows) are as of December 17, 2026.
 | Agora app token | Valid for up to 24 hours |
 | Data Import API | 50 entries per request, 60 requests per minute |
 | Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
-| Imported messages | Within your app's archival period (6 months by default) |
+| Imported messages | Within your app's archival period (6 months by default); message data under 66,560 bytes, and text under 5,120 bytes with advanced moderation on |
+| Repeated `muid` on import | Refused with `ERR_IMPORT_MUID_ALREADY_EXISTS`; the `importAll` helper counts it as done, so you can run the import again |
+| Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
+| Message `muid` | Up to 100 characters |
 | User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
-| Names and metadata | Names up to 100 characters; metadata under 5,120 bytes and message data under 66,560 bytes, as CometChat's server measures them; text under 5,120 bytes with advanced moderation |
+| Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
 
 See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit.
 

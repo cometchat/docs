@@ -202,7 +202,8 @@ already has users that didn't come from Stream, save their uids in the table fir
 Stream user has one), so the route refuses them.
 
 If your Stream tokens expired and the app renewed them with a token provider, it no longer needs to: a CometChat auth
-token stays valid until you revoke it or the user has 100 newer ones (CometChat keeps only the 100 most recent active), and the SDK keeps the user logged in.
+token doesn't expire on a timer (each user keeps at most 100 active auth tokens, and when a new one is created the
+oldest is archived), and the SDK keeps the user logged in.
 
 ## Step 1: Replace the UI components
 
@@ -447,8 +448,8 @@ A Stream message that had only a giphy, link-preview or custom attachment become
 [plugin](/ui-kit/react/plugins/custom-plugin) for, so without one these messages are left out of the message list. The
 `ChatScreen` above registers this plugin, which shows each attachment's image, link and text, as far as it has them.
 Treat this data as untrusted: Stream attachments are free-form, and any user can send a `stream` custom message with
-any `customData`. The plugin shows only text and `http`/`https` links, and React doesn't block a `javascript:` link
-in every version, so keep that check if you change it:
+any `customData`. The plugin shows only text and `http`/`https` links. React may render a `javascript:` link as a
+working link, so keep this check:
 
 ```tsx title="src/StreamAttachmentsPlugin.tsx"
 import type { BaseMessage, CustomMessage } from '@cometchat/chat-sdk-javascript';
@@ -613,15 +614,19 @@ Export your data with Stream's Node SDK (`@stream-io/node-sdk`) and import it wi
 ### Export from Stream
 
 The Node SDK reads with your API key and secret. Its times are Unix nanoseconds; `nsToMs()` turns them into
-milliseconds. Lists come in pages. The export asks for users and members in ID order, channels in order of creation, and
-messages from the newest back to the first, 100 at a time (30 for channels). As of December 17, 2026, 100 is the most
-Stream's docs allow for members, and 30 is the default most for channels, which an app's settings can lower, so the
-export reads channels until a page comes back empty. The docs state no maximum for users or messages, so check in your
-rehearsal that every page is read. Messages older than the cutoff are counted, not kept. Channels are
-paged by creation time, because Stream's offset can't go past 1,000; if more than 1,000 channels were created in the
-same millisecond, the export stops and says so. Thread replies are read for each message that has replies; a reply
-that was also sent to the channel is in both lists, and is kept once, by its Stream message ID, before conversion. When you go over the
-rate limit, Stream answers with HTTP 429, and the `stream()` helper waits and tries again.
+milliseconds. Lists come in pages. The export works like this:
+
+- It asks for users and members in ID order, channels in order of creation, and messages from the newest back to the
+  first, 100 at a time (30 for channels). As of December 17, 2026, 100 is the most Stream's docs allow for members, and
+  30 is the default most for channels, which an app's settings can lower, so the export reads channels until a page
+  comes back empty. The docs state no maximum for users or messages, so check in your rehearsal that every page is read.
+- Messages older than the cutoff are counted, not kept.
+- Channels are paged by creation time, because Stream's offset can't go past 1,000; if more than 1,000 channels were
+  created in the same millisecond, the export stops and says so.
+- Thread replies are read for each message that has replies. A reply that was also sent to the channel is in both lists,
+  and is kept once, by its Stream message ID, before conversion.
+
+When you go over the rate limit, Stream answers with HTTP 429, and the `stream()` helper waits and tries again.
 
 ```js
 import { StreamClient, StreamError, nsToMs } from '@stream-io/node-sdk';
@@ -760,16 +765,31 @@ async function listMessages(c, since) {
 
 Files uploaded to Stream are served from signed links on `stream-io-cdn.com` that
 [expire after 14 days](https://getstream.io/chat/docs/node/file-uploads/) by default (an app's settings can change it;
-as of December 17, 2026), and that includes user avatars and channel
-images. Download each of those files while you export, store it somewhere you control, and import that URL.
+as of December 17, 2026), and that includes user avatars and channel images. An imported message can only link to a
+file by its URL, and CometChat's UI Kits and SDKs load that URL with a plain request that carries no credentials of
+yours. So CometChat can't limit a copied file to a channel's members: anyone who has its URL can open it.
+
+That's why, by default, the import doesn't copy files stored on Stream. It leaves them out and lists each one in
+`filesLeftOut`, with its channel and message ID, so you can deliver them through your own app with your own access
+checks. A left-out file gets no message of its own, so a message with no text and only left-out files isn't imported.
+User avatars and channel images stored on Stream are handled the same way: left out and listed by default, so those
+users and groups start with none. Set `COPY_STREAM_FILES` to `true` only if it's acceptable for anyone who has a
+file's URL to open it. The import then downloads each file stored on Stream and stores it somewhere you control, so
+your history doesn't depend on links that expire. Choose before your first import: a message that's already imported
+isn't imported again, so turning it on later adds only the file messages that were left out.
+
 `storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent
 URL. The URL must not be one that anyone can work out from the key, because users can see the IDs the keys are made
 from: name the stored file after an HMAC of the key, made with a secret only your server has, so the name can't be
 guessed but stays the same when the import runs again. Store each file under a fixed key, so running the import again
-replaces the file instead of adding a copy.
+replaces the file instead of adding a copy. A link to a file stored elsewhere is kept as it is.
 
 ```js
-// Copies a file from Stream's CDN to your storage. A URL somewhere else is kept as it is.
+// false: files stored on Stream are left out and listed. true: they're copied to your storage, where anyone who has a
+// file's URL can open it.
+const COPY_STREAM_FILES = false;
+const filesLeftOut = []; // files stored on Stream that weren't copied
+
 // Only an http or https URL is kept. Anything else (a relative path, a javascript: link) is left out.
 function httpUrl(value) {
   try {
@@ -779,14 +799,33 @@ function httpUrl(value) {
     return undefined;
   }
 }
+
+// Whether a file is stored on Stream (its CDN), so it is left out unless COPY_STREAM_FILES is true.
+const isStreamFile = (url) => new URL(url).hostname.endsWith('.stream-io-cdn.com');
+function leaveOut(value) {
+  const url = typeof value === 'string' ? httpUrl(value) : undefined;
+  return !COPY_STREAM_FILES && Boolean(url) && isStreamFile(url);
+}
+
+// Copies a file from Stream's CDN to your storage. A URL somewhere else is kept as it is.
 async function keepFile(value, key, name) {
   const url = typeof value === 'string' ? httpUrl(value) : undefined;
-  if (!url || !new URL(url).hostname.endsWith('.stream-io-cdn.com')) return { url };
+  if (!url || !isStreamFile(url)) return { url };
   const res = await fetch(url);
   if (!res.ok) throw new Error(`${key}: download ${res.status}`);
   const buffer = Buffer.from(await res.arrayBuffer());
   const mimeType = res.headers.get('content-type')?.split(';')[0] || 'application/octet-stream';
   return { url: await storeFile(key, name, mimeType, buffer), mimeType, size: buffer.length };
+}
+
+// A user's avatar or a channel's image: one stored on Stream is handled like a file in a message (left out and listed,
+// or copied). A link to anywhere else is kept as it is, if it's an http or https URL.
+async function imageOf(value, key, name, owner) {
+  if (leaveOut(value)) {
+    filesLeftOut.push({ ...owner, file: 'image' });
+    return undefined;
+  }
+  return (await keepFile(value, key, name)).url;
 }
 ```
 
@@ -797,6 +836,9 @@ Each Stream message becomes one or more CometChat messages:
 - The message's text becomes a text message. A message with no text, only attachments, has no text message.
 - Each uploaded file (an attachment of Stream's own types `image`, `video`, `audio`, `voiceRecording` or `file`) becomes
   its own media message. Its MIME type decides which kind; when the MIME type isn't known, the attachment type does.
+  Files stored on Stream are left out by default, or copied to your storage first if you set `COPY_STREAM_FILES`. A link
+  to a file stored elsewhere is imported as it is. A left-out file gets no message of its own, so a message with no text
+  and only left-out files isn't imported.
 - Giphy, link-preview and custom attachments have no attachment type in the import, so they're kept in the message
   `metadata`, together, when they fit; when they don't, all of them are left out and reported. (For new messages, CometChat has [Giphy](/fundamentals/giphy) and
   [Link Preview](/fundamentals/link-preview) extensions.) A
@@ -847,7 +889,7 @@ function findDirectChannels(channels) {
   return direct;
 }
 
-// Uploaded files are copied; giphy, link previews and custom attachments go to the metadata.
+// Uploaded files are copied or left out (COPY_STREAM_FILES); giphy, link previews and custom attachments go to the metadata.
 const isFile = (a) => FILE_TYPES.has(a.type) && !a.og_scrape_url && Boolean(a.asset_url || a.image_url);
 
 // `notImported` collects the messages, or parts of them, that are left out on purpose, and why.
@@ -880,7 +922,7 @@ async function toCometChatMessages(m, c, direct, notImported) {
   const files = attachments.filter(isFile);
   const others = attachments.filter((a) => !isFile(a));
   // Only giphy, link-preview or custom attachments: a custom message keeps them in customData, not in the metadata.
-  const customOnly = !m.text?.trim() && !files.length && others.length > 0;
+  const customOnly = !m.text?.trim() && !files.some((a) => !leaveOut(a.asset_url || a.image_url)) && others.length > 0;
   const ids = {
     streamMessageId: m.id,
     parentMessageId: m.parent_id || undefined,         // set on thread replies
@@ -905,6 +947,10 @@ async function toCometChatMessages(m, c, direct, notImported) {
   }
   for (const [i, a] of files.entries()) {
     const name = a.title || a.custom?.name || a.fallback || 'file'; // Stream's UI keeps an image's file name in fallback
+    if (leaveOut(a.asset_url || a.image_url)) {
+      filesLeftOut.push({ channel: c.cid, id: m.id, file: name });
+      continue;
+    }
     const file = await keepFile(a.asset_url || a.image_url, `${m.id}-${i}`, name);
     if (!file.url) {
       notImported.push({ cid: c.cid, id: m.id, reason: 'a file without a usable http(s) URL', file: i });
@@ -1087,8 +1133,8 @@ for (const [uid, streamUserId] of [[SYSTEM_UID, '(system user)'], ...[...users.k
 const userEntries = [{ uid: SYSTEM_UID, name: 'System' }];
 for (const u of users.values()) {
   const uid = toCometChatId(u.id);
-  const avatar = await keepFile(u.image, `avatars/${uid}`, 'avatar');
-  userEntries.push({ uid, ...named(u.name || u.id, { streamUserId: u.id }, u.custom), avatar: avatar.url });
+  const avatar = await imageOf(u.image, `avatars/${uid}`, 'avatar', { user: uid });
+  userEntries.push({ uid, ...named(u.name || u.id, { streamUserId: u.id }, u.custom), avatar });
 }
 const existing = await existingUids();
 await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) => u.uid);
@@ -1104,7 +1150,7 @@ for (const c of groupChannels) {
   groupEntries.push({
     guid,
     ...named(name || c.id, { streamCid: c.cid }, custom),
-    icon: (await keepFile(image, `channels/${guid}`, 'image')).url,
+    icon: await imageOf(image, `channels/${guid}`, 'image', { channel: c.cid }),
     type: PUBLIC_CHANNEL_TYPES.has(c.type) ? 'public' : 'private',
     owner: ownerOf(c),
   });
@@ -1213,6 +1259,9 @@ console.log(`${tooOldCount} messages older than your app's archival period were 
 const nearCutoff = channels.reduce((sum, c) => sum + c.nearCutoff, 0);
 if (nearCutoff > 0) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
 console.log(`${notImported.length} messages, or parts of them, were left out on purpose`, notImported);
+if (filesLeftOut.length) {
+  console.log(`${filesLeftOut.length} files stored on Stream were left out (COPY_STREAM_FILES is false)`, filesLeftOut);
+}
 const trimmed = [...userEntries, ...groupEntries].filter((e) => e.metadata?.streamCustomOmitted || e.metadata?.omittedCustomCount)
   .map((e) => e.uid ?? e.guid);
 console.log(`${trimmed.length} users and groups had custom fields left out (see metadata.streamCustomOmitted)`, trimmed);
@@ -1262,9 +1311,9 @@ Things to know about the import:
   CometChat support to turn it on.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default; CometChat can
   change it for your app, so set `ARCHIVAL_MONTHS` to match (or to `null` if your app keeps all history). The import
-  counts the messages it left out for this, per channel and in total. A message older than that is left out and counted
-  with its older replies, while its recent replies are imported, as ordinary messages. That includes the replies to a deleted message,
-  which isn't imported itself. It leaves out messages within an hour of the limit too, to be safe, and counts those separately.
+  counts the messages it left out for this, per channel and in total. If a thread's parent message is older than the
+  cutoff, the parent and its older replies are left out and counted, but its recent replies are still imported as
+  ordinary messages. The same applies to replies whose parent was deleted. It leaves out messages within an hour of the limit too, to be safe, and counts those separately.
   To bring older history, contact CometChat.
 - **Messages left out on purpose** are listed with their ID and reason: messages only some members could see, messages
   from shadow-banned users, files without a usable link, and messages CometChat would refuse for their size, as its
@@ -1272,18 +1321,30 @@ Things to know about the import:
   `ADVANCED_MODERATION` to `false` if your app doesn't use it). A message whose metadata would be 5,120 bytes or more is
   imported without its largest custom fields, and the list names them.
 - **Former members stay out.** Importing a message from someone who has left a channel adds them to the group, so the
-  import removes them again afterwards. A removal can leave a "kicked" action message in the group. With **Include Group
-  Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
-  a group's latest activity in the conversation list can be the removal of a former member (or of the system user
-  `stream-system`, which sends Stream's system messages), counted as unread. If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry the entries
-  in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its current
-  participants keep access to the earlier group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay. Pending invitations aren't imported; invite
-  those users again in CometChat if you still want them.
-  Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
-  `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
-- **Roles.** Channel moderators become group moderators and everyone else a participant. The group's owner gets admin
-  rights in CometChat, so the channel's creator owns the group only while still a member and not deactivated or deleted
-  on Stream; otherwise the system user `stream-system` owns it. If you use custom channel roles, map them to the
+  import removes them again afterwards. The messages already imported stay. Removing members needs a plan that lets you
+  kick and ban members: on one that doesn't, each removal fails with `ERR_PLAN_RESTRICTION`, so check your plan before
+  you import groups that people have left.
+- **Removals show in the conversation list.** A removal can leave a "kicked" action message in the group. With
+  **Include Group Actions** on, as it is by default (see
+  [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
+  activity in the conversation list can be the removal of a former member (or of the system user `stream-system`, which
+  sends Stream's system messages), counted as unread.
+- **A failed removal doesn't stop the others.** The import still tries the rest, lists the failures and stops with an
+  error at the end. Run it again from the same folder to retry the entries in `not-removed.json`, even after those
+  messages pass the archival cutoff. When a room becomes direct, its current participants keep access to the earlier
+  group history. A saved group that was deleted since, or is no longer the group the import made, is left alone and
+  dropped from the file. Pending invitations aren't imported; invite those users again in CometChat if you still want
+  them.
+- **Files stored on Stream are left out by default.** CometChat can't limit a copied file to a channel's members, so
+  the import lists those files instead of copying them. Set `COPY_STREAM_FILES` to `true` to copy them to your storage,
+  where anyone who has a file's URL can open it. A message that links to a file stored elsewhere keeps that link, so
+  that file works only while the link does. Avatars and channel images stored on Stream are handled the same way. The
+  import counts only files on `stream-io-cdn.com` as stored on Stream, so check in your rehearsal that your files'
+  links use that host. Any other link is kept as it is and works only while its host serves it. Users and groups
+  already in CometChat keep the picture they have.
+- **Roles.** Channel moderators become group moderators and everyone else a participant. CometChat makes the group's owner an admin.
+  The channel's creator owns the group only if they are still a member and are not deactivated or deleted on Stream;
+  otherwise `stream-system` owns it. If you use custom channel roles, map them to the
   `admin`, `moderator` or `participant` scope. Users banned from the whole app aren't banned from each group by this
   import; deactivate them, or ban them in each group.
 - **Threads, reactions, polls and pinned messages** have no import fields, and a message's read state can only be
@@ -1338,6 +1399,21 @@ so a user with both versions installed can get the same message twice until ever
 push notifications in Stream.
 
 Once everyone has moved, remove the Stream webhooks, the user-token endpoint and the Stream environment variables.
+
+## Limits to plan for
+
+| Limit | Value |
+| --- | --- |
+| Data Import API | 50 entries per request, 60 requests per minute |
+| Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
+| Imported messages | Within your app's archival period (6 months by default); message data under 66,560 bytes, and text under 5,120 bytes with advanced moderation on |
+| Repeated `muid` on import | Refused with `ERR_IMPORT_MUID_ALREADY_EXISTS`; the `importAll` helper counts it as done, so you can run the import again |
+| Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
+| Message `muid` | Up to 100 characters |
+| User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
+| Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
+
+See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit.
 
 ## About this guide
 

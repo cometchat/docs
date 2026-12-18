@@ -138,8 +138,10 @@ export function fitMetadata(own, copied, name = '') {
 }
 ```
 
-An ID that is already valid comes back unchanged, except `app_system`, which CometChat keeps for itself. Keep these functions exactly the same on every platform you port
-them to. Where a name is cut, the code below keeps the full name in `metadata.fullName` if the metadata stays small
+An ID that is already lowercase, uses only `a-z`, `0-9`, `_` and `-`, and is at most 100 characters comes back
+unchanged, except `app_system`, which CometChat keeps for itself. Any other ID, including one with capital letters, is
+lowercased, has its other characters replaced with `_`, and gets a short hash suffix, so two different PubNub IDs never
+become the same CometChat ID. Keep these functions exactly the same on every platform you port them to. Where a name is cut, the code below keeps the full name in `metadata.fullName` if the metadata stays small
 enough for CometChat. Fields copied from PubNub, such as App Context `custom` fields, are in `metadata.pubnubCustom`.
 
 ## Before you start
@@ -201,8 +203,9 @@ The import below claims every user it imports. If your CometChat app already has
 save their uids in the table first with an empty PubNub user ID (no PubNub user has one), so the route refuses them.
 
 Access Manager grants don't move to CometChat. There, a user can read and post in a private group only while they're a
-member, and the import below adds the members. A CometChat auth token stays valid until you revoke it or the user has 100 newer ones (CometChat keeps only the 100 most recent active), so the app no
-longer needs to renew tokens.
+member, and the import below adds the members. A CometChat auth token doesn't expire on a timer, so the app no
+longer needs to renew tokens. Each user keeps at most 100 active auth tokens, and when a new one is created, the oldest
+is archived.
 
 ## Step 1: Replace the UI components
 
@@ -303,7 +306,7 @@ export function ChatScreen({ userId, channels }: { userId: string; channels: str
         <div style={{ display: 'flex', height: '600px' }}>
           <ChannelList channels={channels} onChannelSwitched={(channel) => setCurrentChannel(channel.id)} />
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
-            {/* 25: a page with message actions holds at most 25, and a shorter page ends the scrollback */}
+            {/* 25 is the most messages PubNub returns per page when message actions are included. A shorter page tells the list there are no older messages. */}
             <MessageList fetchMessages={25}>
               <TypingIndicator showAsMessage />
             </MessageList>
@@ -471,8 +474,8 @@ For a one-to-one conversation (a Chat SDK direct channel), use the other user's 
 `new CometChat.MessagesRequestBuilder().setUID(otherUid)`, and in the listener show a message whose receiver type is
 `CometChat.RECEIVER_TYPE.USER` and that is from the other user, or to them (a message this user sent from another
 device): `message.getSender().getUid() === otherUid || message.getReceiverId() === otherUid`. Those channels have no
-group, so open the conversation with the other member instead. Keep the list of them that the import writes to
-`direct-channels.json` on your server if your app links to channels by name.
+group, so open the conversation with the other member instead, using the `direct-channels.json` list described in
+[Step 1](#step-1-replace-the-ui-components).
 
 The two SDKs behave differently in a few places:
 
@@ -501,13 +504,13 @@ The two SDKs behave differently in a few places:
 **Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
 with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
 what you need, keep the export files secure, and delete them once you've checked the import. Keep the copied files that
-imported messages link to, and keep them secure too; delete any other copies with the export files. Profile pictures
+imported messages link to (if you copy files), and keep them secure too; delete any other copies with the export files. Profile pictures
 keep the links your app set in PubNub, so each one works only while its link does. Create your CometChat app in the
 region where your users' data needs to be stored.
 </Note>
 
 Export your data with PubNub's JavaScript SDK and import it with the CometChat [Data Import API](/rest-api/data-import).
-Run the import before you release the CometChat version of the app. The export needs:
+Run the import before you release the CometChat version of the app. The export reads from:
 
 - **App Context.** Users, channels and members are read from App Context, where the Chat SDK keeps them. If your app
   keeps its users, channels or members in your own database instead, build the same lists from there (`id` and `name`
@@ -524,15 +527,18 @@ The export runs with your secret key, which
 [can read and write everything on the keyset](https://www.pubnub.com/docs/security/access-control/initialize-server-sdk)
 without an Access Manager grant, so keep it on your server. If your app encrypted its
 messages, give the client the same `cryptoModule` your app used, or the export stops at the first message it can't
-decrypt. The export asks for 100 entries per page. As of December 17, 2026, PubNub's docs give that as the page size for App
+decrypt.
+
+The export asks for 100 entries per page. As of December 17, 2026, PubNub's docs give that as the page size for App
 Context lists and message history, and as the most for
-[message actions](https://www.pubnub.com/docs/pub-sub/message-actions/retrieve-historical-message-actions). Messages are read from the newest back to the oldest. Those older than CometChat
-accepts (see [Import into CometChat](#import-into-cometchat)) are only counted; the rest are kept, along with the
-actions on them (edits, deletions and threads). Thread replies are in a separate channel for each thread, so they're
-read for each message that has a thread, including a message too old to import: its recent replies are still imported,
-and its older replies are counted with the other old messages. To find those threads, the export reads all of each
-channel's message actions. When you go over the rate limit, PubNub answers with HTTP 429, and the `pn()` helper waits
-and tries again.
+[message actions](https://www.pubnub.com/docs/pub-sub/message-actions/retrieve-historical-message-actions).
+
+Messages are read from the newest back to the oldest. Those older than CometChat accepts (see
+[Import into CometChat](#import-into-cometchat)) are only counted; the rest are kept, along with the actions on them
+(edits, deletions and threads). Thread replies are in a separate channel for each thread, so they're read for each
+message that has a thread, including a message too old to import: its recent replies are still imported, and its older
+replies are counted with the other old messages. To find those threads, the export reads all of each channel's message
+actions. When you go over the rate limit, PubNub answers with HTTP 429, and the `pn()` helper waits and tries again.
 
 ```js
 import PubNub from 'pubnub';
@@ -662,16 +668,31 @@ async function listMessages(channel, since) {
 }
 ```
 
-Files shared through PubNub are kept in PubNub's storage only for your keyset's file retention period. Download each one
-while you export, store it somewhere you control, and import that URL. Download with `downloadFile()`, not the file's
-URL: if the client has your `cryptoModule`, it decrypts the file. PubNub's docs don't say whether a decrypted file keeps its MIME type, so
-`keepFile()` takes it from the message or the file name. `storeFile()` stands for your own storage upload, such as S3 or
-Google Cloud Storage. It returns the file's permanent URL. The URL must not be one that anyone can work out from the
-key, because users can see the IDs the keys are made from: name the stored file after an HMAC of the key, made with a
-secret only your server has, so the name can't be guessed but stays the same when the import runs again. Store each file
-under a fixed key, so running the import again replaces the file instead of adding a copy.
+Files shared through PubNub are kept in PubNub's storage only for your keyset's file retention period. An imported
+message can only link to a file by its URL, and CometChat's UI Kits and SDKs load that URL with a plain request that
+carries no credentials of yours. So CometChat can't apply your own access checks to a copied file: anyone who has its
+URL can open it.
+
+That's why, by default, the import doesn't copy files stored on PubNub. It leaves them out and lists each one in
+`filesLeftOut`, with its channel, the message's timetoken and the file name, so you can deliver them through your own
+app with your own access checks. Set `COPY_PUBNUB_FILES` to `true` only if it's acceptable for anyone who has a file's
+URL to open it. The import then downloads each file while you export and stores it somewhere you control, and imports
+that URL. Choose before your first import: a message that's already imported isn't imported again, so turning it on
+later adds only the file messages that were left out.
+
+When the flag is `true`, download with `downloadFile()`, not the file's URL: if the client has your `cryptoModule`, it
+decrypts the file. PubNub's docs don't say whether a decrypted file keeps its MIME type, so `keepFile()` takes it from
+the message or the file name. `storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It
+returns the file's permanent URL. The URL must not be one that anyone can work out from the key, because users can see
+the IDs the keys are made from: name the stored file after an HMAC of the key, made with a secret only your server has,
+so the name can't be guessed but stays the same when the import runs again. Store each file under a fixed key, so
+running the import again replaces the file instead of adding a copy.
 
 ```js
+// false: files stored on PubNub are left out and listed. true: they're copied to your storage, where anyone who has a
+// file's URL can open it.
+const COPY_PUBNUB_FILES = false;
+const filesLeftOut = []; // files stored on PubNub that weren't copied
 const missingFiles = []; // files PubNub answered 404 for, treated as gone
 
 const MIME_TYPES = {
@@ -707,7 +728,8 @@ Each PubNub message becomes one or more CometChat messages:
 - Text becomes a text message: the `text` of a Chat SDK message (`{ type: 'text', text, files }`), or a message that's
   a plain string. If the message was edited, the latest text is imported.
 - Each file becomes its own media message, depending on its MIME type: the file of a `sendFile()` message, and each of
-  the `files` of a Chat SDK message.
+  the `files` of a Chat SDK message. Files stored on PubNub are left out by default, or copied to your storage first if
+  you set `COPY_PUBNUB_FILES`. A message with no text whose files are all left out isn't imported.
 - A message object your app defined becomes a [custom message](/sdk/javascript/send-message#custom-message) with the
   object in `customData`, and its `customMessageType` (or `pubnub`) as the type.
 - Messages deleted with the Chat SDK's soft delete are left out. Messages deleted from history are already gone. If your
@@ -810,6 +832,10 @@ async function toCometChatMessages(m, c, direct, attached) {
   }
   for (const [i, f] of content.files.entries()) {
     const fileMuid = muidOf(c.id, m.timetoken, `-file-${i}`);
+    if (!COPY_PUBNUB_FILES) {
+      filesLeftOut.push({ channel: c.id, timetoken: m.timetoken, file: f.name });
+      continue;
+    }
     const file = await keepFile(m.channel, f, fileMuid);
     if (!file) continue;
     const attachment = {
@@ -1023,7 +1049,7 @@ async function removeFormerMembers(guid, keep, senders) {
   }
   return failed;
 }
-const directMembers = new Map(); // original room ID -> current participants who keep access to its earlier group history
+const directMembers = new Map(); // original channel ID -> current participants who keep access to its earlier group history
 const notRemoved = []; // former members whose removal failed on this run: the import stops with an error at the end
 // Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
 const saveNotRemoved = () => {
@@ -1123,6 +1149,9 @@ if (trimmed.length) {
     + ' (too big)', trimmed);
 }
 if (missingFiles.length) console.log(`${missingFiles.length} files were no longer in PubNub and were left out`, missingFiles);
+if (filesLeftOut.length) {
+  console.log(`${filesLeftOut.length} files stored on PubNub were left out (COPY_PUBNUB_FILES is false)`, filesLeftOut);
+}
 const pendingPosters = channels.filter((c) => !isPublic(c)).flatMap((c) => c.members
   .filter((m) => !isJoined(m, c) && c.messages.some((x) => x.uuid === m.uuid.id))
   .map((m) => ({ channel: c.id, user: m.uuid.id })));
@@ -1145,6 +1174,9 @@ Things to know about the import:
   once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
   Every sender needs a user, including users no longer in App Context, and deactivating users in CometChat doesn't free
   room.
+- **Files stored on PubNub are left out by default.** CometChat can't apply your access checks to a copied file, so the
+  import lists those files instead of copying them. Set `COPY_PUBNUB_FILES` to `true` to copy them to your storage,
+  where anyone who has a file's URL can open it. Choose before your first import.
 - **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
   CometChat support to turn it on.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default, and CometChat can
@@ -1169,35 +1201,45 @@ Things to know about the import:
   `pubnub-system` and everyone else is a participant. To give someone admin rights, import them with the `admin` or
   `moderator` scope, or change their scope after the import.
 - **Former members stay out.** Importing a message from someone who isn't a member adds them to the group, so the import
-  removes them again afterwards. The messages they sent stay in the group. A removal can leave a "kicked" action message
-  in the group. With **Include Group Actions** on, as it is by default (see [Chat
-  settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest activity in
-  the conversation list can be the removal of a former member, counted as unread. If a removal fails, the import still
-  tries the others, lists the failures and stops with an error at the end. Run it again from the same folder to retry
-  the entries in `not-removed.json`, even after those messages pass the archival cutoff. When a room becomes direct, its
-  current participants keep access to the earlier group history. A saved group that was deleted since, or is no longer
-  the group the import made, is left alone and dropped from the file. In public groups, everyone who posted stays a
-  member, because anyone could post in an open public channel. PubNub's Chat SDK leaves every invited user pending until
-  they call `join()`, including the users added by `createGroupConversation()`. In private groups, pending users aren't
-  imported as members, even if they posted: PubNub keeps no reliable record of when the current invitation was made, so
-  an old post can't tell a new invitee from a former member. The import lists the pending users with posts in the
-  imported history; check whether they should be members and add them in CometChat, and invite the others again if you
-  still want them. In an open public group, a pending user who posted stays a member like any other poster. Both users
-  of a direct channel are imported, invited or not. Removing members needs a plan that lets you kick and ban members: on
-  one that doesn't, each removal fails with `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that
-  people have left.
+  removes them again afterwards.
+  - The messages they sent stay in the group.
+  - A removal can leave a "kicked" action message in the group. With **Include Group Actions** on, as it is by default
+    (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
+    activity in the conversation list can be the removal of a former member, counted as unread.
+  - If a removal fails, the import still tries the others, lists the failures, saves them in `not-removed.json` and
+    stops with an error at the end.
+  - To retry, run the import again from the same folder: it retries the entries in `not-removed.json`, even after those
+    messages pass the archival cutoff. A saved group that was deleted since, or is no longer the group the import made,
+    is left alone and dropped from the file.
+  - When a channel becomes a one-to-one conversation, its current participants keep access to the earlier group history.
+  - In public groups, everyone who posted stays a member, because anyone could post in an open public channel.
+  - PubNub's Chat SDK leaves every invited user pending until they call `join()`, including the users added by
+    `createGroupConversation()`. In private groups, pending users aren't imported as members, even if they posted:
+    PubNub keeps no reliable record of when the current invitation was made, so an old post can't tell a new invitee
+    from a former member.
+  - The import lists the pending users with posts in the imported history. Check whether they should be members and add
+    them in CometChat, and invite the others again if you still want them.
+  - In an open public group, a pending user who posted stays a member like any other poster. Both users of a direct
+    channel are imported, invited or not.
+  - Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
+    `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
 - **Bans and mutes.** Chat SDK bans are imported as group bans. Mutes have no import field. A moderator's channel mute
   (`setRestrictions()` with `mute`) is meant to stop a user posting while they can still read, which isn't what muting
   does in CometChat (it changes notifications, not who can post), so decide how to handle those users; a ban also stops them reading the
   group. A user's own mute list (`chat.mutedUsersManager`), which hides other users' messages from them, isn't carried
   over either, so those messages show again. CometChat bans last until someone lifts them.
-- **Threads and reactions** have no import fields, and read state can only be imported as one `deliveredAt` and one
-  `readAt` time per message, not per member, so the sample leaves it out. Replies come in as ordinary messages, with the
-  parent message's timetoken in `metadata.parentTimetoken`, also when the parent itself is too old to import. Chat SDK mentions come in two forms: messages sent
-  from a `MessageDraft` carry them in the text as links like `[Alex](pn-user://alex)`, and messages sent with
-  `sendTextLegacy()` or an earlier `sendText()` list them in `meta.mentionedUsers`. The sample doesn't convert either:
-  to show mentions in CometChat, rewrite them in the text as `<@uid:UID>`; the import's optional
-  `mentionedUserDetails` can add details of the mentioned users. See [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
+- **Threads, reactions, read state and mentions.**
+  - Threads and reactions have no import fields.
+  - Replies come in as ordinary messages, with the parent message's timetoken in `metadata.parentTimetoken`, also when
+    the parent itself is too old to import.
+  - Read state can only be imported as one `deliveredAt` and one `readAt` time per message, not per member, so the
+    sample leaves it out.
+  - Chat SDK mentions come in two forms: messages sent from a `MessageDraft` carry them in the text as links like
+    `[Alex](pn-user://alex)`, and messages sent with `sendTextLegacy()` or an earlier `sendText()` list them in
+    `meta.mentionedUsers`. The sample doesn't convert either.
+  - To show mentions in CometChat, rewrite them in the text as `<@uid:UID>`. The import's optional
+    `mentionedUserDetails` can add details of the mentioned users. See
+    [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
 - **Custom messages** keep your object, so your app needs to read `customData` to show them. If your app sent its own
   objects with text in them, such as `{ body: 'hi' }`, change `contentOf()` to turn them into text messages instead.
 - **Messages too big for CometChat are left out.** CometChat refuses message data of 66,560 bytes or more, as its
@@ -1222,13 +1264,13 @@ Things to know about the import:
 *PubNub details in this section are as of December 17, 2026.*
 
 The simplest switch is a short maintenance window: stop publishing to PubNub, run the import, release the CometChat
-version of your app, and require users to update. Rehearse the whole import first in a separate CometChat test app.
-Then run the real import once, in the window, into your production app: a second run into the same app doesn't pick up
+version of your app, and require users to update. Rehearse the whole import first in a separate CometChat test app, then run the real import in the window, into your
+production app. Running it again is safe if you need to retry, but a second run into the same app doesn't pick up
 edits, deletions, members who left, or changes to which channels become one-to-one since the first run.
 
 If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new
-PubNub message to CometChat (with an After Publish or Fire Function that skips Fire messages, which aren't delivered, and an After Publish File
-Function for files; or with Events & Actions), and each CometChat message back to
+PubNub message to CometChat (with an After Publish or Fire Function, which should skip Fire messages because they aren't delivered, and an After
+Publish File Function for files; or with Events & Actions), and each CometChat message back to
 PubNub. The [Socket.IO guide](/fundamentals/migrating-from-socketio#step-2-mirror-new-messages-both-ways)
 shows this pattern for a backend you run yourself. For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
 
@@ -1239,6 +1281,21 @@ so a user with both versions installed can get the same message twice until ever
 push notifications in PubNub.
 
 Once everyone has moved, remove the PubNub Functions, the access-token endpoint and the PubNub keys.
+
+## Limits to plan for
+
+| Limit | Value |
+| --- | --- |
+| Data Import API | 50 entries per request, 60 requests per minute |
+| Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
+| Imported messages | Within your app's archival period (6 months by default); message data under 66,560 bytes, and text under 5,120 bytes with advanced moderation on |
+| Repeated `muid` on import | Refused with `ERR_IMPORT_MUID_ALREADY_EXISTS`; the `importAll` helper counts it as done, so you can run the import again |
+| Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
+| Message `muid` | Up to 100 characters |
+| User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
+| Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
+
+See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit.
 
 ## About this guide
 
