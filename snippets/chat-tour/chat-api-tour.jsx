@@ -1,0 +1,1430 @@
+// Chat API tour (chat-tour.mdx): every step runs a real call with the CometChat JavaScript SDK
+// against the app below and the live preview on the right renders what came back.
+//
+// Mintlify keeps only exported names from a snippet, so the configuration and constants live
+// inside the component.
+export const ChatApiTour = () => {
+  // ─── Configuration ──────────────────────────────────────────────────────────────────────────────
+  // Fill these in with the demo app and the demo user's auth token. Until they are set, the tour
+  // shows a "not configured yet" notice and runs nothing.
+  //   appId     Dashboard → your app → Credentials → App ID
+  //   region    "us", "eu" or "in" (the region shown next to the App ID)
+  //   authToken an auth token for the demo user, created with the REST API
+  //             (POST /v3/users/{uid}/auth_tokens) or in the dashboard. Visitors share this user.
+  // The demo app needs these turned on for every step to show its full result: Link Preview and
+  // Polls extensions, and an AI Moderation rule that blocks profanity (step 8). Without them the
+  // steps still run and their notes explain what is missing.
+  const TOUR_CONFIG = {
+    appId: "YOUR_APP_ID",
+    region: "YOUR_REGION",
+    authToken: "YOUR_USER_AUTH_TOKEN",
+  };
+
+  const SDK_VERSION = "4.3.1";
+  const SDK_URL = `https://cdn.jsdelivr.net/npm/@cometchat/chat-sdk-javascript@${SDK_VERSION}/CometChat.js`;
+  const LISTENER_ID = "cometchat-api-tour-preview";
+  const EVENTS_LISTENER_ID = "api-tour";
+  const REACTIONS = ["❤️", "👍", "😂", "😮"];
+  const configured =
+    !!TOUR_CONFIG.appId && !/^YOUR_/.test(TOUR_CONFIG.appId) &&
+    !!TOUR_CONFIG.region && !/^YOUR_/.test(TOUR_CONFIG.region) &&
+    !!TOUR_CONFIG.authToken && !/^YOUR_/.test(TOUR_CONFIG.authToken);
+
+  const [open, setOpen] = useState(false);
+  const [step, setStep] = useState(0);
+  const [results, setResults] = useState({}); // stepId -> { status, ms, response, error, note }
+  const [connection, setConnection] = useState("offline"); // offline | connecting | connected
+  const [me, setMe] = useState(null);
+  const [group, setGroup] = useState(null);
+  const [messages, setMessages] = useState({}); // id -> view model
+  const messagesRef = useRef({});
+  messagesRef.current = messages;
+  const [threadOf, setThreadOf] = useState(null);
+  const [reaction, setReaction] = useState(REACTIONS[0]);
+  const [events, setEvents] = useState([]);
+  const [listening, setListening] = useState(false);
+  const [mobileTab, setMobileTab] = useState("code");
+  const [copied, setCopied] = useState("");
+  const [draft, setDraft] = useState("");
+
+  const sdk = useRef(null);
+  const guidRef = useRef("tour-" + Math.random().toString(36).slice(2, 10));
+  const firstMessage = useRef(null);
+  const threadParentRef = useRef(null);
+  const eventSeq = useRef(0);
+  const moderationWaiters = useRef({});
+  const statusRef = useRef({});
+  const groupRef = useRef(null);
+  const typingTimer = useRef(null);
+  const listRef = useRef(null);
+  const running = useRef({});
+  const closeRef = useRef(null);
+  const overlayRef = useRef(null);
+  const returnFocus = useRef(null);
+
+  const guid = guidRef.current;
+  const cfg = TOUR_CONFIG;
+
+  // ── helpers ──────────────────────────────────────────────────────────────────────────────────
+  const loadSdk = () => {
+    if (window.CometChat) return Promise.resolve(window.CometChat);
+    if (window.__cometchatTourSdk) return window.__cometchatTourSdk;
+    window.__cometchatTourSdk = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = SDK_URL;
+      s.async = true;
+      s.onload = () => (window.CometChat ? resolve(window.CometChat) : reject(new Error("The CometChat SDK loaded but did not register window.CometChat.")));
+      s.onerror = () => {
+        window.__cometchatTourSdk = null;
+        reject(new Error("Could not load the CometChat SDK from " + SDK_URL));
+      };
+      document.head.appendChild(s);
+    });
+    return window.__cometchatTourSdk;
+  };
+
+  const linkPreviewOf = (m) => {
+    const meta = (m.getMetadata && m.getMetadata()) || {};
+    const ext = meta["@injected"] && meta["@injected"].extensions;
+    const lp = ext && ext["link-preview"] && ext["link-preview"].links && ext["link-preview"].links[0];
+    return lp ? { title: lp.title, description: lp.description, image: lp.image, url: lp.url } : null;
+  };
+
+  const pollOf = (m) => {
+    if (!m.getType || m.getType() !== "extension_poll") return null;
+    const data = (m.getCustomData && m.getCustomData()) || {};
+    const meta = (m.getMetadata && m.getMetadata()) || {};
+    const ext = meta["@injected"] && meta["@injected"].extensions;
+    const results = ext && ext.polls && ext.polls.results;
+    const options = Object.keys(data.options || {}).map((key) => ({
+      key,
+      text: data.options[key],
+      count: (results && results.options && results.options[key] && results.options[key].count) || 0,
+    }));
+    return { id: data.id, question: data.question, options, total: (results && results.total) || 0 };
+  };
+
+  const toView = (m, prev) => {
+    const reactions = m.getReactions ? m.getReactions().map((r) => ({ reaction: r.getReaction(), count: r.getCount(), mine: r.getReactedByMe() })) : [];
+    const id = String(m.getId());
+    const status = m.getModerationStatus ? m.getModerationStatus() : undefined;
+    const sender = m.getSender && m.getSender();
+    return {
+      id,
+      type: m.getType ? m.getType() : "text",
+      text: m.getText ? m.getText() : "",
+      senderName: sender ? sender.getName() : "",
+      mine: !!(sender && sender.getUid() === statusRef.current.uid),
+      parentId: m.getParentMessageId && m.getParentMessageId() ? String(m.getParentMessageId()) : null,
+      replyCount: Math.max((m.getReplyCount && m.getReplyCount()) || 0, (prev && prev.replyCount) || 0),
+      linkPreview: linkPreviewOf(m) || (prev && prev.linkPreview) || null,
+      reactions: reactions.length ? reactions : (prev && prev.reactions) || [],
+      poll: pollOf(m) || (prev && prev.poll) || null,
+      moderation: statusRef.current[id] || status || (prev && prev.moderation) || null,
+      sentAt: (m.getSentAt && m.getSentAt()) || Math.floor(Date.now() / 1000),
+    };
+  };
+
+  const upsert = (m) => {
+    if (!m || !m.getId) return;
+    setMessages((all) => {
+      const id = String(m.getId());
+      return { ...all, [id]: toView(m, all[id]) };
+    });
+  };
+
+  const forThisGroup = (m) => m && m.getReceiverType && m.getReceiverType() === "group" && m.getReceiverId && m.getReceiverId() === guid;
+
+  const logEvent = (name, detail) => {
+    eventSeq.current += 1;
+    const key = eventSeq.current;
+    setEvents((list) => [{ key, name, detail, at: new Date().toLocaleTimeString() }, ...list].slice(0, 50));
+  };
+
+  // The listener step 7 registers. It only feeds the event log; the preview has its own listener.
+  const addTourListener = (CC) => {
+    CC.removeMessageListener(EVENTS_LISTENER_ID);
+    CC.addMessageListener(
+      EVENTS_LISTENER_ID,
+      new CC.MessageListener({
+        onTextMessageReceived: (m) => forThisGroup(m) && logEvent("onTextMessageReceived", `"${m.getText()}" from ${m.getSender().getName()}`),
+        onCustomMessageReceived: (m) => forThisGroup(m) && logEvent("onCustomMessageReceived", `${m.getType()} message ${m.getId()}`),
+        onMessageEdited: (m) => {
+          if (!forThisGroup(m)) return;
+          const poll = pollOf(m);
+          logEvent("onMessageEdited", poll ? `poll results: ${poll.options.map((o) => `${o.text} ${o.count}`).join(", ")}` : `message ${m.getId()} edited`);
+        },
+        onMessageModerated: (m) => forThisGroup(m) && logEvent("onMessageModerated", `message ${m.getId()} is ${m.getModerationStatus()}`),
+        onTypingStarted: (t) => t.getReceiverId() === guid && logEvent("onTypingStarted", `${t.getSender().getName()} is typing`),
+        onMessageReactionAdded: (r) => {
+          const reaction = r.getReaction && r.getReaction();
+          const emoji = reaction && reaction.getReaction ? reaction.getReaction() : "";
+          logEvent("onMessageReactionAdded", `${emoji} on message ${r.getMessageId ? r.getMessageId() : ""}`);
+        },
+      })
+    );
+  };
+
+  const waitForModeration = (id, timeoutMs) =>
+    new Promise((resolve) => {
+      if (statusRef.current[id] && statusRef.current[id] !== "pending") return resolve(statusRef.current[id]);
+      const t = setTimeout(() => {
+        delete moderationWaiters.current[id];
+        resolve(statusRef.current[id] || "pending");
+      }, timeoutMs);
+      moderationWaiters.current[id] = (status) => {
+        clearTimeout(t);
+        delete moderationWaiters.current[id];
+        resolve(status);
+      };
+    });
+
+  const applyModeration = (id, status) => {
+    if (!status || statusRef.current[id] === status) return;
+    statusRef.current[id] = status;
+    setMessages((all) => (all[id] ? { ...all, [id]: { ...all[id], moderation: status } } : all));
+    if (status !== "pending" && moderationWaiters.current[id]) moderationWaiters.current[id](status);
+  };
+
+  // onMessageModerated is the source of truth; if it has not arrived after a few seconds, read the
+  // message once more so the preview never stays stuck on "pending".
+  const checkModerationLater = (id) => {
+    [4000, 9000, 16000].forEach((ms) =>
+      setTimeout(async () => {
+        if (statusRef.current[id] !== "pending" || !sdk.current) return;
+        try {
+          const m = await sdk.current.getMessageDetails(id);
+          applyModeration(id, m.getModerationStatus && m.getModerationStatus());
+        } catch (e) {
+          /* best effort */
+        }
+      }, ms)
+    );
+  };
+
+  const rememberStatus = (m) => {
+    const id = String(m.getId());
+    const status = m.getModerationStatus ? m.getModerationStatus() : undefined;
+    if (status && !statusRef.current[id]) {
+      statusRef.current[id] = status;
+      if (status === "pending") checkModerationLater(id);
+    }
+    return status;
+  };
+
+  const attachListeners = (CC) => {
+    CC.removeMessageListener(LISTENER_ID);
+    CC.addMessageListener(
+      LISTENER_ID,
+      new CC.MessageListener({
+        onTextMessageReceived: (m) => {
+          if (!forThisGroup(m)) return;
+          upsert(m);
+        },
+        onCustomMessageReceived: (m) => {
+          if (!forThisGroup(m)) return;
+          upsert(m);
+        },
+        onMessageEdited: (m) => {
+          if (!forThisGroup(m)) return;
+          upsert(m);
+        },
+        onMessageModerated: (m) => {
+          if (!forThisGroup(m)) return;
+          const id = String(m.getId());
+          const status = m.getModerationStatus();
+          applyModeration(id, status);
+        },
+      })
+    );
+    CC.removeConnectionListener && CC.removeConnectionListener(LISTENER_ID);
+    CC.addConnectionListener(
+      LISTENER_ID,
+      new CC.ConnectionListener({
+        onConnected: () => setConnection("connected"),
+        inConnecting: () => setConnection("connecting"),
+        onDisconnected: () => setConnection("offline"),
+      })
+    );
+  };
+
+  // ── steps ────────────────────────────────────────────────────────────────────────────────────
+  const firstId = firstMessage.current ? firstMessage.current.getId() : "message.getId()";
+  const steps = [
+    {
+      id: "connect",
+      nav: "Connect",
+      docs: [
+        { label: "Authentication", href: "/sdk/javascript/authentication-overview" },
+        { label: "Setup", href: "/sdk/javascript/setup-sdk" },
+      ],
+      title: "Connect a user",
+      body: (
+        <p>
+          Everything starts with the SDK. <code>CometChat.init</code> points it at your app and region, and <code>CometChat.login</code> authenticates a user and opens the WebSocket that delivers every event from here on. The preview on the right renders what this same connection receives.
+        </p>
+      ),
+      file: "connect.js",
+      run: "Connect",
+      code: () =>
+        `await CometChat.init(
+  "${cfg.appId}",
+  new CometChat.AppSettingsBuilder()
+    .setRegion("${cfg.region}")
+    .subscribePresenceForAllUsers()
+    .autoEstablishSocketConnection(true)
+    .build(),
+);
+
+// Created by your backend with your REST API key.
+const authToken = "${cfg.authToken}";
+
+const user = await CometChat.login(authToken);`,
+      note: "This tour signs in a shared demo user with a ready-made auth token. In your app, your backend creates auth tokens with the REST API key, so the key never reaches the client.",
+      exec: async () => {
+        setConnection("connecting");
+        const CC = await loadSdk();
+        sdk.current = CC;
+        await CC.init(
+          cfg.appId,
+          new CC.AppSettingsBuilder().setRegion(cfg.region).subscribePresenceForAllUsers().autoEstablishSocketConnection(true).build()
+        );
+        attachListeners(CC);
+        // Start from a fresh session: a session restored from an earlier visit can miss events.
+        if (await CC.getLoggedinUser()) await CC.logout();
+        const user = await CC.login(cfg.authToken);
+        statusRef.current.uid = user.getUid();
+        setMe({ uid: user.getUid(), name: user.getName(), avatar: user.getAvatar && user.getAvatar() });
+        setConnection("connected");
+        return { uid: user.getUid(), name: user.getName(), role: user.getRole && user.getRole(), status: "online" };
+      },
+      onError: () => setConnection("offline"),
+    },
+    {
+      id: "group",
+      nav: "Create a group",
+      docs: [{ label: "Create a group", href: "/sdk/javascript/create-group" }],
+      title: "Create a group",
+      body: (
+        <>
+          <p>Groups hold messages and members. Give each one a GUID, a name and a type: public groups are open to anyone, password groups need the password, and private groups are join-by-invite.</p>
+          <p>The description is shown by the UI Kits, and anything in <code>metadata</code>, like <code>topic</code> here, is stored with the group as custom data.</p>
+        </>
+      ),
+      file: "group.js",
+      run: "Create group",
+      code: () =>
+        `const group = new CometChat.Group(
+  "${guid}",
+  "API Tour",
+  CometChat.GROUP_TYPE.PUBLIC,
+);
+group.setDescription("Getting started with CometChat");
+group.setMetadata({ topic: "Getting started with CometChat" }); // custom data
+
+const created = await CometChat.createGroup(group);`,
+      note: "createGroup makes you the group's owner, with the admin scope, and joins you to it. Other users join public groups with CometChat.joinGroup.",
+      exec: async () => {
+        const CC = sdk.current;
+        const g = new CC.Group(guid, "API Tour", CC.GROUP_TYPE.PUBLIC);
+        g.setDescription("Getting started with CometChat");
+        g.setMetadata({ topic: "Getting started with CometChat" });
+        const created = await CC.createGroup(g);
+        groupRef.current = guid;
+        setGroup({ guid, name: created.getName(), description: created.getDescription() });
+        return {
+          guid: created.getGuid(),
+          name: created.getName(),
+          type: created.getType(),
+          scope: created.getScope(),
+          owner: created.getOwner(),
+          membersCount: created.getMembersCount(),
+          metadata: created.getMetadata(),
+        };
+      },
+    },
+    {
+      id: "message",
+      nav: "Send a message",
+      docs: [
+        { label: "Send a message", href: "/sdk/javascript/send-message" },
+        { label: "Link preview", href: "/fundamentals/link-preview" },
+      ],
+      title: "Send a message",
+      body: (
+        <>
+          <p><code>sendMessage</code> posts to the group, and every member connected to it receives the message over their WebSocket.</p>
+          <p>The link is enriched on the server: the Link Preview extension fetches the page and attaches its title, description and image to the message, so clients do not have to. Like groups, messages take custom data in <code>metadata</code>.</p>
+        </>
+      ),
+      file: "message.js",
+      run: "Send message",
+      code: () =>
+        `const message = new CometChat.TextMessage(
+  "${guid}",
+  "Hey! Links unfurl on their own: https://www.cometchat.com/",
+  CometChat.RECEIVER_TYPE.GROUP,
+);
+message.setMetadata({ customField: "123" });
+
+const sent = await CometChat.sendMessage(message);`,
+      exec: async () => {
+        const CC = sdk.current;
+        const m = new CC.TextMessage(guid, "Hey! Links unfurl on their own: https://www.cometchat.com/", CC.RECEIVER_TYPE.GROUP);
+        m.setMetadata({ customField: "123" });
+        const sent = await CC.sendMessage(m);
+        rememberStatus(sent);
+        firstMessage.current = sent;
+        upsert(sent);
+        const lp = linkPreviewOf(sent);
+        const res = { id: sent.getId(), text: sent.getText(), type: sent.getType(), metadata: { customField: (sent.getMetadata() || {}).customField } };
+        const status = sent.getModerationStatus && sent.getModerationStatus();
+        if (status) res.moderationStatus = status;
+        res.linkPreview = lp ? { title: lp.title, url: lp.url } : null;
+        return {
+          response: res,
+          note: lp
+            ? status === "pending"
+              ? "AI Moderation is on for this app, so the message is pending until the rules approve it; the preview marks it until then."
+              : null
+            : "No link preview came back: check that the Link Preview extension is turned on for the app.",
+        };
+      },
+    },
+    {
+      id: "reaction",
+      nav: "React",
+      docs: [{ label: "Reactions", href: "/sdk/javascript/reactions" }],
+      title: "Add a reaction",
+      body: <p>Reactions are emoji on a message. Pick one and send it; the updated message comes back with a count for each reaction and whether you added it.</p>,
+      extra: "reaction",
+      file: "reaction.js",
+      run: "Add reaction",
+      code: () => `const updated = await CometChat.addReaction(${firstMessage.current ? `"${firstId}"` : "sent.getId()"}, "${reaction}");
+
+updated.getReactions(); // [{ reaction, count, reactedByMe }]`,
+      note: "CometChat.removeReaction takes the same arguments and removes it again.",
+      exec: async () => {
+        const CC = sdk.current;
+        const id = String(firstMessage.current.getId());
+        const waited = statusRef.current[id] === "pending";
+        if (waited) await waitForModeration(id, 20000);
+        const updated = await CC.addReaction(id, reaction);
+        upsert(updated);
+        return {
+          response: {
+            messageId: updated.getId(),
+            reactions: updated.getReactions().map((r) => ({ reaction: r.getReaction(), count: r.getCount(), reactedByMe: r.getReactedByMe() })),
+          },
+          note: waited ? "AI Moderation is on for this app, so the tour waited for the message to be approved before reacting to it." : null,
+        };
+      },
+    },
+    {
+      id: "thread",
+      nav: "Reply in a thread",
+      docs: [{ label: "Threaded messages", href: "/sdk/javascript/threaded-messages" }],
+      title: "Reply in a thread",
+      body: (
+        <>
+          <p>Set a parent message ID on a message and it becomes a reply. Threads keep side conversations out of the main list, and the parent carries the reply count.</p>
+          <p>The preview opens the thread when the reply lands.</p>
+        </>
+      ),
+      file: "thread.js",
+      run: "Start thread",
+      code: () =>
+        `const parent = await CometChat.sendMessage(
+  new CometChat.TextMessage(
+    "${guid}",
+    "Who is writing the release notes?",
+    CometChat.RECEIVER_TYPE.GROUP,
+  ),
+);
+
+const reply = new CometChat.TextMessage(
+  "${guid}",
+  "On it, first draft by Friday.",
+  CometChat.RECEIVER_TYPE.GROUP,
+);
+reply.setParentMessageId(parent.getId());
+
+await CometChat.sendMessage(reply);`,
+      note: "Fetch a thread with new CometChat.MessagesRequestBuilder().setParentMessageId(id), and leave replies out of the main list with hideReplies(true).",
+      exec: async () => {
+        const CC = sdk.current;
+        // A retry reuses the parent if it was already sent.
+        const parent = threadParentRef.current || (await CC.sendMessage(new CC.TextMessage(guid, "Who is writing the release notes?", CC.RECEIVER_TYPE.GROUP)));
+        threadParentRef.current = parent;
+        rememberStatus(parent);
+        upsert(parent);
+        // With AI Moderation on, a reply to a message that is still pending is refused
+        // (ERR_MESSAGE_NO_ACCESS), so wait for the parent to be approved first.
+        let waited = false;
+        if (statusRef.current[String(parent.getId())] === "pending") {
+          waited = true;
+          await waitForModeration(String(parent.getId()), 20000);
+        }
+        const reply = new CC.TextMessage(guid, "On it, first draft by Friday.", CC.RECEIVER_TYPE.GROUP);
+        reply.setParentMessageId(parent.getId());
+        const sent = await CC.sendMessage(reply);
+        rememberStatus(sent);
+        upsert(sent);
+        const pid = String(parent.getId());
+        setMessages((all) => (all[pid] ? { ...all, [pid]: { ...all[pid], replyCount: Math.max(all[pid].replyCount, 1) } } : all));
+        setThreadOf(pid);
+        return {
+          response: {
+            parent: { id: parent.getId(), text: parent.getText() },
+            reply: { id: sent.getId(), text: sent.getText(), parentMessageId: sent.getParentMessageId() },
+          },
+          note: waited ? "AI Moderation is on for this app, so the tour waited for the parent message to be approved before replying to it." : null,
+        };
+      },
+    },
+    {
+      id: "poll",
+      nav: "Create a poll",
+      docs: [{ label: "Polls", href: "/fundamentals/polls" }],
+      title: "Create a poll",
+      body: (
+        <>
+          <p>Polls come from the Polls extension. Creating one posts a poll message to the group; votes go through the same extension and the updated results reach every member.</p>
+          <p>Run it, then cast a vote in the preview.</p>
+        </>
+      ),
+      file: "poll.js",
+      run: "Create poll",
+      code: () =>
+        `await CometChat.callExtension("polls", "POST", "v2/create", {
+  question: "Tabs or spaces?",
+  options: ["Tabs", "Spaces"],
+  receiver: "${guid}",
+  receiverType: "group",
+});
+
+// Vote with the option's key ("1", "2", ...):
+// CometChat.callExtension("polls", "POST", "v2/vote", { vote: "1", id: pollId });`,
+      note: "The poll message reaches the group, this connection included, through onCustomMessageReceived with the type extension_poll. Turn on the Polls extension for your app first.",
+      exec: async () => {
+        const CC = sdk.current;
+        const res = await CC.callExtension("polls", "POST", "v2/create", { question: "Tabs or spaces?", options: ["Tabs", "Spaces"], receiver: guid, receiverType: "group" });
+        // The poll message normally arrives through onCustomMessageReceived; if it hasn't after a few
+        // seconds, fetch the latest messages so the preview still shows it.
+        setTimeout(async () => {
+          if (Object.values(messagesRef.current).some((m) => m.poll && m.poll.id === res.id)) return;
+          try {
+            const latest = await new CC.MessagesRequestBuilder().setGUID(guid).setLimit(10).build().fetchPrevious();
+            latest.filter((m) => m.getType && m.getType() === "extension_poll").forEach(upsert);
+          } catch (e) {
+            /* best effort */
+          }
+        }, 4000);
+        return res;
+      },
+    },
+    {
+      id: "events",
+      nav: "Listen to events",
+      docs: [
+        { label: "Real-time listeners", href: "/sdk/javascript/all-real-time-listeners" },
+        { label: "Typing indicators", href: "/sdk/javascript/typing-indicators" },
+      ],
+      title: "Listen to events",
+      body: (
+        <>
+          <p>The UI Kits are built on the same listeners you can register. A <code>MessageListener</code> receives what happens in your conversations: new messages, edits, reactions, typing and moderation results.</p>
+          <p>A connection does not get its own messages, typing or reactions back: your sends resolve through their promise. What the server changes still arrives, so start listening, then vote in the poll in the preview and watch the events come in. Messages, typing and reactions from other members arrive the same way.</p>
+        </>
+      ),
+      extra: "events",
+      file: "events.js",
+      run: "Start listening",
+      code: () =>
+        `CometChat.addMessageListener(
+  "api-tour",
+  new CometChat.MessageListener({
+    onTextMessageReceived: (message) => console.log("new message", message),
+    onCustomMessageReceived: (message) => console.log("custom message", message),
+    onMessageEdited: (message) => console.log("edited", message), // poll votes
+    onMessageModerated: (message) => console.log("moderated", message.getModerationStatus()),
+    onTypingStarted: (typing) => console.log("typing", typing.getSender().getName()),
+    onMessageReactionAdded: (reaction) => console.log("reaction", reaction),
+  }),
+);
+
+await CometChat.sendMessage(
+  new CometChat.TextMessage(
+    "${guid}",
+    "Is anyone listening?",
+    CometChat.RECEIVER_TYPE.GROUP,
+  ),
+);`,
+      note: "Remove a listener with CometChat.removeMessageListener(\"api-tour\") when the screen that uses it goes away.",
+      exec: async () => {
+        const CC = sdk.current;
+        addTourListener(CC);
+        setListening(true);
+        const sent = await CC.sendMessage(new CC.TextMessage(guid, "Is anyone listening?", CC.RECEIVER_TYPE.GROUP));
+        rememberStatus(sent);
+        upsert(sent);
+        const res = { listener: EVENTS_LISTENER_ID, sent: { id: sent.getId(), text: sent.getText() } };
+        const status = sent.getModerationStatus && sent.getModerationStatus();
+        if (status) res.sent.moderationStatus = status;
+        return res;
+      },
+    },
+    {
+      id: "moderate",
+      nav: "Moderate",
+      docs: [
+        { label: "AI Moderation", href: "/sdk/javascript/ai-moderation" },
+        { label: "Flag a message", href: "/sdk/javascript/flag-message" },
+      ],
+      title: "Moderate messages",
+      body: (
+        <>
+          <p>AI Moderation checks every message as it is sent. The message comes back <code>pending</code> while your rules run, and <code>onMessageModerated</code> then reports <code>approved</code> or <code>disapproved</code>. A disapproved message is not delivered to the rest of the group; the preview shows it to you, the sender, as blocked.</p>
+          <p>Anything that gets through, users can flag with a reason you define in the dashboard, and flagged messages land in the moderation queue for review.</p>
+        </>
+      ),
+      file: "moderate.js",
+      run: "Moderate",
+      code: () =>
+        `// This app has a rule that blocks profanity.
+const sent = await CometChat.sendMessage(
+  new CometChat.TextMessage(
+    "${guid}",
+    "Damn it, the build broke again.",
+    CometChat.RECEIVER_TYPE.GROUP,
+  ),
+);
+sent.getModerationStatus(); // "pending", then onMessageModerated: "disapproved"
+
+// Users flag messages they received, with one of your reasons.
+const reasons = await CometChat.getFlagReasons();
+// await CometChat.flagMessage(receivedMessage.getId(), { reasonId: "spam", remark: "..." });`,
+      note: "You can only flag messages you received, and everything in this tour was sent by you, so the tour lists your app's flag reasons instead of flagging one.",
+      exec: async () => {
+        const CC = sdk.current;
+        const sent = await CC.sendMessage(new CC.TextMessage(guid, "Damn it, the build broke again.", CC.RECEIVER_TYPE.GROUP));
+        const first = rememberStatus(sent);
+        upsert(sent);
+        const id = String(sent.getId());
+        const final = first === "pending" ? await waitForModeration(id, 20000) : first;
+        let reasons = [];
+        try {
+          reasons = (await CC.getFlagReasons()).map((r) => r.id || (r.getId && r.getId()));
+        } catch (e) {
+          reasons = [`could not load: ${(e && (e.code || e.message)) || e}`];
+        }
+        const response = { sent: { id: sent.getId(), moderationStatus: first || "unmoderated" }, onMessageModerated: final && final !== first ? { moderationStatus: final } : null, flagReasons: reasons };
+        let note = null;
+        if (!first || first === "unmoderated") note = "AI Moderation is not turned on for this app, so the message went through unchecked.";
+        else if (final === "pending") note = "Moderation had not finished after 20 seconds; the preview updates when it does.";
+        else if (final === "approved") note = "Your moderation rules approved this message. Add a rule that blocks profanity to see it blocked.";
+        return { response, note };
+      },
+    },
+  ];
+
+  const total = steps.length;
+  const done = steps.filter((s) => results[s.id] && results[s.id].status === "done").length;
+  const isFinal = step >= total;
+  const current = steps[step];
+  const currentResult = current ? results[current.id] : null;
+  const canContinue = isFinal ? false : !!(currentResult && currentResult.status === "done");
+  const maxReachable = Math.min(done, total);
+
+  const runStep = async (s) => {
+    if (!configured || running.current[s.id]) return;
+    const prior = results[s.id];
+    if (prior && prior.status === "done") return;
+    running.current[s.id] = true;
+    setResults((r) => ({ ...r, [s.id]: { status: "running" } }));
+    if (s.id === "poll" || s.id === "events" || s.id === "moderate") setThreadOf(null);
+    const t0 = performance.now();
+    try {
+      const out = await s.exec();
+      const wrapped = out && Object.prototype.hasOwnProperty.call(out, "response") ? out : { response: out, note: null };
+      setResults((r) => ({ ...r, [s.id]: { status: "done", ms: Math.round(performance.now() - t0), response: wrapped.response, note: wrapped.note } }));
+    } catch (e) {
+      if (s.onError) s.onError(e);
+      const error = e && (e.code || e.message) ? { code: e.code, message: e.message || String(e) } : { message: String(e) };
+      setResults((r) => ({ ...r, [s.id]: { status: "error", ms: Math.round(performance.now() - t0), error } }));
+    } finally {
+      running.current[s.id] = false;
+    }
+  };
+
+  const vote = async (poll, key) => {
+    const CC = sdk.current;
+    if (!CC || !poll) return;
+    try {
+      await CC.callExtension("polls", "POST", "v2/vote", { vote: key, id: poll.id });
+    } catch (e) {
+      logEvent("vote failed", (e && (e.code || e.message)) || String(e));
+    }
+  };
+
+  const sendFromComposer = async () => {
+    const CC = sdk.current;
+    const text = draft.trim();
+    if (!CC || !group || !text) return;
+    setDraft("");
+    try {
+      CC.endTyping(new CC.TypingIndicator(guid, CC.RECEIVER_TYPE.GROUP));
+      const m = new CC.TextMessage(guid, text, CC.RECEIVER_TYPE.GROUP);
+      if (threadOf) m.setParentMessageId(threadOf);
+      const sent = await CC.sendMessage(m);
+      rememberStatus(sent);
+      upsert(sent);
+      if (threadOf) setMessages((all) => (all[threadOf] ? { ...all, [threadOf]: { ...all[threadOf], replyCount: all[threadOf].replyCount + 1 } } : all));
+    } catch (e) {
+      logEvent("send failed", (e && (e.code || e.message)) || String(e));
+    }
+  };
+
+  const onDraft = (v) => {
+    setDraft(v);
+    const CC = sdk.current;
+    if (!CC || !group) return;
+    try {
+      CC.startTyping(new CC.TypingIndicator(guid, CC.RECEIVER_TYPE.GROUP));
+      clearTimeout(typingTimer.current);
+      typingTimer.current = setTimeout(() => CC.endTyping(new CC.TypingIndicator(guid, CC.RECEIVER_TYPE.GROUP)), 3000);
+    } catch (e) {
+      /* typing is best effort */
+    }
+  };
+
+  const copy = (key, text) => {
+    if (!navigator.clipboard) return;
+    navigator.clipboard.writeText(text).then(() => {
+      setCopied(key);
+      setTimeout(() => setCopied(""), 1500);
+    });
+  };
+
+  // ── effects ──────────────────────────────────────────────────────────────────────────────────
+  useEffect(() => {
+    const fromHash = () => {
+      if (window.location.hash === "#start-tour") setOpen(true);
+    };
+    fromHash();
+    window.addEventListener("hashchange", fromHash);
+    return () => window.removeEventListener("hashchange", fromHash);
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    returnFocus.current = document.activeElement;
+    setTimeout(() => closeRef.current && closeRef.current.focus(), 0);
+    const onKey = (e) => {
+      if (e.key === "Escape") close();
+      if (e.key !== "Tab" || !overlayRef.current) return;
+      const items = [...overlayRef.current.querySelectorAll("a[href], button:not([disabled]), input, [tabindex]:not([tabindex='-1'])")].filter((el) => el.offsetParent !== null);
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = prev;
+      window.removeEventListener("keydown", onKey);
+      const back = returnFocus.current;
+      if (back && back.focus && document.contains(back)) back.focus();
+    };
+  }, [open]);
+
+  // Best effort: delete this visit's group when the page goes away, so demo groups don't pile up.
+  useEffect(() => {
+    const cleanup = (e) => {
+      if (e && e.persisted) return; // kept in the back/forward cache: the tour may come back
+      const CC = sdk.current;
+      const g = groupRef.current;
+      if (CC && g) {
+        groupRef.current = null;
+        Promise.resolve()
+          .then(() => CC.deleteGroup(g))
+          .catch(() => {});
+      }
+    };
+    window.addEventListener("pagehide", cleanup);
+    return () => {
+      window.removeEventListener("pagehide", cleanup);
+      const CC = sdk.current;
+      if (CC) {
+        CC.removeMessageListener(LISTENER_ID);
+        CC.removeMessageListener(EVENTS_LISTENER_ID);
+        CC.removeConnectionListener && CC.removeConnectionListener(LISTENER_ID);
+      }
+      cleanup();
+    };
+  }, []);
+
+  useEffect(() => {
+    const active = open && document.querySelector('.cct-steps [aria-current="step"]');
+    if (active && active.scrollIntoView) active.scrollIntoView({ block: "nearest", inline: "center" });
+  }, [step, open]);
+
+  useEffect(() => {
+    if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
+  }, [messages, threadOf, open, mobileTab]);
+
+  const close = () => {
+    setOpen(false);
+    if (window.location.hash === "#start-tour") history.replaceState(null, "", window.location.pathname + window.location.search);
+  };
+
+  // ── rendering helpers ────────────────────────────────────────────────────────────────────────
+  const highlight = (code) => {
+    const out = [];
+    const re = /(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*")|\b(const|await|new|async|return|true|false|null)\b|\.([A-Za-z_]\w*)(?=\()|\b(\d+)\b/g;
+    let last = 0;
+    let m;
+    let k = 0;
+    while ((m = re.exec(code))) {
+      if (m.index > last) out.push(code.slice(last, m.index));
+      if (m[1]) out.push(<span key={k++} className="cct-c">{m[1]}</span>);
+      else if (m[2]) out.push(<span key={k++} className="cct-s">{m[2]}</span>);
+      else if (m[3]) out.push(<span key={k++} className="cct-k">{m[3]}</span>);
+      else if (m[4]) out.push(".", <span key={k++} className="cct-f">{m[4]}</span>);
+      else if (m[5]) out.push(<span key={k++} className="cct-n">{m[5]}</span>);
+      last = re.lastIndex;
+    }
+    if (last < code.length) out.push(code.slice(last));
+    return out;
+  };
+
+  const initials = (name) => (name || "?").split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase();
+
+  const all = Object.values(messages).sort((a, b) => Number(a.id) - Number(b.id));
+  const mainList = all.filter((m) => !m.parentId);
+  const thread = threadOf ? all.filter((m) => m.parentId === threadOf) : [];
+  const threadParent = threadOf ? messages[threadOf] : null;
+
+  const bubble = (m, inThread) => {
+    const blocked = m.moderation === "disapproved";
+    return (
+      <div key={m.id} className={m.mine ? "cct-row cct-mine" : "cct-row"}>
+        {!m.mine && <div className="cct-avatar" aria-hidden="true">{initials(m.senderName)}</div>}
+        <div className="cct-bubble-wrap">
+          {m.poll ? (
+            <div className="cct-bubble cct-poll" aria-label={`Poll: ${m.poll.question}`}>
+              <div className="cct-poll-q">{m.poll.question}</div>
+              {m.poll.options.map((o) => {
+                const pct = m.poll.total ? Math.round((o.count / m.poll.total) * 100) : 0;
+                return (
+                  <button key={o.key} type="button" className="cct-poll-opt" onClick={() => vote(m.poll, o.key)} aria-label={`Vote ${o.text}`}>
+                    <span className="cct-poll-bar" style={{ width: pct + "%" }} />
+                    <span className="cct-poll-text">{o.text}</span>
+                    <span className="cct-poll-count">{o.count}</span>
+                  </button>
+                );
+              })}
+              <div className="cct-poll-total">{m.poll.total} {m.poll.total === 1 ? "vote" : "votes"}</div>
+            </div>
+          ) : (
+            <div className={blocked ? "cct-bubble cct-blocked" : "cct-bubble"}>
+              {m.linkPreview && !blocked && (
+                <a className="cct-lp" href={m.linkPreview.url} target="_blank" rel="noreferrer">
+                  {m.linkPreview.image && <img src={m.linkPreview.image} alt="" />}
+                  <span className="cct-lp-title">{m.linkPreview.title}</span>
+                  {m.linkPreview.description && <span className="cct-lp-desc">{m.linkPreview.description}</span>}
+                </a>
+              )}
+              <span>{m.text}</span>
+            </div>
+          )}
+          {blocked && <div className="cct-blocked-note">Blocked by moderation. Only you can see this message.</div>}
+          {m.moderation === "pending" && <div className="cct-meta">Waiting for moderation…</div>}
+          {m.reactions.length > 0 && (
+            <div className="cct-reactions">
+              {m.reactions.map((r) => (
+                <span key={r.reaction} className={r.mine ? "cct-chip cct-chip-mine" : "cct-chip"}>
+                  {r.reaction} {r.count}
+                </span>
+              ))}
+            </div>
+          )}
+          {!inThread && m.replyCount > 0 && (
+            <button type="button" className="cct-replies" onClick={() => setThreadOf(m.id)}>
+              {m.replyCount} {m.replyCount === 1 ? "reply" : "replies"}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const Preview = () => {
+    let body;
+    if (!configured) {
+      body = (
+        <div className="cct-empty">
+          <div className="cct-empty-icon">!</div>
+          <strong>Not configured yet</strong>
+          <span>The live tour needs a demo app before it can run. Check back soon.</span>
+        </div>
+      );
+    } else if (connection !== "connected" && !me) {
+      body = (
+        <div className="cct-empty">
+          <div className="cct-empty-icon">💬</div>
+          <strong>Not connected</strong>
+          <span>Run step 1 to connect.</span>
+        </div>
+      );
+    } else if (!group) {
+      body = (
+        <div className="cct-empty">
+          <div className="cct-empty-icon">✓</div>
+          <strong>Connected as {me ? me.name : "the demo user"}</strong>
+          <span>Create a group in step 2 and it opens here.</span>
+        </div>
+      );
+    } else {
+      const list = threadOf ? thread : mainList;
+      body = (
+        <div className="cct-chat">
+          <div className="cct-header">
+            {threadOf ? (
+              <>
+                <button type="button" className="cct-back" onClick={() => setThreadOf(null)} aria-label="Back to the group">‹</button>
+                <div>
+                  <div className="cct-title">Thread</div>
+                  <div className="cct-sub">{group.name} · {threadParent ? threadParent.replyCount : 0} {threadParent && threadParent.replyCount === 1 ? "reply" : "replies"}</div>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="cct-avatar cct-avatar-group" aria-hidden="true">{initials(group.name)}</div>
+                <div>
+                  <div className="cct-title">{group.name}</div>
+                  <div className="cct-sub">{group.description}</div>
+                </div>
+              </>
+            )}
+          </div>
+          <div className="cct-list" aria-live="polite" ref={listRef}>
+            {threadOf && threadParent && (
+              <div className="cct-thread-parent">
+                {bubble(threadParent, true)}
+              </div>
+            )}
+            {list.length === 0 && !threadOf && (
+              <div className="cct-empty cct-empty-inline">
+                <strong>No messages yet</strong>
+                <span>Send one from the tour, or type below.</span>
+              </div>
+            )}
+            {list.map((m) => bubble(m, !!threadOf))}
+          </div>
+          <form
+            className="cct-composer"
+            onSubmit={(e) => {
+              e.preventDefault();
+              sendFromComposer();
+            }}
+          >
+            <input value={draft} onChange={(e) => onDraft(e.target.value)} placeholder={threadOf ? "Reply in thread" : "Type a message"} aria-label="Message" />
+            <button type="submit" disabled={!draft.trim()} aria-label="Send">➤</button>
+          </form>
+        </div>
+      );
+    }
+    return (
+      <div className="cct-phone">
+        <div className="cct-status-bar">
+          <span>9:41</span>
+          <span className="cct-notch" />
+          <span>●●●</span>
+        </div>
+        <div className="cct-screen">{body}</div>
+      </div>
+    );
+  };
+
+  const statusLabel = !configured ? "Not configured" : connection === "connected" ? "Connected" : connection === "connecting" ? "Connecting" : "Offline";
+
+  const summary = [
+    ["CometChat.login()", "authenticated a user and opened the WebSocket"],
+    ["CometChat.createGroup()", "created a group and joined it"],
+    ["CometChat.sendMessage()", "sent a message with a link preview"],
+    ["CometChat.addReaction()", "reacted to it"],
+    ["setParentMessageId()", "replied in a thread"],
+    ["callExtension(\"polls\")", "ran a poll"],
+    ["CometChat.addMessageListener()", "listened to real-time events"],
+    ["getModerationStatus()", "watched AI Moderation block a message"],
+  ];
+  const platforms = [
+    ["React", "/ui-kit/react/overview"],
+    ["React Native", "/ui-kit/react-native/overview"],
+    ["iOS", "/ui-kit/ios/overview"],
+    ["Android", "/ui-kit/android/overview"],
+    ["Flutter", "/ui-kit/flutter/overview"],
+    ["Angular", "/ui-kit/angular/overview"],
+  ];
+
+  const css = `
+.cct-launch{border:1px solid rgba(0,0,0,.08);border-radius:16px;padding:24px;background:#fff}
+html.dark .cct-launch{background:#0f1117;border-color:rgba(255,255,255,.1)}
+.cct-launch ol{list-style:none;margin:16px 0;padding:0;counter-reset:s}
+.cct-launch li{display:flex;align-items:center;gap:10px;padding:6px 0;color:#374151}
+html.dark .cct-launch li{color:#d1d5db}
+.cct-num{width:22px;height:22px;flex:none;border-radius:999px;border:1px solid #d1d5db;display:inline-flex;align-items:center;justify-content:center;font-size:11px;color:#6b7280}
+.cct-btn{display:inline-flex;align-items:center;gap:6px;border-radius:8px;padding:8px 14px;font-weight:500;font-size:14px;border:1px solid transparent;cursor:pointer;line-height:1.2;text-decoration:none!important}
+.cct-btn:disabled{opacity:.5;cursor:not-allowed}
+.cct-primary{background:#6852D6;color:#fff!important}
+.cct-primary:hover:not(:disabled){background:#5a44c8}
+.cct-ghost{background:transparent;border-color:#d1d5db;color:#374151!important}
+html.dark .cct-ghost{border-color:#4b5563;color:#e5e7eb!important}
+.cct-overlay{position:fixed;inset:0;z-index:2147483000;background:#f6f6f8;color:#111827;font-size:15px}
+html.dark .cct-overlay{background:#08090c;color:#e5e7eb}
+.cct-grid{display:grid;grid-template-columns:240px minmax(0,1fr) 400px;gap:12px;padding:12px;height:100%;box-sizing:border-box}
+.cct-panel{background:#fff;border:1px solid rgba(0,0,0,.07);border-radius:16px;min-height:0;display:flex;flex-direction:column}
+html.dark .cct-panel{background:#0f1117;border-color:rgba(255,255,255,.08)}
+.cct-side{padding:16px}
+.cct-eyebrow{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#6b7280;font-weight:600}
+.cct-progress{display:flex;justify-content:space-between;font-size:13px;color:#4b5563;margin:10px 0 6px}
+.cct-bar{height:3px;background:#eceef2;border-radius:3px;margin-bottom:12px;overflow:hidden}
+.cct-bar span{display:block;height:100%;background:#6852D6;transition:width .3s}
+.cct-steps{list-style:none;margin:0;padding:0;overflow:auto;flex:1}
+.cct-steps li,.cct-launch li{list-style:none;margin:0;padding-left:0}
+.cct-steps li::before,.cct-steps li::marker,.cct-launch li::before,.cct-launch li::marker{content:none!important;display:none!important}
+.cct-steps button{width:100%;display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;background:none;border:0;text-align:left;color:#6b7280;font-size:14px;cursor:pointer}
+.cct-steps button:disabled{cursor:default}
+.cct-steps button.cct-active{background:#f1effc;color:#111827}
+html.dark .cct-steps button.cct-active{background:rgba(104,82,214,.2);color:#fff}
+.cct-steps button.cct-done{color:#111827}
+html.dark .cct-steps button.cct-done{color:#e5e7eb}
+.cct-active .cct-num{border-color:#6852D6;color:#6852D6}
+.cct-done .cct-num{background:#6852D6;border-color:#6852D6;color:#fff}
+.cct-skill{margin-top:12px;border:1px solid rgba(0,0,0,.08);border-radius:10px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#4b5563;display:flex;gap:8px;align-items:flex-start;justify-content:space-between}
+html.dark .cct-skill{border-color:rgba(255,255,255,.1);color:#9ca3af}
+.cct-main{overflow:hidden}
+.cct-scroll{overflow:auto;padding:28px 32px;flex:1}
+.cct-chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.cct-chips a{font-size:12px;border:1px solid rgba(0,0,0,.1);border-radius:8px;padding:4px 10px;color:#374151;text-decoration:none}
+html.dark .cct-chips a{border-color:rgba(255,255,255,.15);color:#d1d5db}
+.cct-h{font-size:28px;font-weight:600;margin:0 0 14px;color:inherit}
+.cct-body{max-width:620px;line-height:1.6;color:#374151}
+html.dark .cct-body{color:#d1d5db}
+.cct-body p{margin:0 0 12px}
+.cct-body code,.cct-note code{font-size:.85em;background:rgba(0,0,0,.05);border:1px solid rgba(0,0,0,.06);border-radius:5px;padding:1px 5px}
+html.dark .cct-body code{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.1)}
+.cct-card{border:1px solid rgba(0,0,0,.08);border-radius:12px;overflow:hidden;margin-top:18px;background:#fff}
+html.dark .cct-card{border-color:rgba(255,255,255,.1);background:#0b0d12}
+.cct-card-h{display:flex;align-items:center;justify-content:space-between;padding:6px 8px 6px 14px;background:#f8f8fa;border-bottom:1px solid rgba(0,0,0,.06);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#4b5563}
+html.dark .cct-card-h{background:#11131a;border-color:rgba(255,255,255,.08);color:#9ca3af}
+.cct-card-h div{display:flex;gap:6px;align-items:center}
+.cct-icon{background:none;border:0;cursor:pointer;color:#6b7280;padding:6px;border-radius:6px;font-size:12px}
+.cct-icon:hover{background:rgba(0,0,0,.05)}
+.cct-pre{margin:0;padding:16px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.7;overflow:auto;white-space:pre;color:#1f2937;background:transparent;border:0;border-radius:0}
+html.dark .cct-pre{color:#e5e7eb}
+.cct-c{color:#6b7280;font-style:italic}.cct-s{color:#0b6e4f}.cct-k{color:#b4235a}.cct-f{color:#6852D6}.cct-n{color:#b45309}
+html.dark .cct-s{color:#6ee7b7}html.dark .cct-k{color:#f472b6}html.dark .cct-f{color:#a5b4fc}html.dark .cct-n{color:#fbbf24}
+.cct-foot{display:flex;align-items:center;gap:8px;padding:10px 14px;border-top:1px solid rgba(0,0,0,.06);font-size:13px;color:#4b5563}
+html.dark .cct-foot{border-color:rgba(255,255,255,.08);color:#9ca3af}
+.cct-dot{width:8px;height:8px;border-radius:999px;background:#16a34a;display:inline-block}
+.cct-dot-off{background:#9ca3af}
+.cct-dot-err{background:#dc2626}
+.cct-resp-h{display:flex;justify-content:space-between;padding:8px 14px;font-size:12px;color:#6b7280;border-top:1px solid rgba(0,0,0,.06);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.cct-err{color:#b91c1c}
+html.dark .cct-err{color:#fca5a5}
+.cct-note{margin-top:16px;border-left:3px solid #6852D6;background:#f6f4fe;padding:10px 14px;border-radius:0 10px 10px 0;font-size:14px;line-height:1.55;color:#374151}
+html.dark .cct-note{background:rgba(104,82,214,.12);color:#d1d5db}
+.cct-note b{display:block;font-size:11px;letter-spacing:.12em;color:#6852D6;margin-bottom:2px}
+.cct-warn{border-left-color:#d97706;background:#fffbeb}
+html.dark .cct-warn{background:rgba(217,119,6,.12)}
+.cct-warn b{color:#b45309}
+.cct-nav{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-top:1px solid rgba(0,0,0,.06)}
+html.dark .cct-nav{border-color:rgba(255,255,255,.08)}
+.cct-picker{display:flex;gap:8px;margin:6px 0 2px}
+.cct-picker button{font-size:20px;width:44px;height:40px;border-radius:10px;border:1px solid rgba(0,0,0,.1);background:#fff;cursor:pointer}
+html.dark .cct-picker button{background:#11131a;border-color:rgba(255,255,255,.12)}
+.cct-picker button[aria-pressed=true]{border-color:#6852D6;box-shadow:0 0 0 2px rgba(104,82,214,.25)}
+.cct-log{max-height:220px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+.cct-log div{display:flex;gap:10px;padding:6px 14px;border-top:1px solid rgba(0,0,0,.05)}
+.cct-log em{color:#6852D6;font-style:normal;white-space:nowrap}
+.cct-log span{color:#6b7280}
+.cct-preview{padding:16px;align-items:center}
+.cct-preview-h{display:flex;justify-content:space-between;align-items:center;width:100%;margin-bottom:14px}
+.cct-pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;border:1px solid rgba(0,0,0,.08);border-radius:999px;padding:3px 10px;color:#4b5563}
+html.dark .cct-pill{border-color:rgba(255,255,255,.12);color:#d1d5db}
+.cct-phone{width:100%;max-width:340px;flex:1;min-height:0;max-height:680px;border:10px solid #e7e7ec;border-radius:44px;background:#fff;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 10px 30px rgba(0,0,0,.08)}
+html.dark .cct-phone{border-color:#23252d;background:#0b0d12}
+.cct-status-bar{display:flex;justify-content:space-between;align-items:center;padding:10px 22px 6px;font-size:12px;font-weight:600}
+.cct-notch{width:84px;height:22px;background:#111;border-radius:999px}
+.cct-screen{flex:1;min-height:0;display:flex;flex-direction:column}
+.cct-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center;padding:24px;font-size:14px;color:#6b7280}
+.cct-empty strong{color:#111827;font-size:15px}
+html.dark .cct-empty strong{color:#f3f4f6}
+.cct-empty-icon{width:44px;height:44px;border-radius:12px;background:#f1effc;color:#6852D6;display:flex;align-items:center;justify-content:center;font-weight:700;margin-bottom:6px}
+.cct-empty-inline{flex:none;padding:40px 12px}
+.cct-chat{flex:1;min-height:0;display:flex;flex-direction:column}
+.cct-header{display:flex;align-items:center;gap:10px;padding:8px 14px 10px;border-bottom:1px solid rgba(0,0,0,.06)}
+html.dark .cct-header{border-color:rgba(255,255,255,.08)}
+.cct-title{font-weight:600;font-size:14px}
+.cct-sub{font-size:12px;color:#6b7280}
+.cct-back{background:none;border:0;font-size:24px;line-height:1;cursor:pointer;color:inherit;padding:0 4px}
+.cct-list{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px}
+.cct-thread-parent{padding-bottom:10px;border-bottom:1px dashed rgba(0,0,0,.12)}
+.cct-row{display:flex;gap:8px;align-items:flex-end}
+.cct-mine{flex-direction:row-reverse}
+.cct-avatar{width:28px;height:28px;flex:none;border-radius:999px;background:#e9e6fb;color:#6852D6;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center}
+.cct-avatar-group{width:34px;height:34px;font-size:12px}
+.cct-bubble-wrap{max-width:80%;display:flex;flex-direction:column;gap:4px}
+.cct-mine .cct-bubble-wrap{align-items:flex-end}
+.cct-bubble{background:#f1f1f4;border-radius:16px;padding:8px 12px;font-size:14px;line-height:1.45;word-break:break-word;color:#111827}
+.cct-mine .cct-bubble{background:#6852D6;color:#fff}
+html.dark .cct-bubble{background:#1c1f28;color:#e5e7eb}
+html.dark .cct-mine .cct-bubble{background:#6852D6;color:#fff}
+.cct-blocked,.cct-mine .cct-blocked,html.dark .cct-mine .cct-blocked{background:#fef2f2;color:#991b1b;border:1px dashed #f87171}
+.cct-blocked-note{font-size:11px;color:#b91c1c}
+.cct-meta{font-size:11px;color:#6b7280}
+.cct-lp{display:flex;flex-direction:column;gap:2px;background:rgba(255,255,255,.95);color:#111827!important;border-radius:10px;overflow:hidden;margin-bottom:6px;text-decoration:none!important;border:0}
+.cct-lp img{width:100%;height:110px;object-fit:cover;display:block}
+.cct-lp-title{font-weight:600;font-size:13px;padding:6px 10px 0}
+.cct-lp-desc{font-size:12px;color:#4b5563;padding:0 10px 8px}
+.cct-reactions{display:flex;gap:4px;flex-wrap:wrap}
+.cct-chip{font-size:12px;border:1px solid rgba(0,0,0,.1);border-radius:999px;padding:1px 8px;background:#fff;color:#111827}
+.cct-chip-mine{border-color:#6852D6;background:#f1effc}
+.cct-replies{background:none;border:0;padding:0;color:#6852D6;font-size:12px;font-weight:600;cursor:pointer}
+.cct-poll{min-width:210px}
+.cct-mine .cct-poll{background:#f1effc;color:#111827}
+html.dark .cct-mine .cct-poll{background:#1c1f28;color:#e5e7eb}
+.cct-poll-q{font-weight:600;margin-bottom:8px}
+.cct-poll-opt{position:relative;display:flex;justify-content:space-between;width:100%;border:1px solid rgba(104,82,214,.35);border-radius:8px;padding:6px 10px;margin-bottom:6px;background:#fff;cursor:pointer;overflow:hidden;font-size:13px;color:#111827}
+html.dark .cct-poll-opt{background:#11131a;color:#e5e7eb}
+.cct-poll-bar{position:absolute;left:0;top:0;bottom:0;background:rgba(104,82,214,.18);transition:width .3s}
+.cct-poll-text,.cct-poll-count{position:relative}
+.cct-poll-total{font-size:11px;color:#6b7280}
+.cct-composer{display:flex;gap:8px;padding:10px;border-top:1px solid rgba(0,0,0,.06)}
+html.dark .cct-composer{border-color:rgba(255,255,255,.08)}
+.cct-composer input{flex:1;border:1px solid rgba(0,0,0,.12);border-radius:999px;padding:8px 14px;font-size:14px;background:transparent;color:inherit;outline:none}
+.cct-composer input:focus{border-color:#6852D6}
+html.dark .cct-composer input{border-color:rgba(255,255,255,.18)}
+html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
+.cct-composer button{width:36px;height:36px;border-radius:999px;border:0;background:#6852D6;color:#fff;cursor:pointer}
+.cct-composer button:disabled{opacity:.4;cursor:default}
+.cct-caption{font-size:12px;color:#6b7280;margin-top:12px;text-align:center}
+.cct-final-list{display:grid;grid-template-columns:auto 1fr;gap:8px 16px;margin:18px 0;font-size:14px}
+.cct-final-list code{font-size:13px;color:#6852D6;background:none;border:0;padding:0}
+.cct-plats{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.cct-tabs{display:none}
+.cct-close{background:none;border:0;cursor:pointer;font-size:18px;color:#6b7280;padding:4px 8px;border-radius:6px}
+.cct-close:hover{background:rgba(0,0,0,.05)}
+.cct-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+.cct-overlay :focus-visible{outline:2px solid #6852D6;outline-offset:2px}
+@media (max-width:1100px){
+  .cct-grid{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr);overflow:auto}
+  .cct-side .cct-steps{display:flex;overflow-x:auto;gap:4px}
+  .cct-side .cct-steps button{white-space:nowrap}
+  .cct-skill{display:none}
+  .cct-tabs{display:flex;gap:6px;background:#eceef2;border-radius:10px;padding:4px}
+  html.dark .cct-tabs{background:#1c1f28}
+  .cct-tabs button{flex:1;border:0;border-radius:8px;padding:6px;background:none;cursor:pointer;color:inherit;font-size:14px}
+  .cct-tabs button[aria-pressed=true]{background:#fff;color:#111827}
+  .cct-hide-mobile{display:none!important}
+  .cct-scroll{padding:20px}
+  .cct-phone{min-height:520px}
+}
+`;
+
+  // ── launcher (on the page) ───────────────────────────────────────────────────────────────────
+  const launcher = (
+    <div className="cct-launch">
+      <div className="cct-eyebrow">Chat API tour</div>
+      <div style={{ fontSize: 14, color: "#6b7280", marginTop: 4 }}>{total} steps, each a live call to the CometChat API</div>
+      <ol>
+        {steps.map((s, i) => (
+          <li key={s.id}>
+            <span className="cct-num">{i + 1}</span>
+            {s.nav}
+          </li>
+        ))}
+      </ol>
+      <button type="button" className="cct-btn cct-primary" onClick={() => setOpen(true)}>
+        Start the tour →
+      </button>
+    </div>
+  );
+
+  if (!open) {
+    return (
+      <div id="tour">
+        <style>{css}</style>
+        {launcher}
+      </div>
+    );
+  }
+
+  const res = currentResult;
+  const goto = (i) => {
+    setStep(i);
+    setMobileTab("code");
+  };
+
+  return (
+    <div id="tour">
+      <style>{css}</style>
+      {launcher}
+      <div className="cct-overlay" role="dialog" aria-modal="true" aria-label="Chat API tour" ref={overlayRef}>
+        <div className="cct-grid">
+          {/* Steps */}
+          <aside className="cct-panel cct-side">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span className="cct-eyebrow">Chat API tour</span>
+              <button type="button" className="cct-close" onClick={close} aria-label="Close the tour" ref={closeRef}>✕</button>
+            </div>
+            <div className="cct-progress">
+              <span>Progress</span>
+              <span>
+                {done} of {total}
+              </span>
+            </div>
+            <div className="cct-bar">
+              <span style={{ width: (done / total) * 100 + "%" }} />
+            </div>
+            <ul className="cct-steps">
+              {steps.map((s, i) => {
+                const isDone = results[s.id] && results[s.id].status === "done";
+                const cls = i === step ? "cct-active" : isDone ? "cct-done" : "";
+                return (
+                  <li key={s.id}>
+                    <button type="button" className={cls} disabled={i > maxReachable} onClick={() => goto(i)} aria-current={i === step ? "step" : undefined}>
+                      <span className="cct-num">{isDone ? "✓" : i + 1}</span>
+                      {s.nav}
+                    </button>
+                  </li>
+                );
+              })}
+              <li>
+                <button type="button" className={isFinal ? "cct-active" : ""} disabled={done < total} onClick={() => goto(total)}>
+                  <span className="cct-num">→</span>
+                  Next steps
+                </button>
+              </li>
+            </ul>
+            <div className="cct-skill">
+              <span>
+                &gt;_ Add chat to my app:
+                <br />
+                cometchat.com/skill.md
+              </span>
+              <button type="button" className="cct-icon" onClick={() => copy("skill", "Add chat to my app: cometchat.com/skill.md")} aria-label="Copy prompt">
+                {copied === "skill" ? "Copied" : "Copy"}
+              </button>
+            </div>
+          </aside>
+
+          <div className="cct-tabs" role="group" aria-label="Show">
+            <button type="button" aria-pressed={mobileTab === "code"} onClick={() => setMobileTab("code")}>
+              Code
+            </button>
+            <button type="button" aria-pressed={mobileTab === "preview"} onClick={() => setMobileTab("preview")}>
+              Preview
+            </button>
+          </div>
+
+          {/* Step content */}
+          <main className={mobileTab === "code" ? "cct-panel cct-main" : "cct-panel cct-main cct-hide-mobile"}>
+            <div className="cct-scroll">
+              {isFinal ? (
+                <div>
+                  <h2 className="cct-h">You built the core of a chat app</h2>
+                  <div className="cct-body">
+                    <p>Users, groups, messages, reactions, threads, polls, real-time events and moderation: every CometChat app is built from these calls. The UI Kits wrap them in ready-made components, so you can ship the full experience without writing the plumbing yourself.</p>
+                  </div>
+                  <div className="cct-final-list">
+                    {summary.flatMap(([c, d]) => [<code key={c + "-c"}>{c}</code>, <span key={c + "-d"}>{d}</span>])}
+                  </div>
+                  <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                    <a className="cct-btn cct-primary" href="https://app.cometchat.com/signup" target="_blank" rel="noreferrer">
+                      Get started free
+                    </a>
+                    <a className="cct-btn cct-ghost" href="https://www.cometchat.com/contact-sales" target="_blank" rel="noreferrer">
+                      Talk to an expert
+                    </a>
+                  </div>
+                  <div className="cct-eyebrow" style={{ marginTop: 28 }}>
+                    Build the UI with a UI Kit
+                  </div>
+                  <div className="cct-plats">
+                    {platforms.map(([name, href]) => (
+                      <a key={name} className="cct-btn cct-ghost" href={href}>
+                        {name}
+                      </a>
+                    ))}
+                  </div>
+                  <div className="cct-eyebrow" style={{ marginTop: 22 }}>
+                    Or go deeper with the SDK
+                  </div>
+                  <div className="cct-plats">
+                    <a className="cct-btn cct-ghost" href="/sdk/javascript/overview">
+                      JavaScript SDK docs
+                    </a>
+                  </div>
+                </div>
+              ) : (
+                <div>
+                  <div className="cct-chips">
+                    {current.docs.map((d) => (
+                      <a key={d.href} href={d.href} target="_blank" rel="noreferrer">
+                        ▤ {d.label}
+                      </a>
+                    ))}
+                  </div>
+                  <h2 className="cct-h">{current.title}</h2>
+                  <div className="cct-body">{current.body}</div>
+
+                  {current.extra === "reaction" && (
+                    <div>
+                      <div className="cct-eyebrow" style={{ marginTop: 6 }}>
+                        Reaction
+                      </div>
+                      <div className="cct-picker" role="group" aria-label="Reaction">
+                        {REACTIONS.map((r) => (
+                          <button key={r} type="button" aria-pressed={reaction === r} onClick={() => setReaction(r)} disabled={!!(res && res.status === "done")}>
+                            {r}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="cct-card">
+                    <div className="cct-card-h">
+                      <span>{current.file}</span>
+                      <div>
+                        <button type="button" className="cct-icon" onClick={() => copy(current.id, current.code())} aria-label="Copy code">
+                          {copied === current.id ? "Copied" : "Copy"}
+                        </button>
+                        <button
+                          type="button"
+                          className="cct-btn cct-primary"
+                          onClick={() => runStep(current)}
+                          disabled={!configured || (res && (res.status === "running" || res.status === "done"))}
+                        >
+                          {res && res.status === "running" ? "Running…" : res && res.status === "done" ? "✓ Done" : "▶ " + current.run}
+                        </button>
+                      </div>
+                    </div>
+                    <pre className="cct-pre">
+                      <code>{highlight(current.code())}</code>
+                    </pre>
+                    <div className="cct-foot">
+                      <span className={configured ? "cct-dot" : "cct-dot cct-dot-off"} />
+                      {configured ? "Runs against the live CometChat API" : "Not configured: add the demo app credentials to run it"}
+                    </div>
+                    {res && res.status === "done" && (
+                      <>
+                        <div className="cct-resp-h">
+                          <span>Response</span>
+                          <span>{res.ms} ms</span>
+                        </div>
+                        <pre className="cct-pre" style={{ paddingTop: 4 }}>
+                          <code>{highlight(JSON.stringify(res.response, null, 2))}</code>
+                        </pre>
+                      </>
+                    )}
+                    {res && res.status === "error" && (
+                      <>
+                        <div className="cct-resp-h">
+                          <span className="cct-err">Error</span>
+                          <span>{res.ms} ms</span>
+                        </div>
+                        <pre className="cct-pre cct-err" style={{ paddingTop: 4 }}>
+                          <code>{JSON.stringify(res.error, null, 2)}</code>
+                        </pre>
+                      </>
+                    )}
+                  </div>
+
+                  {current.extra === "events" && (
+                    <div className="cct-card">
+                      <div className="cct-card-h">
+                        <span>Event log</span>
+                        <span>
+                          {events.length} {events.length === 1 ? "event" : "events"}
+                        </span>
+                      </div>
+                      <div className="cct-log" aria-live="polite">
+                        {events.length === 0 ? (
+                          <div>
+                            <span>{listening ? "Listening. Vote in the poll in the preview." : "Start listening to see events arrive here."}</span>
+                          </div>
+                        ) : (
+                          events.map((e) => (
+                            <div key={e.key}>
+                              <span>{e.at}</span>
+                              <em>{e.name}</em>
+                              <span>{e.detail}</span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {res && res.status === "done" && res.note && (
+                    <div className="cct-note cct-warn">
+                      <b>HEADS UP</b>
+                      {res.note}
+                    </div>
+                  )}
+                  {current.note && (
+                    <div className="cct-note">
+                      <b>NOTE</b>
+                      {current.note}
+                    </div>
+                  )}
+                  {!configured && step === 0 && (
+                    <div className="cct-note cct-warn">
+                      <b>NOT CONFIGURED</b>
+                      The tour needs a demo app ID, region and user auth token before it can run.
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+            <div className="cct-nav">
+              <button type="button" className="cct-btn cct-ghost" onClick={() => goto(Math.max(0, step - 1))} disabled={step === 0}>
+                ← Back
+              </button>
+              {!isFinal && (
+                <button type="button" className="cct-btn cct-ghost" onClick={() => goto(step + 1)} disabled={!canContinue}>
+                  Continue →
+                </button>
+              )}
+            </div>
+          </main>
+
+          {/* Live preview */}
+          <section className={mobileTab === "preview" ? "cct-panel cct-preview" : "cct-panel cct-preview cct-hide-mobile"} aria-label="Live preview">
+            <div className="cct-preview-h">
+              <span className="cct-eyebrow">Live preview</span>
+              <span className="cct-pill">
+                <span className={connection === "connected" ? "cct-dot" : "cct-dot cct-dot-off"} />
+                {statusLabel}
+              </span>
+            </div>
+            {Preview()}
+            <div className="cct-caption">Rendered from live CometChat JavaScript SDK data</div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+};
