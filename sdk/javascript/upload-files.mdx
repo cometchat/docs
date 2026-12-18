@@ -1,6 +1,6 @@
 ---
-title: "Upload Files & Send Attachments"
-sidebarTitle: "Upload Files"
+title: "Upload files & send attachments"
+sidebarTitle: "Upload files"
 description: "Upload files directly to storage with per-file progress, remove, and retry through an UploadFileRequest — then send them as one or more media messages with multiple attachments."
 ---
 
@@ -16,7 +16,7 @@ description: "Upload files directly to storage with per-file progress, remove, a
 | Listeners registered | `UploadFileListener` (per-call, or global via `request.addUploadListener(listener)` / `request.removeUploadListener()`) — callbacks: `onFileProgress(fileId, loaded, total, percent)`, `onFileUploaded(fileId, attachment)`, `onFileError(fileId, error)` (rejected, not retryable), `onFileFailure(fileId, error)` (failed, retryable), `onComplete(result)`. Not registered globally with a string id — it lives for the upload batch |
 | Prerequisites | SDK initialized via [`CometChat.init()`](/sdk/javascript/setup-sdk) and a logged-in user via [`CometChat.login()`](/sdk/javascript/authentication-overview); the request `receiverId` / `receiverType` must match the `MediaMessage` you eventually send |
 | Constraints | `fileId` is caller-supplied and required (dedup: a repeated `fileId` is silently skipped). Per-file size limit `file.size.max` (default 100 MB) is enforced at upload → `ERR_FILE_SIZE_EXCEEDED` via `onFileError`; attachments-per-message limit `file.count.max` (default 10) is enforced by `sendMediaMessage()` → `ERR_FILE_COUNT_EXCEEDED`. Send from an explicit button, **not** from `onComplete` (which fires on every batch drain). Call `clearAll()` after a successful send |
-| Related | [Send a Message](/sdk/javascript/send-message) · [Receive a Message](/sdk/javascript/receive-message) · [Threaded Messages](/sdk/javascript/threaded-messages) · [Error Codes](/sdk/javascript/error-codes) |
+| Related | [Send a message](/sdk/javascript/send-message) · [Receive a message](/sdk/javascript/receive-message) · [Threaded messages](/sdk/javascript/threaded-messages) · [Error codes](/sdk/javascript/error-codes) |
 | Full reference | [`Attachment`](/sdk/reference/auxiliary#attachment) · [`MediaMessage`](/sdk/reference/messages#mediamessage) · [`CometChatException`](/sdk/reference/auxiliary#cometchatexception) |
 
 </Accordion>
@@ -346,6 +346,8 @@ All active upload batches are also cleared automatically on [`CometChat.logout()
 
 Drive the send from an **explicit user action** (a "Send" button) — read the uploaded `Attachment`s from the request, build one or more `MediaMessage`s, and send. Splitting the batch into **one `MediaMessage` per media type** (via `getAttachmentsByType()`) keeps each message's type aligned with its content, so images arrive as image messages, files as file messages, and so on.
 
+Keep one `sending` flag per composer and disable its add/remove controls while sending. Capture attachments and their current file IDs before the first send. After each group's send resolves, remove only those files from the request. If a later group fails, the next explicit Send processes the remaining groups. The `finally` block releases the send guard on success or failure.
+
 <Warning>
 **Send from a button, not from `onComplete`.** `onComplete` fires **every time the batch drains** — including after a retry re-drains it. Sending there would ship whatever happened to be uploaded on that drain and (with `clearAll()`) discard the files the user was about to retry. Gate an explicit "Send" action on the batch being fully settled instead: at least one file, and every staged file uploaded (nothing pending, failed, or rejected).
 </Warning>
@@ -357,6 +359,7 @@ const receiverID = "UID";
 const receiverType = CometChat.RECEIVER_TYPE.USER;
 
 const request = CometChat.createUploadFileRequest(receiverID, receiverType).setConcurrency(3);
+let sending = false;
 
 // Track per-file outcomes to drive your composer UI — but never send from here.
 const listener = new CometChat.UploadFileListener({
@@ -373,18 +376,26 @@ request.uploadAttachments(items, listener);
 // pending, failed, or rejected. Have the user retry or remove the rest first.
 function canSend(): boolean {
   const total = request.getAttachmentCount();
-  return total > 0 && request.getAttachments().length === total;
+  return !sending && total > 0 && request.getAttachments().length === total;
 }
 
 // Wire this to the "Send" button's click handler.
 async function send(): Promise<void> {
   if (!canSend()) return;
+  sending = true;
   try {
-    // One MediaMessage per media type, so each sends with the matching message type.
-    for (const type of ["image", "video", "audio", "file"] as const) {
+    // Snapshot the current files, including additions or replacements made before Send.
+    const staged = request.getItems();
+    const groups = (["image", "video", "audio", "file"] as const).map((type) => {
       const attachments = request.getAttachmentsByType(type);
-      if (attachments.length === 0) continue;
+      const fileIds = staged
+        .filter((item) => item.attachment !== undefined && attachments.includes(item.attachment))
+        .map((item) => item.fileId);
+      return { type, attachments, fileIds };
+    }).filter((group) => group.attachments.length > 0);
 
+    // One MediaMessage per media type, so each sends with the matching message type.
+    for (const { type, attachments, fileIds } of groups) {
       const mediaMessage = new CometChat.MediaMessage(
         receiverID,
         "",     // no raw file — attachments already carry hosted URLs
@@ -393,10 +404,13 @@ async function send(): Promise<void> {
       );
       mediaMessage.setAttachments(attachments);
       await CometChat.sendMediaMessage(mediaMessage);
+      for (const fileId of fileIds) request.removeAttachment(fileId);
     }
-    request.clearAll(); // release the batch only after a successful send
+    if (request.getAttachmentCount() === 0) request.clearAll();
   } catch (error) {
     console.log("Media message sending failed with error", error);
+  } finally {
+    sending = false;
   }
 }
 ```
@@ -408,6 +422,7 @@ const receiverID = "UID";
 const receiverType = CometChat.RECEIVER_TYPE.USER;
 
 const request = CometChat.createUploadFileRequest(receiverID, receiverType).setConcurrency(3);
+let sending = false;
 
 // Track per-file outcomes to drive your composer UI — but never send from here.
 const listener = new CometChat.UploadFileListener({
@@ -424,18 +439,26 @@ request.uploadAttachments(items, listener);
 // pending, failed, or rejected. Have the user retry or remove the rest first.
 function canSend() {
   const total = request.getAttachmentCount();
-  return total > 0 && request.getAttachments().length === total;
+  return !sending && total > 0 && request.getAttachments().length === total;
 }
 
 // Wire this to the "Send" button's click handler.
 async function send() {
   if (!canSend()) return;
+  sending = true;
   try {
-    // One MediaMessage per media type, so each sends with the matching message type.
-    for (const type of ["image", "video", "audio", "file"]) {
+    // Snapshot the current files, including additions or replacements made before Send.
+    const staged = request.getItems();
+    const groups = ["image", "video", "audio", "file"].map((type) => {
       const attachments = request.getAttachmentsByType(type);
-      if (attachments.length === 0) continue;
+      const fileIds = staged
+        .filter((item) => item.attachment !== undefined && attachments.includes(item.attachment))
+        .map((item) => item.fileId);
+      return { type, attachments, fileIds };
+    }).filter((group) => group.attachments.length > 0);
 
+    // One MediaMessage per media type, so each sends with the matching message type.
+    for (const { type, attachments, fileIds } of groups) {
       const mediaMessage = new CometChat.MediaMessage(
         receiverID,
         "",     // no raw file — attachments already carry hosted URLs
@@ -444,10 +467,13 @@ async function send() {
       );
       mediaMessage.setAttachments(attachments);
       await CometChat.sendMediaMessage(mediaMessage);
+      for (const fileId of fileIds) request.removeAttachment(fileId);
     }
-    request.clearAll(); // release the batch only after a successful send
+    if (request.getAttachmentCount() === 0) request.clearAll();
   } catch (error) {
     console.log("Media message sending failed with error", error);
+  } finally {
+    sending = false;
   }
 }
 ```
@@ -496,7 +522,7 @@ The SDK handles a few transport edge cases for you:
 - **Stalled uploads** — if a file makes no progress for 30 seconds, its upload is aborted and reported through `onFileFailure` with `ERR_UPLOAD_STALLED`. Retry it with `retryAttachment()`.
 - **Expired upload URLs** — the pre-signed upload URL for each file is valid for 15 minutes. `retryAttachment()` automatically requests a fresh URL if the original has expired, so retries keep working even after a long delay. If that fresh request is permanently denied (e.g. permissions changed), the file moves to **rejected** (`onFileError`) rather than looping as a failure.
 - **Storage errors** — if storage rejects the upload, the failure surfaces through `onFileFailure` with `ERR_S3_UPLOAD_FAILED` and, where available, the storage's own message.
-- **Restarts** — with offline support enabled, an upload batch and its files are saved on the device. An in-progress batch survives a page reload or app restart, but it never resumes on its own: fetch it with `CometChat.getExistingUploadFileRequest` and retry each failed file. A media message you send with a `MessageSentListener` while offline is queued and sent on reconnect; `onError` there can mean "queued", not "failed". See [Send While Offline](/sdk/javascript/offline-send).
+- **Restarts** — with offline support enabled, an upload batch and its files are saved on the device. An in-progress batch survives a page reload or app restart, but it never resumes on its own: fetch it with `CometChat.getExistingUploadFileRequest` and retry each failed file. A media message you send with a `MessageSentListener` while offline is queued and sent on reconnect; `onError` there can mean "queued", not "failed". See [Send while offline](/sdk/javascript/offline-send).
 
 ## Error handling
 
@@ -514,19 +540,19 @@ Every error delivered to `onFileError` / `onFileFailure` (and rejections from `s
 | `ERR_UPLOAD_STALLED`       | `onFileFailure`           | Yes       | No progress for 30s; the upload was aborted.                      |
 
 <Note>
-`ERR_PERMISSION_DENIED` and `ERR_BAD_REQUEST` are returned by the server's presign check, so their exact code and message come from your backend. See the full list on the [Error Codes](/sdk/javascript/error-codes#media-upload-errors) page.
+`ERR_PERMISSION_DENIED` and `ERR_BAD_REQUEST` are returned by the server's presign check, so their exact code and message come from your backend. See the full list on the [Error codes](/sdk/javascript/error-codes#media-upload-errors) page.
 </Note>
 
 ## Next Steps
 
 <CardGroup cols={2}>
-  <Card title="Send A Message" icon="paper-plane" href="/sdk/javascript/send-message">
+  <Card title="Send a message" icon="paper-plane" href="/sdk/javascript/send-message">
     Send text, media, and custom messages
   </Card>
   <Card title="Multiple Attachments" icon="paperclip" href="/sdk/javascript/send-message#multiple-attachments-in-a-media-message">
     Send several attachments in one media message
   </Card>
-  <Card title="Error Codes" icon="triangle-exclamation" href="/sdk/javascript/error-codes#media-upload-errors">
+  <Card title="Error codes" icon="triangle-exclamation" href="/sdk/javascript/error-codes#media-upload-errors">
     Media upload error reference
   </Card>
   <Card title="Receive Messages" icon="inbox" href="/sdk/javascript/receive-message">
