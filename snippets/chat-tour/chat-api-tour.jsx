@@ -235,7 +235,7 @@ export const ChatApiTour = () => {
   // never share a user, its groups or its messages. The server removes tour users after a day.
   const getSession = async (renew) => {
     const saved = readJson(SESSION_KEY, null);
-    if (!renew && saved && saved.uid && saved.authToken && saved.expiresAt - Date.now() > 10 * 60 * 1000) return saved;
+    if (!renew && saved && saved.uid && saved.authToken && saved.expiresAt - Date.now() > 10 * 60 * 1000) return { ...saved, fromCache: true };
     writeJson(SESSION_KEY, null);
     const res = await fetch(cfg.sessionUrl, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
     if (!res.ok) {
@@ -263,11 +263,14 @@ export const ChatApiTour = () => {
       attachListeners(CC);
       // Start from a fresh session: a session restored from an earlier visit can miss events.
       if (await CC.getLoggedinUser()) await CC.logout();
-      const cached = !!readJson(SESSION_KEY, null);
+      let cached = false;
       let user;
       try {
-        user = await CC.login((await getSession(false)).authToken);
+        const session = await getSession(false);
+        cached = !!session.fromCache;
+        user = await CC.login(session.authToken);
       } catch (e) {
+        // Only a saved session gets a second try: a user minted just now is not replaced.
         if (!cached || (e && /^TOUR_/.test(e.code || ""))) throw e;
         // The saved demo user was removed by the server's cleanup or its token is no longer valid:
         // this browser starts over with a new demo user.
