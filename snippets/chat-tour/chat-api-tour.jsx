@@ -695,6 +695,7 @@ const reasons = await CometChat.getFlagReasons();
       const m = new CC.TextMessage(guid, text, CC.RECEIVER_TYPE.GROUP);
       if (threadOf) m.setParentMessageId(threadOf);
       const sent = await CC.sendMessage(m);
+      if (guidRef.current !== guid) return; // the tour was restarted while this was sending
       rememberStatus(sent);
       upsert(sent);
       if (threadOf) setMessages((all) => (all[threadOf] ? { ...all, [threadOf]: { ...all[threadOf], replyCount: all[threadOf].replyCount + 1 } } : all));
@@ -805,9 +806,11 @@ const reasons = await CometChat.getFlagReasons();
   const restart = () => {
     const CC = sdk.current;
     const old = groupRef.current;
+    clearTimeout(typingTimer.current);
     if (CC) {
       CC.removeMessageListener(LISTENER_ID);
       CC.removeMessageListener(EVENTS_LISTENER_ID);
+      CC.removeConnectionListener && CC.removeConnectionListener(LISTENER_ID);
       if (old) {
         Promise.resolve()
           .then(() => CC.deleteGroup(old))
