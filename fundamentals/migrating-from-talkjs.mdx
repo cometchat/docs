@@ -117,7 +117,7 @@ const serverBytes = (value) => {
 const METADATA_LIMIT = 5120; // CometChat refuses user, group and message metadata of this many bytes or more
 
 // A user's, group's or message's metadata: your own fields, and the TalkJS custom data under `talkjsCustom`, so
-// neither can overwrite the other. CometChat refuses metadata of 5 KB or more. If it doesn't fit, the largest custom
+// neither can overwrite the other. CometChat refuses metadata of 5,120 bytes or more. If it doesn't fit, the largest custom
 // fields are left out, and the full name too if it can't fit even without them. The left-out names are listed, as many
 // as fit, with a count when the list is cut.
 function fitMetadata(custom, fields) {
@@ -153,7 +153,7 @@ function fitMetadata(custom, fields) {
       if (serverBytes(metadata()) >= METADATA_LIMIT) { listed -= 1; break; }
     }
   }
-  if (serverBytes(metadata()) >= METADATA_LIMIT) throw new Error(`metadata is 5 KB or more without custom data: ${Object.keys(extra)}`);
+  if (serverBytes(metadata()) >= METADATA_LIMIT) throw new Error(`metadata is 5,120 bytes or more without custom data: ${Object.keys(extra)}`);
   return metadata();
 }
 
@@ -182,9 +182,10 @@ app.post('/chat-token', requireSession, async (req, res) => {
 });
 ```
 
-`db.chatIds` stands for a table in your own database. Two TalkJS IDs can become the same CometChat ID (for example
-`Ana.Lee` and `ana_lee_…`), so the route only hands out a token for the CometChat user that was made from this TalkJS
-user. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from the app.
+`db.chatIds` stands for a table in your own database. Two different TalkJS IDs can become the same CometChat ID, but only if
+they convert to exactly the same string, which is rare: `Ana.Lee` becomes `ana_lee_` followed by a short hash, so a
+different ID would have to be that exact string. The import's `assertNoClashes()` stops it before anything is imported
+if that happens. The route only hands out a token for the CometChat user that was made from this TalkJS user. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from the app.
 `claim()` must be atomic: insert the pair only if the uid is new (for example with `INSERT … ON CONFLICT DO NOTHING`),
 then return the TalkJS user saved for that uid. The import in Step 3 claims every user it imports. If your CometChat
 app already has users that didn't come from TalkJS, save their uids in the table first with an empty TalkJS user ID (no
@@ -197,8 +198,13 @@ Each claim of the TalkJS token has a counterpart:
 | `tokenType: "user"` | Marked a token for one user, not an admin token | An auth token is always for one user. The REST API key, like an admin token, stays on your server |
 | `iss` (your TalkJS App ID) | Named the TalkJS app | The App ID and Region you pass to `CometChat.init()` or `UIKitSettingsBuilder` |
 | `sub` (the user ID) | Named the user | The `uid` in `POST /users/{uid}/auth_tokens`: `toCometChatId(userId)`, checked against `db.chatIds` |
-| `exp` (expiry), renewed by `tokenFetcher` | Limited how long the token worked | A CometChat auth token has no expiry, so the app no longer renews it. It works until you revoke it, or until the user has 100 newer active tokens: each user keeps at most 100, and the oldest are archived. The SDK keeps the login, and the route asks for a token only when the app isn't still logged in as that user: CometChat returns the token it made earlier for the user without a device ID, or makes one (see [Step 1](#step-1-replace-the-ui-components)) |
+| `exp` (expiry), renewed by `tokenFetcher` | Limited how long the token worked | A CometChat auth token doesn't expire on a timer, so the app no longer renews it (see below the table) |
 | `signature` (legacy HMAC-SHA256 of the user ID) | Proved the user ID, with no expiry | Replaced by the same route |
+
+An auth token doesn't expire on a timer: each user keeps at most 100 active auth tokens, and when a new one is created,
+the oldest is archived. The SDK keeps the login, and the route asks for a token only when the app isn't still logged in
+as that user: CometChat returns the token it made earlier for the user without a device ID, or makes one (see
+[Step 1](#step-1-replace-the-ui-components)).
 
 ## Step 1: Replace the UI components
 
@@ -357,6 +363,9 @@ declaration next to that file, so TypeScript knows its type:
 ```ts title="src/chat-ids.d.ts"
 export function toCometChatId(id: string): string;
 ```
+
+The `Chatbox` below replaces TalkJS's: it finds the group (or, for a one-to-one conversation, the other user) and shows
+the CometChat message header, list and composer for it. `Popup` wraps it in a launcher button and a floating panel.
 
 ```tsx
 import { useEffect, useState } from 'react';
@@ -523,7 +532,7 @@ The two SDKs behave differently in a few places:
 <Note>
 **Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
 with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
-what you need, keep the export files secure, and delete them once you've checked the import. Keep the copied files that
+what you need, keep the export files secure, and delete them once you've checked the import. If you copy files, keep the copies that
 imported messages link to, and keep them secure too; delete any other copies with the export files. Profile pictures and
 group images keep the links your app set in TalkJS, so each one works only while its link does. Create your CometChat
 app in the region where your users' data needs to be stored.
@@ -576,16 +585,31 @@ async function listAll(path, limit) {
 }
 ```
 
-Files that users sent are stored by TalkJS, and a message has a link to each one. The import downloads each file, stores
-it somewhere you control, and imports that URL, so your history doesn't depend on your TalkJS account. `storeFile()`
-stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent URL. The URL
-must not be one that anyone can work out from the key, because users can see the IDs the keys are made from: name the
-stored file after an HMAC of the key, made with a secret only your server has, so the name can't be guessed but stays
-the same when the import runs again. Store each file under a fixed key, and when that key is already there, return its
-URL without uploading again (with a conditional write, for example), so running the import again doesn't add another
-copy.
+Files that users sent are stored by TalkJS, and a message has a link to each one. An imported message can only link to a
+file by its URL, and CometChat's UI Kits and SDKs load that URL with a plain request that carries no credentials of
+yours. So CometChat can't apply your own access checks to a copied file: anyone who has its URL can open it.
+
+That's why, by default, the import doesn't copy files stored on TalkJS. It leaves them out and lists each one in
+`filesLeftOut`, with its conversation, message ID and file name, so you can deliver them through your own app with your
+own access checks. A message whose files are all left out and that has no text isn't imported. Set `COPY_TALKJS_FILES`
+to `true` only if it's acceptable for anyone who has a file's URL to open it. The import then downloads each file,
+stores it somewhere you control, and imports that URL, so your history doesn't depend on your TalkJS account. Choose
+before your first import: a message that's already imported isn't imported again, so turning it on later adds the file
+messages that were left out.
+
+`storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent
+URL. The URL must not be one that anyone can work out from the key, because users can see the IDs the keys are made
+from: name the stored file after an HMAC of the key, made with a secret only your server has, so the name can't be
+guessed but stays the same when the import runs again. Store each file under a fixed key, and when that key is already
+there, return its URL without uploading again (with a conditional write, for example), so running the import again
+doesn't add another copy.
 
 ```js
+// false: files stored on TalkJS are left out and listed. true: they're copied to your storage, where anyone who has a
+// file's URL can open it.
+const COPY_TALKJS_FILES = false;
+const filesLeftOut = []; // files stored on TalkJS that weren't copied
+
 // Copies a file that a user sent through TalkJS to your storage.
 async function keepFile(url, key, name) {
   const res = await fetch(url);
@@ -604,9 +628,11 @@ messages:
 - Its text blocks become one text message. Formatting is dropped, a mention becomes `@name`, and a link, typed or
   detected (`autoLink`), keeps its URL in brackets unless the URL only adds `https://`, `http://`, `mailto:` or `tel:`
   to the text: a detected `talkjs.com` can link to a page on that site. Your masking rules are applied to the text (see
-  [Masked content](#import-into-cometchat) below).
+  Masked content under [Import into CometChat](#import-into-cometchat)).
 - Each file becomes its own media message. Its MIME type decides which kind; when the MIME type isn't known, the
-  TalkJS file type (`image`, `video`, `audio` or `voice`) does.
+  TalkJS file type (`image`, `video`, `audio` or `voice`) does. Files stored on TalkJS are left out by default, or copied
+  to your storage first if you set `COPY_TALKJS_FILES`. A message whose files are all left out and that has no text isn't
+  imported.
 - Each location becomes a [custom message](/sdk/javascript/send-message#custom-message) of type `location`, with the
   latitude and longitude in `customData`.
 - A message with no content, only custom data, becomes a custom message of type `talkjs` with the custom data in
@@ -614,14 +640,15 @@ messages:
 - System messages become text messages from a system user in groups. One-to-one conversations have no system user, so
   they're left out there, and listed.
 - A conversation with exactly two participants, both with `ReadWrite` access, and no subject, photo or custom data,
-  becomes a one-to-one conversation, and its messages go to the other user. It stays a group if its history has
-  messages from anyone else (a participant who left, or a guest), so those messages aren't lost, or if the same two
-  users have more than one such conversation, so their histories don't merge. A subject, photo or custom data (such as
-  an order ID) would be lost in a one-to-one conversation, so a conversation with any of them stays a group, which keeps
-  them.
+  becomes a one-to-one conversation, and its messages go to the other user.
+  - It stays a group if its history has messages from anyone else (a participant who left, or a guest), so those
+    messages aren't lost.
+  - It stays a group if the same two users have more than one such conversation, so their histories don't merge.
+  - A subject, photo or custom data (such as an order ID) would be lost in a one-to-one conversation, so a conversation
+    with any of them stays a group, which keeps them.
 - The message's custom fields (including the `threadId` of TalkJS's threads guide) are kept in `metadata.talkjsCustom`,
   beside the TalkJS message ID, the ID of the message it replied to (`referencedMessageId`), when it was last edited, and
-  the uids of the users it mentions, each once. If they don't fit in CometChat's 5 KB of metadata, the largest custom
+  the uids of the users it mentions, each once. If they don't fit in CometChat's 5,120 bytes of metadata, the largest custom
   fields are left out and named, as for users. If the mentioned uids don't fit even then, only their number is kept, in
   `mentionedUidsOmitted`.
 - Each CometChat message gets a `muid` made from SHA-256 hashes of the TalkJS conversation and message IDs, so it stays
@@ -718,6 +745,7 @@ function findDirectConversations(conversations) {
 
 // `notImported` collects the messages that are left out on purpose, and why.
 async function toCometChatMessages(m, c, direct, notImported) {
+  const leftOutBefore = filesLeftOut.length; // to tell a message with only left-out files from an empty one
   const system = m.type === 'SystemMessage' || !m.senderId;
   if (system && direct) {
     notImported.push({ conversation: c.id, id: m.id, reason: 'system message in a one-to-one conversation' });
@@ -755,7 +783,7 @@ async function toCometChatMessages(m, c, direct, notImported) {
   let metadata;
   try {
     metadata = fitMetadata(custom, { ...fields, mentionedUids: mentioned.length ? mentioned : undefined });
-  } catch { // too many mentions to list in 5 KB, even without the custom data: keep their number
+  } catch { // too many mentions to list in 5,120 bytes, even without the custom data: keep their number
     metadata = fitMetadata(custom, { ...fields, mentionedUidsOmitted: mentioned.length });
   }
   const messages = [];
@@ -763,6 +791,10 @@ async function toCometChatMessages(m, c, direct, notImported) {
   for (const [i, b] of files.entries()) {
     const muid = muidOf(c.id, m.id, `-file-${i}`);
     const name = b.filename || 'file';
+    if (!COPY_TALKJS_FILES) {
+      filesLeftOut.push({ conversation: c.id, id: m.id, file: name });
+      continue;
+    }
     const file = await keepFile(b.url, `files/${muid}`, name);
     const attachment = {
       url: file.url,
@@ -785,7 +817,9 @@ async function toCometChatMessages(m, c, direct, notImported) {
     messages.push({ ...base, muid: muidOf(c.id, m.id), category: 'custom', type: 'talkjs',
       data: { customData: { custom: m.custom }, metadata } });
   }
-  if (!messages.length) notImported.push({ conversation: c.id, id: m.id, reason: 'nothing to import' });
+  if (!messages.length && filesLeftOut.length === leftOutBefore) {
+    notImported.push({ conversation: c.id, id: m.id, reason: 'nothing to import' });
+  }
   return messages;
 }
 ```
@@ -800,8 +834,8 @@ Import users, then groups, then members, then messages. The `importAll` helper s
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
 failed, so you can fix them and run the import again safely. Copy it from
 [Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members),
-along with the `cometchat()`, `fitName()`, `serverBytes()`, `fitMetadata()` and `named()` helpers and your `db.chatIds`
-table from [Before you start](#replace-the-token-endpoint).
+along with the `cometchat()`, `fitName()`, `serverBytes()`, `fitMetadata()` and `named()` helpers. Use the same
+`db.chatIds` table as in [Before you start](#replace-the-token-endpoint).
 
 ```js
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -898,7 +932,7 @@ async function removeFormerMembers(guid, keep, senders) {
   }
   return failed;
 }
-const directMembers = new Map(); // original room ID -> current participants who keep access to its earlier group history
+const directMembers = new Map(); // original conversation ID -> current participants who keep access to its earlier group history
 const notRemoved = []; // former members whose removal failed on this run: the import stops with an error at the end
 // Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
 const saveNotRemoved = () => {
@@ -1070,6 +1104,9 @@ if (trimmedMessages.length) {
   console.log(`${trimmedMessages.length} messages were imported without some of their fields, which were too big`, trimmedMessages);
 }
 console.log(`${readersLeftOut.length} read-only participants were left out`, readersLeftOut);
+if (filesLeftOut.length) {
+  console.log(`${filesLeftOut.length} files stored on TalkJS were left out (COPY_TALKJS_FILES is false)`, filesLeftOut);
+}
 if (notRemoved.length) {
   console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
   throw new Error('Some former members are still in their groups: run the import again to remove them');
@@ -1090,6 +1127,9 @@ Things to know about the import:
 - **History that TalkJS no longer has can't be imported.** Deleted messages are gone from TalkJS. If you need history
   that isn't in TalkJS any more, import it from your own copy, such as an archive you kept from TalkJS webhooks, with the
   same message conversion.
+- **Files stored on TalkJS are left out by default.** CometChat can't apply your access checks to a copied file, so the
+  import lists those files instead of copying them. Set `COPY_TALKJS_FILES` to `true` to copy them to your storage,
+  where anyone who has a file's URL can open it. Choose before your first import.
 - **Messages left out on purpose** are listed in `notImported` with their ID and reason: messages with nothing to
   import, and system messages in one-to-one conversations.
 - **Read-only participants.** TalkJS sets access per participant. CometChat sets what members may do per scope (`admin`,
@@ -1113,12 +1153,18 @@ Things to know about the import:
 - **Guests** aren't participants in TalkJS, so they aren't imported as members. Their messages are kept, and a
   conversation a guest wrote in stays a group.
 - **Former participants stay out.** Importing a message from someone who has left a conversation adds them to the
-  group, so the import removes them again afterwards. A removal can leave a "kicked" action message in the group. With
-  **Include Group Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
-  a group's latest activity in the conversation list can be the removal of a former participant, counted as unread.
-  If a removal fails, the import still tries the others, lists the failures and stops with an error at the end. It saves them in `not-removed.json`: run it again from the same folder and it retries them, even once those messages are past the archival period. A saved group that was deleted since, or is no longer the group the import made, is left alone and dropped from the file. Their messages stay.
-  Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
-  `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
+  group, so the import removes them again afterwards.
+  - Their messages stay.
+  - A removal can leave a "kicked" action message in the group. With **Include Group Actions** on, as it is by default
+    (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
+    activity in the conversation list can be the removal of a former participant, counted as unread.
+  - If a removal fails, the import still tries the others, lists the failures, saves them in `not-removed.json` and
+    stops with an error at the end.
+  - To retry, run the import again from the same folder: it retries the entries in `not-removed.json`, even once those
+    messages are past the archival period. A saved group that was deleted since, or is no longer the group the import
+    made, is left alone and dropped from the file.
+  - Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
+    `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
 - **Groups are owned by a system user.** TalkJS conversations have no owner, so every group is owned by `talkjs-system`
   and every participant is a participant. Give the right people the `admin` or `moderator` scope afterwards if you need
   to.
@@ -1133,7 +1179,7 @@ Things to know about the import:
   your IDs are email addresses, set names from your own user records before you import.
 - **Long names and large custom data.** Names over 100 characters are cut, and the full name is kept in
   `metadata.fullName`. A user's, conversation's or message's custom data is kept in `metadata.talkjsCustom`, so it
-  can't overwrite the import's own fields. CometChat metadata must stay under 5 KB, measured as its server encodes it
+  can't overwrite the import's own fields. CometChat metadata must stay under 5,120 bytes, measured as its server encodes it
   (an emoji takes 12 bytes). When it doesn't fit, the import leaves out the largest custom fields and lists their names
   in `talkjsCustomOmitted`. A full name too long to fit even without them is left out as well, and `fullNameOmitted` is
   set. If the list doesn't fit, it lists as many names as fit and puts the number left out in `omittedCustomCount`.
@@ -1180,18 +1226,16 @@ Once everyone has moved, remove the TalkJS webhooks, the token endpoint and the 
 
 *TalkJS details in this section are as of December 17, 2026.*
 
-Values for TalkJS (the first row) are as of December 17, 2026.
-
 | Limit | Value |
 | --- | --- |
 | TalkJS REST API | Up to 100 users or messages, or 30 conversations, per request; by default 9 requests per second sustained (1 per second for batch requests), with a burst of 500 and a queue of 100, then HTTP 429 |
 | Data Import API | 50 entries per request, 60 requests per minute |
 | Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
 | Imported messages | Within your app's archival period (6 months by default); message data under 66,560 bytes, and text under 5,120 bytes with advanced moderation on |
+| Repeated `muid` on import | Refused with `ERR_IMPORT_MUID_ALREADY_EXISTS`; the `importAll` helper counts it as done, so you can run the import again |
 | Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
 | Message `muid` | Up to 100 characters |
 | User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
-| Repeated `muid` on Send message | Not rejected: retry only messages without a CometChat ID |
 | Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
 
 See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit, and TalkJS's
