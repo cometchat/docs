@@ -36,6 +36,7 @@ export const ChatApiTour = () => {
 
   const open = true; // the tour is the page itself (API Tour tab), not an overlay
   const [pageHeight, setPageHeight] = useState(null);
+  const [pageOffset, setPageOffset] = useState(0);
   const [step, setStep] = useState(0);
   const [results, setResults] = useState({}); // stepId -> { status, ms, response, error, note }
   const [connection, setConnection] = useState("offline"); // offline | connecting | connected
@@ -783,11 +784,29 @@ const reasons = await CometChat.getFlagReasons();
   };
 
   const copy = (key, text) => {
-    if (!navigator.clipboard) return;
-    navigator.clipboard.writeText(text).then(() => {
+    const done = () => {
       setCopied(key);
       setTimeout(() => setCopied(""), 1500);
-    });
+    };
+    // Older browsers and some embedded views block the async clipboard API: fall back to a hidden textarea.
+    const fallback = () => {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) done();
+      } catch (e) {
+        /* nothing else to try */
+      }
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback);
+    else fallback();
   };
 
   // ── effects ──────────────────────────────────────────────────────────────────────────────────
@@ -795,7 +814,14 @@ const reasons = await CometChat.getFlagReasons();
   useEffect(() => {
     const fit = () => {
       if (!pageRef.current) return;
-      const top = pageRef.current.getBoundingClientRect().top + window.scrollY;
+      const rect = pageRef.current.getBoundingClientRect();
+      // Measure where the page would start without the offset this effect adds below.
+      const baseTop = rect.top + window.scrollY - (parseFloat(pageRef.current.style.marginTop) || 0);
+      const nav = document.getElementById("navbar");
+      // On small screens the docs header is fixed and can cover the top of the page.
+      const navBottom = nav && getComputedStyle(nav).position === "fixed" ? nav.getBoundingClientRect().bottom : 0;
+      setPageOffset(Math.max(0, Math.round(navBottom - baseTop)));
+      const top = Math.max(baseTop, navBottom);
       setPageHeight(Math.max(560, window.innerHeight - top));
     };
     fit();
@@ -1134,6 +1160,8 @@ const reasons = await CometChat.getFlagReasons();
 .cct-num{width:22px;height:22px;flex:none;border-radius:999px;border:1px solid #d1d5db;display:inline-flex;align-items:center;justify-content:center;font-size:11px;color:#6b7280}
 .cct-btn{display:inline-flex;align-items:center;gap:6px;border-radius:8px;padding:8px 14px;font-weight:500;font-size:14px;border:1px solid transparent;cursor:pointer;line-height:1.2;text-decoration:none!important}
 .cct-btn:disabled{opacity:.5;cursor:not-allowed}
+.cct-done-btn,.cct-done-btn:disabled{opacity:1;cursor:default;background:#ecfdf3;color:#15803d!important;border-color:#bbf7d0}
+html.dark .cct-done-btn,html.dark .cct-done-btn:disabled{background:rgba(22,163,74,.15);color:#86efac!important;border-color:rgba(134,239,172,.3)}
 .cct-primary{background:#6852D6;color:#fff!important}
 .cct-primary:hover:not(:disabled){background:#5a44c8}
 .cct-ghost{background:transparent;border-color:#d1d5db;color:#374151!important}
@@ -1148,8 +1176,19 @@ html.dark .cct-panel{background:#0f1117;border-color:rgba(255,255,255,.08)}
 .cct-progress{display:flex;justify-content:space-between;font-size:13px;color:#4b5563;margin:10px 0 6px}
 .cct-bar{height:3px;background:#eceef2;border-radius:3px;margin-bottom:12px;overflow:hidden}
 .cct-bar span{display:block;height:100%;background:#6852D6;transition:width .3s}
-.cct-steps{list-style:none;margin:0;padding:0;overflow:auto;flex:1}
-.cct-steps li,.cct-steps li::before,.cct-steps li::marker,.cct-steps button{width:100%;display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;background:none;border:0;text-align:left;color:#6b7280;font-size:14px;cursor:pointer}
+html.dark .cct-progress{color:#9ca3af}
+html.dark .cct-bar{background:#23252d}
+html.dark .cct-num{border-color:#3f4350;color:#9ca3af}
+html.dark .cct-active .cct-num{border-color:#a594f9;color:#c4b5fd}
+html.dark .cct-done .cct-num{background:#6852D6;border-color:#6852D6;color:#fff}
+html.dark .cct-chip{background:#1c1f28;border-color:rgba(255,255,255,.14);color:#e5e7eb}
+html.dark .cct-chip-mine{background:rgba(104,82,214,.25);border-color:#8b7cf0}
+html.dark .cct-icon:hover{background:rgba(255,255,255,.06)}
+html.dark .cct-empty-icon{background:rgba(104,82,214,.2);color:#c4b5fd}
+.cct-steps{list-style:none;margin:0;padding:0;overflow:auto;flex:1;min-height:0}
+.cct-steps li{list-style:none;margin:0;padding:0}
+.cct-steps li::before,.cct-steps li::marker{content:none!important;display:none!important}
+.cct-steps button{width:100%;display:flex;align-items:center;gap:10px;margin:1px 0;padding:7px 10px;border-radius:10px;background:none;border:0;text-align:left;color:#6b7280;font-size:14px;line-height:20px;cursor:pointer}
 .cct-steps button:disabled{cursor:default}
 .cct-steps button.cct-active{background:#f1effc;color:#111827}
 html.dark .cct-steps button.cct-active{background:rgba(104,82,214,.2);color:#fff}
@@ -1161,12 +1200,20 @@ html.dark .cct-steps button.cct-done{color:#e5e7eb}
 .cct-reset:hover:not(:disabled){background:#f1effc;color:#6852D6}
 html.dark .cct-reset:hover:not(:disabled){background:rgba(104,82,214,.2);color:#c4b5fd}
 .cct-reset:disabled{opacity:.35;cursor:default}
-.cct-skill{margin-top:12px;border:1px solid rgba(0,0,0,.08);border-radius:10px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#4b5563;display:flex;gap:8px;align-items:flex-start;justify-content:space-between}
+.cct-skill{flex:none;margin-top:12px;border:1px solid rgba(0,0,0,.08);border-radius:10px;padding:8px 6px 10px 10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.55;color:#4b5563;min-width:0}
+.cct-skill-head{display:flex;align-items:center;justify-content:space-between;gap:4px;white-space:nowrap}
+.cct-skill-url{display:block;padding-right:4px;font-weight:500;color:#111827;overflow-wrap:anywhere}
+html.dark .cct-skill-url{color:#f3f4f6}
+.cct-copy{flex:none;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:7px;background:none;color:#6b7280;cursor:pointer}
+.cct-copy:hover{background:#f1effc;color:#6852D6}
+html.dark .cct-copy:hover{background:rgba(104,82,214,.2);color:#c4b5fd}
+.cct-copied{color:#16a34a}
+#cc-agent-skills{display:none!important}
 html.dark .cct-skill{border-color:rgba(255,255,255,.1);color:#9ca3af}
 .cct-main{overflow:hidden}
 .cct-scroll{overflow:auto;padding:28px 32px;flex:1}
 .cct-chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
-.cct-chips a{font-size:12px;border:1px solid rgba(0,0,0,.1);border-radius:8px;padding:4px 10px;color:#374151;text-decoration:none}
+.cct-chips a{display:inline-flex;align-items:center;gap:6px;font-size:12px;border:1px solid rgba(0,0,0,.1);border-radius:8px;padding:4px 10px;color:#374151;text-decoration:none}
 html.dark .cct-chips a{border-color:rgba(255,255,255,.15);color:#d1d5db}
 .cct-h{font-size:28px;font-weight:600;margin:0 0 14px;color:inherit}
 .cct-body{max-width:620px;line-height:1.6;color:#374151}
@@ -1277,8 +1324,14 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
 .cct-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 .cct-page :focus-visible{outline:2px solid #6852D6;outline-offset:2px}
 @media (max-width:1100px){
-  .cct-grid{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr);overflow:auto}
-  .cct-side .cct-steps{display:flex;overflow-x:auto;gap:4px}
+  .cct-page{height:auto!important;min-height:0}
+  .cct-grid{grid-template-columns:minmax(0,1fr);grid-template-rows:auto;height:auto;overflow:visible}
+  .cct-main,.cct-scroll{overflow:visible}
+  .cct-nav{position:sticky;bottom:0;z-index:2;background:#fff;border-radius:0 0 16px 16px}
+  html.dark .cct-nav{background:#0f1117}
+  .cct-preview .cct-phone{flex:none;height:620px}
+  .cct-side .cct-steps{display:flex;overflow-x:auto;gap:4px;scrollbar-width:none}
+  .cct-side .cct-steps::-webkit-scrollbar{display:none}
   .cct-side .cct-steps button{white-space:nowrap}
   .cct-skill{display:none}
   .cct-tabs{display:flex;gap:6px;background:#eceef2;border-radius:10px;padding:4px}
@@ -1300,7 +1353,7 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
   return (
     <div id="tour">
       <style>{css}</style>
-      <div className="cct-page" aria-label="Chat API tour" ref={pageRef} style={pageHeight ? { height: pageHeight } : undefined}>
+      <div className="cct-page" aria-label="Chat API tour" ref={pageRef} style={{ height: pageHeight || undefined, marginTop: pageOffset || undefined }}>
         <div className="cct-grid">
           {/* Steps */}
           <aside className="cct-panel cct-side">
@@ -1343,14 +1396,23 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
               </li>
             </ul>
             <div className="cct-skill">
-              <span>
-                &gt;_ Add chat to my app:
-                <br />
-                cometchat.com/skill.md
-              </span>
-              <button type="button" className="cct-icon" onClick={() => copy("skill", "Add chat to my app: cometchat.com/skill.md")} aria-label="Copy prompt">
-                {copied === "skill" ? "Copied" : "Copy"}
+              <div className="cct-skill-head">
+                <span>&gt;_ Add chat to my app:</span>
+              <button
+                type="button"
+                className={copied === "skill" ? "cct-copy cct-copied" : "cct-copy"}
+                onClick={() => copy("skill", "Add chat to my app: cometchat.com/skill.md")}
+                aria-label={copied === "skill" ? "Copied" : "Copy prompt"}
+                title={copied === "skill" ? "Copied" : "Copy prompt"}
+              >
+                {copied === "skill" ? (
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
+                ) : (
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
+                )}
               </button>
+              </div>
+              <span className="cct-skill-url">cometchat.com/skill.md</span>
             </div>
           </aside>
 
@@ -1410,7 +1472,8 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
                   <div className="cct-chips">
                     {current.docs.map((d) => (
                       <a key={d.href} href={d.href} target="_blank" rel="noreferrer">
-                        ▤ {d.label}
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5z" /><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5" /></svg>
+                        {d.label}
                       </a>
                     ))}
                   </div>
@@ -1441,7 +1504,7 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
                         </button>
                         <button
                           type="button"
-                          className="cct-btn cct-primary"
+                          className={res && res.status === "done" ? "cct-btn cct-done-btn" : "cct-btn cct-primary"}
                           onClick={() => runStep(current)}
                           disabled={!configured || (res && (res.status === "running" || res.status === "done"))}
                         >
