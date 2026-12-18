@@ -1,0 +1,1126 @@
+---
+title: "Migrating from Supabase"
+sidebarTitle: "From Supabase"
+description: "Move a chat you built on Supabase Auth, Postgres tables, Realtime and Storage to CometChat: replace your chat UI and Realtime calls, issue CometChat auth tokens from your server, and import your users, rooms and messages."
+canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-supabase"
+---
+
+This guide covers moving an in-app chat built on Supabase to CometChat:
+
+- how a chat built on Supabase maps to CometChat
+- how to replace the chat UI, the sign-in to the chat and the Realtime calls
+- how to bring your users, rooms, members, messages and files across
+
+A chat on Supabase is usually built from parts you put together yourself: Supabase Auth for users, tables in your own
+Postgres database for rooms, members and messages, Supabase Realtime (Broadcast, Presence and Postgres Changes) for
+live updates, and Supabase Storage for attachments. Your data is in your own database, so this guide uses an example
+schema. Adapt the table and column names to yours.
+
+The examples use React and JavaScript, with the `@supabase/supabase-js` package on the Supabase side and the
+[React UI Kit](/ui-kit/react/overview) and [JavaScript SDK](/sdk/javascript/overview) on the CometChat side. The same
+steps apply on every platform.
+
+## How Supabase maps to CometChat
+
+*Supabase details in this section are as of December 18, 2026.*
+
+| Supabase | CometChat |
+| --- | --- |
+| Project URL and publishable key (`anon` key on older projects) in the app | App ID and Region, in the app |
+| Secret key (`service_role` key on older projects) on your server | REST API key, on your server |
+| Supabase Auth session (an access token, a JWT whose `sub` is the user ID) | [Auth token](/rest-api/auth-tokens/create) from your server, then `CometChat.login(authToken)` |
+| Supabase Auth user (`auth.users`) and your `profiles` row | User, with the Supabase user ID as its `uid` |
+| A row in your `rooms` table | Private group, with the room ID as its `guid`; a direct room can become a one-to-one conversation (see [Step 3](#step-3-import-your-users-rooms-and-messages)) |
+| A row in your `room_members` table | Group member; `owner` and `admin` become the `admin` scope, `moderator` the `moderator` scope |
+| A row in your `messages` table | Text or media message, with the row's ID as its `muid` |
+| Row Level Security policies on your chat tables and Realtime channels | Group membership: only members of a private group can read and send in it. See [Roles and permissions](/rest-api/rbac-overview) for more |
+| `supabase.from('messages').insert()`, or `channel.send({ type: 'broadcast' })` | `CometChat.sendMessage()` |
+| `channel.on('postgres_changes', …)` or `channel.on('broadcast', …)` for new messages | `MessageListener` |
+| `select` queries on `messages` for history | `MessagesRequestBuilder` |
+| A typing event sent over Broadcast | [Typing indicators](/sdk/javascript/typing-indicators) |
+| Presence (`channel.track()`, `presenceState()`) | [User presence](/sdk/javascript/user-presence) |
+| A `last_read_at` column | [Delivery and read receipts](/sdk/javascript/delivery-read-receipts) |
+| File uploaded to Storage, with its path in the message row | Media message (image, video, audio or file) |
+| Supabase UI Library's Realtime Chat component | [CometChat UI Kit](/ui-kit/react/overview) components: see [Step 1](#step-1-replace-the-ui-components) |
+| Database Webhooks | [CometChat webhooks](/fundamentals/webhooks) |
+
+### Check your IDs
+
+A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
+[lowercased automatically](/articles/properties-and-constraints). A message's `muid` follows the same rule. Supabase
+Auth user IDs are UUIDs, and Postgres writes a UUID as 36 lowercase characters of `0-9`, `a-f` and `-`, so a Supabase
+user ID is a valid CometChat `uid` as it is. The same goes for `uuid` and `bigint` room and message IDs, as in the
+example schema in [Step 3](#the-example-schema). The examples use your IDs unchanged, so the app, your server and the
+import all use the same ID for the same user or room.
+
+If your rooms or messages use text IDs of your own, check them. If any of them has an upper-case letter or a character
+CometChat doesn't allow, convert every ID with the `toCometChatId()` function from
+[Migrating from TalkJS](/fundamentals/migrating-from-talkjs#convert-ids-first), in the app, on your server and in the
+import. The import in Step 3 stops before it changes anything if an ID isn't valid.
+
+## Before you start
+
+*Supabase details in this section are as of December 18, 2026.*
+
+Create a CometChat app and note its **App ID**, **Region** and a **REST API key** (Dashboard → Credentials). The REST
+API key has full access to your app: keep it on your server and never ship it in an app.
+
+On the Supabase side, the server code in this guide uses your project URL and a secret key. According to Supabase's
+documentation on [API keys](https://supabase.com/docs/guides/getting-started/api-keys), a secret key (`sb_secret_…`,
+which replaces the legacy `service_role` key) bypasses every Row Level Security policy, and according to its
+[Storage access control](https://supabase.com/docs/guides/storage/security/access-control) guide, requests made with
+it skip every Storage policy too. Keep it on your server like the REST API key. The API keys page also says that
+Supabase is deprecating the legacy `anon` and `service_role` keys in early 2027 (as of December 18, 2026), so use a
+secret key if your project has one.
+
+### Replace the sign-in to the chat
+
+With Supabase, the app talked to your tables and to Realtime with the user's own Supabase session, and your Row Level
+Security policies decided what each user could read and write. CometChat needs its own login. Add an endpoint to your
+server that checks the user's Supabase access token, creates the CometChat user on first login, and returns a
+CometChat auth token. The app sends its access token in the `Authorization` header, as Supabase's own clients do.
+
+All the server code in this guide uses this Supabase client and the `cometchat()` helper:
+
+```js
+import express from 'express';
+import { createClient } from '@supabase/supabase-js';
+
+// Your server's Supabase client, with your project URL and secret key, both from your server's configuration. The
+// secret key bypasses Row Level Security, so it never leaves your server. The client acts for no signed-in user, so it
+// keeps no session.
+const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SECRET_KEY, {
+  auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+});
+
+const COMETCHAT_API = `https://${COMETCHAT_APP_ID}.api-${COMETCHAT_REGION}.cometchat.io/v3`;
+
+async function cometchat(method, path, body, onBehalfOf) {
+  const headers = { apikey: COMETCHAT_REST_API_KEY, 'content-type': 'application/json' };
+  if (onBehalfOf) headers.onBehalfOf = onBehalfOf; // act as this user
+  const res = await fetch(`${COMETCHAT_API}${path}`, { method, headers, body: body && JSON.stringify(body) });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status} ${JSON.stringify(json.error ?? json)}`), { code: json.error?.code, status: res.status });
+  return json.data;
+}
+
+// A valid CometChat uid or guid. app_system is CometChat's own user.
+const isCometChatId = (id) => /^[a-z0-9_-]{1,100}$/.test(id) && id !== 'app_system';
+
+// CometChat names are up to 100 characters: cut a longer one by character, so an emoji isn't cut in half.
+const fitName = (name) => Array.from(name).slice(0, 100).join('');
+
+// Profile pictures: profiles.avatar_url is a link your app stored, or a file's path in this bucket.
+const AVATAR_BUCKET = 'avatars';
+const bucketIsPublic = new Map(); // bucket -> whether Supabase serves its files to anyone
+async function isPublicBucket(bucket) {
+  if (!bucketIsPublic.has(bucket)) {
+    const { data, error } = await supabase.storage.getBucket(bucket);
+    // A bucket that can't be read (deleted, for example) is treated as private: its files are left out and listed.
+    bucketIsPublic.set(bucket, !error && data?.public === true);
+  }
+  return bucketIsPublic.get(bucket);
+}
+// A profile picture anyone can open: a link is kept, a file in a public bucket gets its public URL. A file in a private
+// bucket needs credentials, so the user starts without a picture (see Step 3 for copying it).
+async function publicAvatar(avatar) {
+  if (!avatar) return undefined;
+  if (/^https?:\/\//i.test(avatar)) return avatar;
+  if (!(await isPublicBucket(AVATAR_BUCKET))) return undefined;
+  return supabase.storage.from(AVATAR_BUCKET).getPublicUrl(avatar).data.publicUrl;
+}
+
+const app = express();
+
+// The CometChat user for a Supabase user: the same ID, and the name and picture the import gives it (Step 3).
+async function chatUser(user) {
+  const { data: profile, error } = await supabase.from('profiles').select('display_name, avatar_url')
+    .eq('id', user.id).maybeSingle();
+  if (error) throw new Error(`profiles: ${error.message}`);
+  const meta = user.user_metadata ?? {};
+  const name = profile?.display_name || meta.full_name || meta.name || 'User';
+  return { uid: user.id, name: fitName(String(name)), avatar: await publicAvatar(profile?.avatar_url) };
+}
+
+app.post('/chat-token', async (req, res) => {
+  const jwt = /^Bearer (\S+)$/.exec(req.get('authorization') ?? '')?.[1];
+  if (!jwt) return res.sendStatus(401);
+  // Asks Supabase Auth for the user the token belongs to, so an expired or forged token fails, and so does the token
+  // of a user who has been deleted.
+  const { data, error } = await supabase.auth.getUser(jwt);
+  if (error) return res.sendStatus(401);
+  const uid = data.user.id;
+  if (!isCometChatId(uid)) return res.status(409).json({ error: 'not a valid CometChat uid' });
+  // The app says which CometChat user its SDK is still logged in as: if it's this user, no token is needed. Otherwise
+  // CometChat returns the token it made earlier for this user without a device ID, or makes one if there's none.
+  if (req.query.loggedInAs === uid) return res.json({ uid });
+  try {
+    await cometchat('POST', '/users', await chatUser(data.user));
+  } catch (err) {
+    if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
+  }
+  const { authToken } = await cometchat('POST', `/users/${uid}/auth_tokens`, {});
+  res.json({ authToken, uid }); // the app checks uid against the login the SDK kept
+});
+```
+
+According to the reference in the `@supabase/supabase-js` package, `getUser()` sends a request to Supabase Auth for
+each token and reads the user from the database, so a token whose user has been deleted no longer gets a CometChat
+login. That costs one request to Supabase Auth each time the app calls the route, which is worth it here: a CometChat
+auth token doesn't expire, so a login handed out by mistake lasts until you revoke it. The reference doesn't say how
+`getUser()` treats a banned user, so also [deactivate](/rest-api/users/deactivate) users you ban.
+
+`supabase.auth.getClaims(jwt)` is the faster option: according to the package's
+[`getClaims()` reference](https://supabase.com/docs/reference/javascript/auth-getclaims), it checks the token locally
+when your project signs tokens with an asymmetric signing key, and sends a request to Supabase Auth, as `getUser()`
+does, when it uses a symmetric secret. Checked locally, a token stays valid until it expires, even if the account is
+deleted or banned in the meantime. If you use it, take the user ID from `data.claims.sub` and refuse the token unless
+`data.claims.role` is `authenticated`.
+
+Each part of the Supabase sign-in has a counterpart:
+
+| Supabase | What it did | In CometChat |
+| --- | --- | --- |
+| Access token (JWT) | Proved the user to your tables, Realtime and Storage | Proves the user to your `/chat-token` route, once, to get a CometChat auth token |
+| `sub` (the user ID) | Named the user, for example in `auth.uid()` in your policies | The `uid` in `POST /users/{uid}/auth_tokens` |
+| Refresh token, renewed by the Supabase client | Kept the session going | A CometChat auth token has no expiry, so the app doesn't renew it. It works until you revoke it, or until the user has 100 newer active tokens: each user keeps at most 100, and the oldest are archived. The SDK keeps the login, and the route asks for a token only when the app isn't still logged in as that user |
+| Row Level Security on your chat tables and Realtime channels | Decided who could read and write each room | Group membership in CometChat, set by the import and by your server afterwards |
+| Deleting or banning a user in Supabase Auth | Stopped the user from getting new sessions | A CometChat auth token keeps working, so also [deactivate the user](/rest-api/users/deactivate) in CometChat, or [delete their auth tokens](/rest-api/auth-tokens/flush) |
+
+If your app allows anonymous sign-ins, anonymous users are users in Supabase Auth too, so the route gives them a
+CometChat login as well. If they shouldn't chat, refuse the token in the route when `data.user.is_anonymous` is true.
+
+## Step 1: Replace the UI components
+
+*Supabase details in this section are as of December 18, 2026.*
+
+If your chat screens are your own components on top of Supabase, replace them with
+[React UI Kit](/ui-kit/react/overview) components. If you used the Realtime Chat component from the Supabase UI
+Library, it maps to these components:
+
+| Supabase UI Library | CometChat UI Kit |
+| --- | --- |
+| `RealtimeChat` with `roomName` (one chat room) | `CometChatMessageHeader`, `CometChatMessageList` and `CometChatMessageComposer` for one group |
+| `username` (the name shown on the user's messages) | The logged-in CometChat user's name |
+| `messages` (history your app loaded from its database) | Not needed: `CometChatMessageList` loads the history from CometChat |
+| `onMessage` (your code that stores the messages) | Not needed: CometChat stores every message |
+| Your own room list | `CometChatConversations`, with each conversation's unread count |
+| Your own typing and online indicators | Built into the UI Kit components |
+| Your own styles | [UI Kit theming](/ui-kit/react/theming) |
+
+According to Supabase's [Realtime Chat](https://supabase.com/library/docs/nextjs/realtime-chat) documentation, the
+component sends messages over Realtime Broadcast, and those messages aren't stored unless your app stores them itself,
+through the `onMessage` callback. So the only history to import is what your `onMessage` code wrote to your tables. A
+`roomName` that isn't a row in a rooms table becomes a group too: create it in CometChat with a valid `guid` (see
+[Check your IDs](#check-your-ids)).
+
+The UI Kit needs the CometChat SDK to be initialised and logged in before it renders. Do that at startup, after the
+user has signed in to Supabase, with the auth token from your `/chat-token` route. The SDK keeps the last login in the
+browser, and that may be another account's: someone else may have used your app in the same browser. So reuse it only
+if it is the CometChat user your server returns for the person signed in to Supabase now, and log it out otherwise:
+
+```tsx title="src/main.tsx"
+import { createRoot } from 'react-dom/client';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatProvider, CometChatUIKit, UIKitSettingsBuilder } from '@cometchat/chat-uikit-react';
+import { supabase } from './supabase-client'; // your existing browser client, with the publishable key
+import App from './App';
+
+const settings = new UIKitSettingsBuilder()
+  .setAppId(COMETCHAT_APP_ID)
+  .setRegion(COMETCHAT_REGION)
+  .subscribePresenceForAllUsers()
+  .build();
+
+// Logs the SDK in as the CometChat user of whoever is signed in to Supabase now.
+async function startChat() {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) throw new Error('Sign in first: the chat needs a Supabase session');
+  // The SDK keeps its login in the browser, so it can belong to someone who used this browser before. Your server
+  // says which CometChat user goes with the person signed in now: if it's someone else, log in again.
+  const user = await CometChat.getLoggedinUser();
+  const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(user?.getUid() ?? '')}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${session.access_token}` },
+  });
+  const { authToken, uid } = res.ok ? await res.json() : {};
+  if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+  if (user?.getUid() !== uid) {
+    if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+    if (user) await CometChatUIKit.logout();
+    await CometChatUIKit.loginWithAuthToken(authToken);
+  }
+}
+
+// Signing out of Supabase signs out of the chat too. The callback isn't async: the package's reference warns that an
+// async callback can deadlock.
+supabase.auth.onAuthStateChange((event) => {
+  if (event === 'SIGNED_OUT') void CometChatUIKit.logout();
+});
+
+CometChatUIKit.init(settings)
+  .then(startChat)
+  .then(() => {
+    createRoot(document.getElementById('root')!).render(
+      <CometChatProvider>
+        <App />
+      </CometChatProvider>,
+    );
+  })
+  .catch((err) => {
+    console.error('Chat could not start', err); // show your sign-in or error screen: the chat needs a CometChat login
+  });
+```
+
+If your app shows its sign-in screen first, run `startChat()` after the user signs in, and mount the
+`CometChatProvider` after that. When another user signs in in the same tab, run it again: it logs the previous
+CometChat user out.
+
+Then replace your room list and chat screen with the conversation list and the message view:
+
+<CodeGroup>
+```tsx Supabase
+import type { ComponentProps } from 'react';
+import { RealtimeChat } from '@/components/realtime-chat';
+
+type Props = ComponentProps<typeof RealtimeChat>;
+
+// history: the messages your app loaded from its tables. store: your code that saves them.
+export function Chat({ roomId, username, history, store }: {
+  roomId: string; username: string; history: Props['messages']; store: Props['onMessage'];
+}) {
+  return <RealtimeChat roomName={roomId} username={username} messages={history} onMessage={store} />;
+}
+```
+
+```tsx CometChat
+import { useState } from 'react';
+import type { User, Group, Conversation } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatConversations,
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+} from '@cometchat/chat-uikit-react';
+
+export function Chat() {
+  const [user, setUser] = useState<User>();
+  const [group, setGroup] = useState<Group>();
+  const open = (conversation: Conversation) => {
+    const withWhom = conversation.getConversationWith();
+    if (conversation.getConversationType() === 'user') { setUser(withWhom as User); setGroup(undefined); }
+    else { setGroup(withWhom as Group); setUser(undefined); }
+  };
+  return (
+    <div style={{ display: 'flex', height: '600px' }}>
+      <div style={{ width: 360 }}>
+        <CometChatConversations onItemClick={open} />
+      </div>
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+        {(user || group) && (
+          <>
+            <CometChatMessageHeader user={user} group={group} />
+            <CometChatMessageList user={user} group={group} />
+            <CometChatMessageComposer user={user} group={group} />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+```
+</CodeGroup>
+
+A screen that showed one room by its ID now shows a group whose `guid` is that ID, or a one-to-one conversation with
+the other user, if the import in Step 3 made the room one. The import writes the list of those to
+`direct-conversations.json`: keep it on your server, and give each user the other user's uid for their own rooms.
+
+```tsx
+import { useEffect, useState } from 'react';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+} from '@cometchat/chat-uikit-react';
+
+// Replaces the chat screen of one room. otherUid is set when the import made the room a one-to-one conversation.
+// height is the panel's own, in pixels by default: a percentage works only inside a parent that has a height.
+export function RoomChat({ roomId, otherUid, height = 600 }: {
+  roomId: string; otherUid?: string; height?: number | string;
+}) {
+  const [chat, setChat] = useState<{ user?: CometChat.User; group?: CometChat.Group }>();
+  useEffect(() => {
+    let current = true; // false once the room changes: a slower, older lookup must not replace the new one
+    setChat(undefined); // show nothing, not the previous room, until this one is found
+    const found = otherUid
+      ? CometChat.getUser(otherUid).then((user) => ({ user }))
+      : CometChat.getGroup(roomId).then((group) => ({ group }));
+    found.then((chat) => { if (current) setChat(chat); }, console.error);
+    return () => { current = false; };
+  }, [roomId, otherUid]);
+  if (!chat) return null;
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height }}>
+      <CometChatMessageHeader {...chat} />
+      <CometChatMessageList {...chat} />
+      <CometChatMessageComposer {...chat} />
+    </div>
+  );
+}
+```
+
+Keep your routes. A route like `/rooms/:roomId` can stay as it is, and existing links keep working after the import.
+Once no screen uses the Realtime Chat component, remove it and its styles from your app, and apply your colours and
+fonts with the UI Kit's [theming](/ui-kit/react/theming).
+
+On other platforms, use the matching UI Kit: [React Native](/ui-kit/react-native/overview),
+[Flutter](/ui-kit/flutter/overview), [iOS](/ui-kit/ios/overview), [Android](/ui-kit/android/overview),
+[Angular](/ui-kit/angular/overview) or [Vue](/ui-kit/vue/overview). They have the same components. For a chat that
+you add to a website without a build, use the [CometChat Widget](/widget/html/overview).
+
+## Step 2: Replace the SDK calls
+
+*Supabase details in this section are as of December 18, 2026.*
+
+If your app draws its own chat screens, keep them and replace the Supabase calls that make up the chat. Install
+`@cometchat/chat-sdk-javascript` (see the [JavaScript SDK](/sdk/javascript/overview)). Keep `@supabase/supabase-js`
+for everything else your app does with Supabase, including the sign-in.
+
+<CodeGroup>
+```js Supabase
+import { supabase } from './supabase-client';
+
+// One Realtime channel per room: new rows, typing events and who is in the room.
+const channel = supabase.channel(`room:${roomId}`, { config: { presence: { key: userId } } });
+channel
+  .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${roomId}` },
+    (payload) => showMessage(payload.new))
+  .on('broadcast', { event: 'typing' }, ({ payload }) => showTyping(payload.userId))
+  .on('presence', { event: 'sync' }, () => showOnline(Object.keys(channel.presenceState())))
+  .subscribe((status) => {
+    if (status === 'SUBSCRIBED') channel.track({ online: true });
+  });
+
+const { data: latest } = await supabase.from('messages').select('*').eq('room_id', roomId)
+  .order('created_at', { ascending: false }).limit(50);
+showMessages(latest);
+
+await supabase.from('messages').insert({ room_id: roomId, user_id: userId, content: text });
+const path = `${roomId}/${crypto.randomUUID()}-${file.name}`;
+await supabase.storage.from('chat-files').upload(path, file);
+await supabase.from('messages').insert({ room_id: roomId, user_id: userId, file_bucket: 'chat-files', file_path: path,
+  file_name: file.name, file_type: file.type });
+await channel.send({ type: 'broadcast', event: 'typing', payload: { userId } });
+await supabase.from('room_members').update({ last_read_at: new Date().toISOString() })
+  .eq('room_id', roomId).eq('user_id', userId);
+
+await supabase.removeChannel(channel);
+```
+
+```js CometChat
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { supabase } from './supabase-client';
+
+const settings = new CometChat.AppSettingsBuilder()
+  .setRegion(COMETCHAT_REGION)
+  .subscribePresenceForAllUsers()
+  .autoEstablishSocketConnection(true)
+  .build();
+await CometChat.init(COMETCHAT_APP_ID, settings);
+const { data: { session } } = await supabase.auth.getSession();
+const current = await CometChat.getLoggedinUser(); // kept in the browser: it may be the previous user's
+const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(current?.getUid() ?? '')}`, {
+  method: 'POST',
+  headers: { Authorization: `Bearer ${session?.access_token}` },
+});
+const { authToken, uid } = res.ok ? await res.json() : {};
+if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+if (current?.getUid() !== uid) {
+  if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+  if (current) await CometChat.logout();
+  await CometChat.login(authToken);
+}
+
+// The room is a group, or a one-to-one conversation with otherUid (see Step 3).
+const receiver = otherUid ?? roomId;
+const receiverType = otherUid ? CometChat.RECEIVER_TYPE.USER : CometChat.RECEIVER_TYPE.GROUP;
+// The listener gets the messages and typing events of every conversation the user is in: show only this one's.
+const inConversation = (event) => event.getReceiverType() === receiverType
+  && (otherUid ? event.getSender().getUid() === otherUid : event.getReceiverId() === receiver);
+CometChat.addMessageListener('chat', new CometChat.MessageListener({
+  onTextMessageReceived: (message) => { if (inConversation(message)) showMessage(message); },
+  onMediaMessageReceived: (message) => { if (inConversation(message)) showMessage(message); },
+  onTypingStarted: (typing) => { if (inConversation(typing)) showTyping(typing.getSender().getUid()); },
+}));
+// Presence is per user, for the whole app, not per room.
+CometChat.addUserListener('presence', new CometChat.UserListener({
+  onUserOnline: (user) => showOnline([user.getUid()]),
+  onUserOffline: (user) => showOffline(user.getUid()),
+}));
+
+const builder = new CometChat.MessagesRequestBuilder().setLimit(50);
+const request = (otherUid ? builder.setUID(otherUid) : builder.setGUID(receiver)).build();
+showMessages(await request.fetchPrevious()); // call it again for each older page
+
+showMessage(await CometChat.sendMessage(new CometChat.TextMessage(receiver, text, receiverType)));
+showMessage(await CometChat.sendMediaMessage(
+  new CometChat.MediaMessage(receiver, file, CometChat.MESSAGE_TYPE.FILE, receiverType)));
+CometChat.startTyping(new CometChat.TypingIndicator(receiver, receiverType));
+await CometChat.markConversationAsRead(receiver, receiverType);
+
+CometChat.removeMessageListener('chat');
+CometChat.removeUserListener('presence');
+```
+</CodeGroup>
+
+The two behave differently in a few places:
+
+- **Sending.** CometChat stores every message, so there is no table to insert into and no `onMessage` callback to
+  write. Its listener isn't called for your own messages, so show the message from the promise that
+  `CometChat.sendMessage()` returns. See [Send a message](/sdk/javascript/send-message).
+- **History and new messages.** In CometChat you fetch history with a `MessagesRequestBuilder` request (keep one per
+  conversation and call `fetchPrevious()` for each older page), and you add new messages from the listener. See
+  [Message history](/sdk/javascript/receive-message#message-history). There's no table to add to a publication and no
+  channel to subscribe to.
+- **Files.** Instead of uploading to Storage and saving the path in a row, send a `MediaMessage` with the file:
+  CometChat uploads it. Use `CometChat.MESSAGE_TYPE.IMAGE`, `VIDEO` or `AUDIO` for those kinds of files.
+- **Listeners.** Add each listener with a unique ID and remove it when the screen closes, or messages show up twice.
+- **Typing.** A typing event your app sent over Broadcast becomes a typing indicator:
+  `CometChat.startTyping()` and `CometChat.endTyping()`, received in `onTypingStarted` and `onTypingEnded`. See
+  [Typing indicators](/sdk/javascript/typing-indicators).
+- **Presence.** Supabase Presence shares state among the clients in one channel. CometChat presence says whether a user
+  is online anywhere in your app, for the users your presence subscription covers (`subscribePresenceForAllUsers()`
+  here). See [User presence](/sdk/javascript/user-presence).
+- **Read state.** An update of your `last_read_at` column becomes `CometChat.markConversationAsRead()`, which marks the
+  whole conversation as read and sends read receipts. See
+  [Delivery and read receipts](/sdk/javascript/delivery-read-receipts).
+- **Rooms and members.** A one-to-one conversation needs nothing created: send to the other user's uid. For a group,
+  [create the group](/sdk/javascript/create-group) and [add its members](/sdk/javascript/group-add-members), or do it
+  from your server with the REST API, where your app inserted `rooms` and `room_members` rows.
+- **Conversation list.** Fetch the user's recent conversations with
+  [`ConversationsRequestBuilder`](/sdk/javascript/retrieve-conversations), with each one's last message and unread
+  count.
+
+## Step 3: Import your users, rooms and messages
+
+*Supabase details in this section are as of December 18, 2026.*
+
+<Note>
+**Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
+with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
+what you need, keep the export files and `files-left-out.json` secure, and delete them once you've checked the import.
+Keep the copied files that imported messages link to, and keep them secure too. Files in public buckets keep their
+Supabase Storage URLs, so each one works only while your Supabase project serves it. Create your CometChat app in the
+region where your users' data needs to be stored.
+</Note>
+
+Read your data with `@supabase/supabase-js` on your server, with the secret key, and import it with the CometChat
+[Data Import API](/rest-api/data-import). Run the import before you release the CometChat version of the app.
+
+### The example schema
+
+The import reads these tables. Yours are probably different: change the table and column names in the code to match.
+
+```sql
+create table public.profiles (
+  id uuid primary key references auth.users (id) on delete cascade,
+  display_name text,
+  avatar_url text                       -- a link, or a file's path in the avatars bucket
+);
+
+create table public.rooms (
+  id uuid primary key default gen_random_uuid(),
+  name text,
+  is_direct boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+create table public.room_members (
+  room_id uuid not null references public.rooms (id) on delete cascade,
+  user_id uuid not null references auth.users (id) on delete cascade,
+  role text not null default 'member',  -- 'owner', 'admin', 'moderator' or 'member'
+  joined_at timestamptz not null default now(),
+  last_read_at timestamptz,
+  primary key (room_id, user_id)
+);
+
+create table public.messages (
+  id uuid primary key default gen_random_uuid(),
+  room_id uuid not null references public.rooms (id) on delete cascade,
+  user_id uuid references auth.users (id) on delete set null,  -- null once the author's account is deleted
+  content text,
+  file_bucket text,                     -- the Storage bucket of an attachment, such as 'chat-files'
+  file_path text,                       -- its path in the bucket: '<room id>/<file name>'
+  file_name text,
+  file_type text,                       -- its MIME type, as the app uploaded it
+  reply_to uuid references public.messages (id) on delete set null,
+  created_at timestamptz not null default now(),
+  edited_at timestamptz,
+  deleted_at timestamptz                -- set when a message is deleted
+);
+```
+
+In the example, each room's files are in the `chat-files` bucket under a folder named after the room, and your Storage
+policies let only the room's members read them. `created_at` is set by the database, and your policies don't let users
+set or change it.
+
+### Export from Supabase
+
+The import reads every table in pages, in a stable order. According to the `@supabase/supabase-js` package's
+[`range()` reference](https://supabase.com/docs/reference/javascript/using-modifiers-range), the `from` and `to` of
+`.range()` count from 0 and include both ends, and without an order clause a range can behave unexpectedly, so every
+read sets an order on columns that together are unique. Supabase's
+[configuration reference](https://supabase.com/docs/guides/local-development/cli/config) gives 1,000 as the default
+maximum number of rows a request returns (max rows), as of December 18, 2026, and your project may use another value.
+Each page starts after the rows already read, and an empty page ends the table, so a project with a lower maximum
+still returns every row.
+
+Supabase Auth users come from `auth.admin.listUsers()`, which takes a `page` and a `perPage`. As of December 18, 2026,
+supabase-js documents a default of 50 users per page in its own description of `listUsers()`, and Supabase's
+documentation doesn't give a maximum page size, so the import asks for 1,000 and reads pages until one comes back empty.
+
+```js
+const PAGE = 1000; // rows per request, Supabase's default maximum as of December 18, 2026
+
+// Every row of a table, in pages, in the order of `orderBy` (columns that together are unique).
+async function readAll(table, columns, orderBy, filter = (query) => query) {
+  const rows = [];
+  for (;;) {
+    let query = filter(supabase.from(table).select(columns));
+    for (const column of orderBy) query = query.order(column, { ascending: true });
+    const { data, error } = await query.range(rows.length, rows.length + PAGE - 1);
+    if (error) throw new Error(`${table}: ${error.message}`);
+    if (!data.length) return rows;
+    rows.push(...data); // the next page starts after these, however many the project returned
+  }
+}
+
+// Every Supabase Auth user. A page that comes back empty ends the list.
+async function listAuthUsers() {
+  const users = new Map(); // a user listed twice, because the list changed between pages, is kept once
+  for (let page = 1; ; page++) {
+    const { data, error } = await supabase.auth.admin.listUsers({ page, perPage: 1000 });
+    if (error) throw new Error(`Supabase Auth users: ${error.message}`);
+    if (!data.users.length) return users;
+    for (const user of data.users) users.set(user.id, user);
+  }
+}
+```
+
+### Files
+
+According to Supabase's [Storage buckets](https://supabase.com/docs/guides/storage/buckets/fundamentals)
+documentation, buckets are private by default, and a private bucket's files can be downloaded only by a user your
+Storage policies allow, or with a signed URL, which expires. Anyone who has a public bucket's file URL can download the
+file. An imported message can only link to a file by its URL, and CometChat's UI Kits and SDKs
+load that URL with a plain request that carries no credentials of yours. So CometChat can't keep a private bucket's
+protection for a copied file: anyone who has its URL can open it.
+
+That's why, by default, the import doesn't copy files from private buckets. It leaves them out and lists each one in
+`filesLeftOut`, with its room, message, bucket and path, and saves the list in `files-left-out.json`, readable only by
+you, so you can deliver them through your own app with your own access checks. A message whose only content is a file
+that is left out isn't imported. Profile pictures in a private bucket are handled the same way: left out and listed by
+default, so those users start with none. Files in a public bucket keep their public URLs, which your Supabase project
+serves.
+
+Set `COPY_SUPABASE_FILES` to `true` only if it's acceptable for anyone who has a file's URL to open it. The import then
+downloads each file from a private bucket with the secret key, stores it somewhere you control, and imports that URL.
+Choose before your first import: users who are already imported keep the pictures they were imported with.
+`storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent
+URL. The URL must not be one that anyone can work out from the file's path, because paths are made from IDs that users
+can see: the stored file is named after an HMAC of its bucket and path, made with a secret only your server has, so the
+name can't be guessed but stays the same when the import runs again. Store each file under that fixed key, so running
+the import again replaces the file instead of adding a copy.
+
+The secret key can download any file. A message row names its file by bucket and path, so a user who could write a
+row could name a file they can't read. The import therefore takes a message's file only from your chat buckets and
+only from its own room's folder, and lists any other as left out, whatever its bucket. If your app stores chat files
+in another layout, change `inRoomFolder()` to match the rule your Storage policies use.
+
+```js
+import { createHmac } from 'node:crypto';
+
+// false: files in private buckets are left out and listed. true: they're copied to your storage, where anyone who has
+// a copied file's URL can open it.
+const COPY_SUPABASE_FILES = false;
+const filesLeftOut = []; // files that weren't imported, and why
+const CHAT_FILE_BUCKETS = new Set(['chat-files']); // the buckets your app stores chat files in
+const MIME_TYPES = new Map([['jpg', 'image/jpeg'], ['jpeg', 'image/jpeg'], ['png', 'image/png'], ['gif', 'image/gif'],
+  ['webp', 'image/webp'], ['heic', 'image/heic'], ['mp4', 'video/mp4'], ['mov', 'video/quicktime'], ['mp3', 'audio/mpeg'],
+  ['m4a', 'audio/mp4'], ['wav', 'audio/wav'], ['ogg', 'audio/ogg'], ['pdf', 'application/pdf'], ['txt', 'text/plain']]);
+const extensionOf = (name) => (/\.([^./]+)$/.exec(name)?.[1] ?? '').toLowerCase();
+const mimeTypeOf = (name) => MIME_TYPES.get(extensionOf(name)) ?? 'application/octet-stream';
+
+// A message's file is taken only from your chat buckets and its own room's folder.
+const inRoomFolder = (m) => CHAT_FILE_BUCKETS.has(m.file_bucket)
+  && m.file_path.startsWith(`${m.room_id}/`) && !m.file_path.split('/').includes('..');
+
+// A file the import can link to: { url, mimeType, size? }, or { leftOut: true } if it's listed in filesLeftOut.
+async function keepFile(bucket, path, name, type, owner) {
+  if (await isPublicBucket(bucket)) { // anyone can already open it: keep its public URL
+    return { url: supabase.storage.from(bucket).getPublicUrl(path).data.publicUrl, mimeType: type || mimeTypeOf(name) };
+  }
+  if (!COPY_SUPABASE_FILES) {
+    filesLeftOut.push({ ...owner, bucket, path, reason: 'private bucket' });
+    return { leftOut: true };
+  }
+  if (!process.env.FILE_NAME_SECRET) throw new Error('Set FILE_NAME_SECRET to a long random secret before copying files');
+  const { data: blob, error } = await supabase.storage.from(bucket).download(path);
+  if (error) throw new Error(`${owner.message ?? owner.user}: download failed: ${error.message}`);
+  const buffer = Buffer.from(await blob.arrayBuffer());
+  const sent = blob.type && blob.type !== 'application/octet-stream' ? blob.type : '';
+  const mimeType = type || sent || mimeTypeOf(name);
+  // Named after an HMAC of the bucket and path: it can't be guessed, and it stays the same when the import runs again.
+  const key = `chat-files/${createHmac('sha256', process.env.FILE_NAME_SECRET).update(`${bucket}/${path}`).digest('hex')}`;
+  const url = await storeFile(key, name, mimeType, buffer);
+  if (!url) throw new Error(`Storage returned no permanent URL for ${key}`);
+  return { url, mimeType, size: buffer.length };
+}
+
+// A user's profile picture for the import: a link is kept, a file is handled like a message's file.
+async function importedAvatar(userId, avatar) {
+  if (!avatar) return undefined;
+  if (/^https?:\/\//i.test(avatar)) return avatar;
+  const file = await keepFile(AVATAR_BUCKET, avatar, extensionOf(avatar) ? avatar : 'avatar', '', { user: userId });
+  return file.leftOut ? undefined : file.url;
+}
+```
+
+### Convert messages
+
+Each row of `messages` becomes one or two CometChat messages:
+
+- Its `content` becomes a text message, with the row's ID as its `muid`.
+- Its file becomes a media message, with the row's ID and `-file` as its `muid`. The MIME type decides which kind
+  (image, video, audio or file). A message with both becomes two messages, sent at the same time.
+- The row's ID, the ID of the message it replied to (`reply_to`) and when it was last edited are kept in the message's
+  metadata, as `supabaseMessageId`, `replyTo` and `editedAt`.
+- A message whose author's account was deleted (`user_id` is null) comes from a user named "Deleted user".
+- A deleted message (`deleted_at` is set) is left out and listed, and so is a message with nothing to import.
+- In a one-to-one conversation, a message is imported as read (`readAt`) if the other user's `last_read_at` is at or
+  after it.
+
+```js
+const SYSTEM_UID = 'supabase-system';        // owns every group: a deleted user never owns anything
+const DELETED_UID = 'supabase-deleted-user'; // sends the messages whose author's account was deleted
+const seconds = (time) => Math.floor(Date.parse(time) / 1000); // CometChat times are in seconds
+const kindOf = (mimeType) => ['image', 'video', 'audio'].find((kind) => mimeType.startsWith(`${kind}/`)) ?? 'file';
+
+// target: { receiverType: 'group', receiver: guid } or { receiverType: 'user', receiver: uid, readUntil }, where
+// readUntil is the other user's last_read_at. `notImported` collects the messages left out on purpose, and why.
+async function toCometChatMessages(m, target, notImported) {
+  if (m.deleted_at) {
+    notImported.push({ room: m.room_id, id: m.id, reason: 'deleted' });
+    return [];
+  }
+  const sentAt = seconds(m.created_at);
+  const sender = m.user_id ?? DELETED_UID;
+  const base = { sender, receiverType: target.receiverType, receiver: target.receiver, category: 'message', sentAt };
+  if (target.readUntil && Date.parse(target.readUntil) >= Date.parse(m.created_at) && sender !== target.receiver) {
+    base.readAt = Math.max(seconds(target.readUntil), sentAt);
+  }
+  const metadata = { supabaseMessageId: String(m.id), replyTo: m.reply_to ?? undefined, editedAt: m.edited_at ?? undefined };
+  const messages = [];
+  if (m.content?.trim()) messages.push({ ...base, muid: String(m.id), type: 'text', data: { text: m.content, metadata } });
+  let fileLeftOut = false;
+  if (m.file_path) {
+    const owner = { room: m.room_id, message: m.id };
+    const name = m.file_name || m.file_path.split('/').pop() || 'file';
+    let file;
+    if (inRoomFolder(m)) file = await keepFile(m.file_bucket, m.file_path, name, m.file_type, owner);
+    else {
+      filesLeftOut.push({ ...owner, bucket: m.file_bucket, path: m.file_path, reason: "not in the room's folder" });
+      file = { leftOut: true };
+    }
+    fileLeftOut = Boolean(file.leftOut);
+    if (!fileLeftOut) {
+      const attachment = {
+        url: file.url,
+        name,
+        mimeType: file.mimeType,
+        extension: extensionOf(name) || file.mimeType.split('/')[1]?.replace(/[^a-z0-9]/g, '') || 'bin',
+        size: file.size === undefined ? undefined : String(file.size),
+      };
+      messages.push({ ...base, muid: `${m.id}-file`, type: kindOf(file.mimeType), data: { attachments: [attachment], metadata } });
+    }
+  }
+  if (!messages.length && !fileLeftOut) notImported.push({ room: m.room_id, id: m.id, reason: 'nothing to import' });
+  return messages;
+}
+```
+
+### Import into CometChat
+
+Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
+60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
+failed, so you can fix them and run the import again safely. Copy it from
+[Migrating from Socket.IO or Firebase](/fundamentals/migrating-from-socketio-firebase#step-1-import-users-rooms-and-members).
+Copy `serverBytes()`, `existingUids()` and `assertGroupsAreOurs()` from
+[Migrating from TalkJS](/fundamentals/migrating-from-talkjs#import-into-cometchat) (`serverBytes()` is in its
+[Before you start](/fundamentals/migrating-from-talkjs#replace-the-token-endpoint)). The import also uses the Supabase
+client and the helpers from [Before you start](#replace-the-sign-in-to-the-chat).
+
+Run one import at a time, in its own folder, and pause changes to rooms and memberships until it finishes.
+
+```js
+import { renameSync, rmSync, writeFileSync } from 'node:fs';
+
+// The import takes the messages created before this time. In a maintenance window, the time the window started. When
+// you mirror new messages (Step 4), the time the mirror started: it sends the newer ones.
+const IMPORT_BEFORE = new Date(process.env.IMPORT_BEFORE).toISOString(); // stops if it isn't set to a valid time
+
+// CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
+// app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
+const ARCHIVAL_MONTHS = 6;
+const MARGIN_MS = 60 * 60 * 1000; // an hour, because the boundary moves while a request is on its way
+// The oldest message time CometChat accepts right now, plus the margin. CometChat works it out in UTC.
+function oldestAccepted() {
+  if (ARCHIVAL_MONTHS === null) return 0;
+  const d = new Date();
+  d.setUTCMonth(d.getUTCMonth() - ARCHIVAL_MONTHS);
+  return d.getTime() + MARGIN_MS;
+}
+
+const DATA_LIMIT = 66560; // CometChat refuses message data of this many bytes or more, as its server measures them
+const METADATA_LIMIT = 5120; // and metadata of this many bytes or more
+// With advanced moderation on, it also refuses text of 5,120 bytes or more. If your app doesn't use advanced
+// moderation, set this to false so long messages are kept.
+const ADVANCED_MODERATION = true;
+const TEXT_LIMIT = ADVANCED_MODERATION ? 5120 : Infinity;
+const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata ?? {}) < METADATA_LIMIT
+  && serverBytes(data.text ?? '') < TEXT_LIMIT;
+
+const authUsers = await listAuthUsers();
+const profiles = new Map((await readAll('profiles', 'id, display_name, avatar_url', ['id'])).map((p) => [p.id, p]));
+const rooms = await readAll('rooms', 'id, name, is_direct, created_at', ['id']);
+const roomMembers = await readAll('room_members', 'room_id, user_id, role, joined_at, last_read_at', ['room_id', 'user_id']);
+const allMessages = await readAll('messages',
+  'id, room_id, user_id, content, file_bucket, file_path, file_name, file_type, reply_to, created_at, edited_at, deleted_at',
+  ['created_at', 'id'], (query) => query.lt('created_at', IMPORT_BEFORE));
+
+// Users who can sign in. A soft-deleted account, or an ID in your tables with no Supabase Auth user, is a deleted user.
+const live = new Set([...authUsers.values()].filter((u) => !u.deleted_at).map((u) => u.id));
+const membersOf = new Map(rooms.map((r) => [r.id, []]));
+const membersLeftOut = []; // members whose account was deleted
+for (const member of roomMembers) {
+  if (live.has(member.user_id)) membersOf.get(member.room_id)?.push(member);
+  else membersLeftOut.push({ room: member.room_id, user: member.user_id });
+}
+const messagesOf = new Map(rooms.map((r) => [r.id, []]));
+for (const m of allMessages) messagesOf.get(m.room_id)?.push(m);
+
+// Stops before anything is imported if an ID isn't valid in CometChat (see "Check your IDs").
+const invalid = [...live, ...rooms.map((r) => String(r.id)), ...allMessages.map((m) => String(m.id))]
+  .filter((id) => !isCometChatId(id) || id === SYSTEM_UID || id === DELETED_UID);
+if (invalid.length) throw new Error(`Not valid as CometChat IDs, convert them first: ${invalid.slice(0, 10).join(', ')}`);
+
+// Rooms that become one-to-one conversations: marked is_direct, exactly two members who can both sign in, and no
+// messages from anyone else. If the same two users have more than one such room, those stay groups, so their
+// histories don't merge.
+const pairOf = (room) => membersOf.get(room.id).map((m) => m.user_id).sort().join(' ');
+const candidates = rooms.filter((r) => r.is_direct && membersOf.get(r.id).length === 2
+  && messagesOf.get(r.id).every((m) => membersOf.get(r.id).some((member) => member.user_id === m.user_id)));
+const pairs = new Map();
+for (const r of candidates) pairs.set(pairOf(r), (pairs.get(pairOf(r)) ?? 0) + 1);
+const direct = new Set(candidates.filter((r) => pairs.get(pairOf(r)) === 1).map((r) => r.id));
+// Every other room becomes a group, even one everyone has left, so its history is kept.
+const groupRooms = rooms.filter((r) => !direct.has(r.id) && (membersOf.get(r.id).length || messagesOf.get(r.id).length));
+
+// CometChat refuses a member who joined a group before the user or the group was created, and creates a user or group
+// that has no createdAt at the time of the import. So each one is created a second before the earliest time in its
+// history: its sign-up or the room's creation, its first join, its first message.
+const userSince = new Map();
+const roomSince = new Map();
+function since(map, id, time) {
+  const t = time ? seconds(time) - 1 : NaN;
+  if (id && t > 0 && !(map.get(id) <= t)) map.set(id, t);
+}
+for (const u of authUsers.values()) since(userSince, u.id, u.created_at);
+for (const r of rooms) since(roomSince, r.id, r.created_at);
+for (const member of roomMembers) {
+  since(userSince, member.user_id, member.joined_at);
+  since(roomSince, member.room_id, member.joined_at);
+}
+for (const m of allMessages) {
+  since(userSince, m.user_id, m.created_at);
+  since(roomSince, m.room_id, m.created_at);
+}
+let earliest = Math.floor(Date.now() / 1000);
+for (const t of [...userSince.values(), ...roomSince.values()]) earliest = Math.min(earliest, t);
+
+// Users: everyone who can sign in, and a "Deleted user" for each deleted author, so their messages keep their sender.
+// The system user and the shared "Deleted user" are created before everything else.
+const userEntries = [{ uid: SYSTEM_UID, name: 'System', createdAt: earliest - 1 },
+  { uid: DELETED_UID, name: 'Deleted user', createdAt: earliest - 1 }];
+for (const id of live) {
+  const profile = profiles.get(id);
+  const meta = authUsers.get(id).user_metadata ?? {};
+  const name = profile?.display_name || meta.full_name || meta.name || 'User';
+  userEntries.push({ uid: id, name: fitName(String(name)), avatar: await importedAvatar(id, profile?.avatar_url),
+    createdAt: userSince.get(id) });
+}
+const deletedAuthors = new Set(allMessages.map((m) => m.user_id).filter((id) => id && !live.has(id)));
+for (const id of deletedAuthors) {
+  if (!isCometChatId(id)) throw new Error(`Not valid as a CometChat ID, convert it first: ${id}`);
+  userEntries.push({ uid: id, name: 'Deleted user', createdAt: userSince.get(id) });
+}
+const existing = await existingUids();
+await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) => u.uid);
+
+const expectedGroups = groupRooms.map((r) => [String(r.id), String(r.id)]);
+await assertGroupsAreOurs(expectedGroups, 'supabaseRoomId');
+await importAll('groups', groupRooms.map((r) => ({
+  guid: String(r.id),
+  name: fitName(r.name || 'Conversation'),
+  type: 'private',
+  owner: SYSTEM_UID,
+  metadata: { supabaseRoomId: String(r.id) },
+  createdAt: roomSince.get(r.id),
+})), (g) => g.guid);
+// A group with one of these GUIDs can appear after the first check: check every group before adding members.
+await assertGroupsAreOurs(expectedGroups, 'supabaseRoomId', true);
+
+const SCOPES = { owner: 'admin', admin: 'admin', moderator: 'moderator' }; // any other role is a participant
+for (const r of groupRooms) {
+  const guid = String(r.id);
+  await importAll('members', membersOf.get(r.id).map((member) => ({
+    memberId: `${guid}_member_${member.user_id}`,
+    guid,
+    uid: member.user_id,
+    scope: SCOPES[member.role] ?? 'participant',
+    joinedAt: member.joined_at ? seconds(member.joined_at) : undefined,
+  })), (e) => e.memberId);
+}
+
+// Every member of a CometChat group, a page at a time.
+async function groupMembers(guid) {
+  const members = [];
+  for (let page = 1; ; page++) {
+    const batch = await cometchat('GET', `/groups/${guid}/members?perPage=100&page=${page}`);
+    members.push(...batch);
+    if (batch.length < 100) return members;
+  }
+}
+
+const notImported = []; // messages left out on purpose, and why
+const tooOld = [];      // messages older than the archival period and its margin, per room
+let nearCutoff = 0;     // messages within MARGIN_MS of the limit, left out to be safe (not counted in tooOld)
+const tooBig = [];      // messages CometChat would refuse
+const notRemoved = [];  // former members whose removal failed: the import stops with an error at the end
+const directConversations = {}; // room ID -> its two uids, for your app (Step 1)
+const muids = new Map(); // lowercased MUID -> the message it was made from
+for (const r of [...rooms.filter((r) => direct.has(r.id)), ...groupRooms]) {
+  const isDirect = direct.has(r.id);
+  const pair = membersOf.get(r.id);
+  if (isDirect) directConversations[r.id] = pair.map((member) => member.user_id);
+  const since = oldestAccepted(); // again for each room: the cutoff moves on while the import runs
+  const history = messagesOf.get(r.id);
+  const recent = history.filter((m) => Date.parse(m.created_at) >= since);
+  const near = history.filter((m) => Date.parse(m.created_at) < since && Date.parse(m.created_at) >= since - MARGIN_MS).length;
+  if (history.length - recent.length - near) tooOld.push({ room: r.id, messages: history.length - recent.length - near });
+  nearCutoff += near;
+  const messages = [];
+  for (const m of recent) {
+    let target = { receiverType: 'group', receiver: String(r.id) };
+    if (isDirect) { // to the other member, marked read if that member had read up to it
+      const other = pair.find((member) => member.user_id !== m.user_id);
+      target = { receiverType: 'user', receiver: other.user_id, readUntil: other.last_read_at };
+    }
+    for (const row of await toCometChatMessages(m, target, notImported)) {
+      if (fits(row.data)) messages.push(row);
+      else tooBig.push({ room: r.id, id: m.id, muid: row.muid, reason: "over CometChat's size limits" });
+    }
+  }
+  for (const m of messages) { // two messages with one MUID would import as one: stop instead
+    const other = muids.get(m.muid.toLowerCase());
+    if (other) throw new Error(`${other} and ${m.data.metadata.supabaseMessageId} both get the MUID ${m.muid}`);
+    muids.set(m.muid.toLowerCase(), m.data.metadata.supabaseMessageId);
+  }
+  try {
+    await importAll('messages', messages, (m) => m.muid);
+  } finally {
+    // Importing a message from someone who isn't in the group adds them to it: a former member, or a deleted user.
+    // Remove everyone who isn't a member of the room, also when some messages failed. Removals that fail are tried
+    // again when you run the import again, because the group still lists them.
+    if (!isDirect) {
+      const keep = new Set([SYSTEM_UID, ...membersOf.get(r.id).map((member) => member.user_id.toLowerCase())]);
+      for (const member of await groupMembers(String(r.id))) {
+        if (keep.has(member.uid)) continue;
+        try {
+          await cometchat('DELETE', `/groups/${String(r.id)}/members/${member.uid}`);
+        } catch (err) {
+          // Already removed, or deactivated, on an earlier run.
+          if (!['ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND', 'ERR_GUID_NOT_FOUND'].includes(err.code)) notRemoved.push({ guid: String(r.id), uid: member.uid, error: err.message });
+        }
+      }
+    }
+  }
+}
+
+// For your app (Step 1): each room that became a one-to-one conversation, with its two uids.
+writeFileSync('direct-conversations.json', JSON.stringify(directConversations, null, 2));
+// The files left out name your users' files: a new file, readable only by you, written whole before it replaces the
+// last one.
+rmSync('files-left-out.json.tmp', { force: true });
+writeFileSync('files-left-out.json.tmp', JSON.stringify(filesLeftOut, null, 2), { mode: 0o600, flag: 'wx' });
+renameSync('files-left-out.json.tmp', 'files-left-out.json');
+if (filesLeftOut.length) console.log(`${filesLeftOut.length} files were left out (saved in files-left-out.json)`);
+const tooOldCount = tooOld.reduce((sum, r) => sum + r.messages, 0);
+console.log(`${tooOldCount} messages older than your app's archival period were left out`, tooOld);
+if (nearCutoff) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
+console.log(`${notImported.length} messages were left out on purpose`, notImported);
+if (tooBig.length) console.log(`${tooBig.length} messages were over CometChat's size limits and were left out`, tooBig);
+if (membersLeftOut.length) console.log(`${membersLeftOut.length} members whose account was deleted were left out`, membersLeftOut);
+if (notRemoved.length) {
+  console.log(`${notRemoved.length} former members could not be removed from their groups`, notRemoved);
+  throw new Error('Some former members are still in their groups: run the import again to remove them');
+}
+```
+
+Things to know about the import:
+
+- **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
+  once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
+  Deactivating users in CometChat doesn't free room. `existingUids()` leaves out the users already in your app, so a
+  second run doesn't send them again.
+- **Users and groups are created as of their history.** CometChat refuses a member whose `joinedAt` is before the
+  user or the group was created, and a user or group imported without `createdAt` is created at the time of the
+  import, so the import sets each one's `createdAt` to a second before the earliest sign-up, room creation, join or
+  message it has. A user who is already in your CometChat app keeps the `createdAt` it has, and `existingUids()` leaves
+  them out of the import, so run the import before anyone logs in to the CometChat version of your app.
+- **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
+  CometChat support to turn it on.
+- **Messages older than your app's archival period are rejected.** The period is 6 months by default, and CometChat can
+  change it for your app: set `ARCHIVAL_MONTHS` to match, or to `null` if your app keeps all history. The import counts
+  the messages it leaves out for that reason, in each room and in total, and how many of them were within the hour of
+  margin it keeps. To bring older history, contact CometChat before you import.
+- **Only what your tables hold can be imported.** Messages sent only over Realtime Broadcast, such as those of the
+  Supabase UI Library's Realtime Chat without an `onMessage` that stores them, aren't in your tables. According to
+  Supabase's [Broadcast](https://supabase.com/docs/guides/realtime/broadcast) documentation, Realtime stores a Broadcast
+  message in `realtime.messages` only when it's sent from the database or with `persist`, and keeps messages for 72
+  hours, as of December 18, 2026. The import doesn't read them.
+- **Messages left out on purpose** are listed in `notImported` with their ID and reason: deleted messages, and messages
+  with nothing to import.
+- **Files.** Files in public buckets keep their public URLs, which work while your Supabase project serves them.
+  `getPublicUrl()` doesn't check that a file exists, so a file deleted from its bucket gives a link that doesn't open.
+  Files in private buckets, and files outside a room's folder, are listed in `files-left-out.json` (see
+  [Files](#files)). To keep public files after you shut down your Supabase project, copy them as well.
+- **Former members stay out.** Importing a message from someone who has left a room, or from a deleted user, adds them
+  to the group, so the import removes them again afterwards with [Kick member](/rest-api/group-members/kick). A removal
+  can leave a "kicked" action message in the group. With **Include Group Actions** on, as it is by default (see
+  [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
+  activity in the conversation list can be the removal of a former member, counted as unread. If a removal fails, the
+  import still tries the others, lists the failures and stops with an error at the end: run it again, and it retries
+  them. Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
+  `ERR_PLAN_RESTRICTION`, so check your plan before you import rooms that people have left.
+- **Groups are owned by a system user.** Every group is owned by `supabase-system`, so a deleted account never owns
+  one. Members with the role `owner` or `admin` get the `admin` scope, `moderator` the `moderator` scope, and everyone
+  else is a participant. Members whose account was deleted are left out and listed in `membersLeftOut`.
+- **Deleted accounts.** Messages whose `user_id` is null come from `supabase-deleted-user`, named "Deleted user". An
+  author ID that isn't a Supabase Auth user any more, or is soft-deleted, gets its own user named "Deleted user". The token
+  route refuses the access tokens of a user who is no longer in Supabase Auth, but the `@supabase/supabase-js` reference
+  doesn't say whether `getUser()` refuses a soft-deleted user, and a CometChat login someone already has keeps working.
+  To lock them out at once, [deactivate them](/rest-api/users/deactivate) in CometChat.
+- **Rooms everyone has left** become groups with no members but the system user, so their history is kept and no one can
+  read it until you add members. A room with no members and no messages is left out. A direct room with no messages has
+  nothing to import: its two users can start chatting at any time.
+- **Other users can see profiles.** A user's name and avatar are visible to the other users of your app. The import,
+  and the token route for users who sign up later, take the name from `profiles.display_name`, then from the
+  `full_name` or `name` in the user's Supabase `user_metadata`, and never from the email address. Names over 100
+  characters are cut. Nothing else from `user_metadata` or `app_metadata` is copied.
+- **Large messages.** Messages over 66,560 bytes of data, or, with advanced moderation on, 5,120 bytes of text, as
+  CometChat's server measures them, are left out and listed in `tooBig`. If your app doesn't use advanced moderation,
+  set `ADVANCED_MODERATION` to `false` so long messages are kept.
+- **Not imported:** reactions, per-member read state in groups (the import API takes one optional `readAt` time per
+  message, so only one-to-one conversations get it), mentions as CometChat mentions, and edit history. Replies come in as
+  ordinary messages, with the parent message's ID in `metadata.replyTo`. See
+  [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
+- **A consistent read.** The import reads each table in pages. Rows that are inserted after `IMPORT_BEFORE` are outside
+  the read, but a row that is deleted while it runs can move another row between pages, so run it in a maintenance
+  window, or with the mirror from [Step 4](#step-4-switch-over) and no deletions.
+- **Large apps.** The import keeps every message in memory. For a very large app, read and import one room at a time.
+
+## Step 4: Switch over
+
+*Supabase details in this section are as of December 18, 2026.*
+
+The simplest switch is a short maintenance window: stop writes to your chat tables (for example, with a Row Level
+Security policy that refuses inserts), set `IMPORT_BEFORE` to that time, run the import, release the CometChat version
+of your app, and require users to update. Rehearse the whole import first in a separate CometChat app. Then run the
+real import once, in the window, into your production app: a second run into the same app doesn't pick up messages
+that were edited or deleted, or members who left, after the first.
+
+If users must keep chatting while they upgrade, keep both in sync until everyone has moved: copy each new message
+from your tables to CometChat, and each CometChat message back to your tables. The
+[Socket.IO and Firebase guide](/fundamentals/migrating-from-socketio-firebase#step-2-mirror-new-messages-both-ways)
+shows this pattern for a backend you run yourself, including what to do when a send fails or its result is unknown.
+With Supabase:
+
+- **From your tables to CometChat.** According to Supabase's
+  [Database Webhooks](https://supabase.com/docs/guides/database/webhooks) documentation, a Database Webhook calls an
+  HTTP endpoint after an insert, with the new row in the payload's `record`, and you can add HTTP headers to the call:
+  add a secret that your endpoint checks. In the endpoint, send the message with
+  [Send message](/rest-api/messages/send-message), on behalf of the row's `user_id`, with the row's ID as its `muid`,
+  and save the CometChat message ID in the row. Send message doesn't reject a repeated `muid`, so a message that
+  already has a CometChat ID is never sent again. Supabase's documentation doesn't describe retries for Database
+  Webhooks, so check with Supabase before you rely on every call arriving, and run a scheduled job that sends the rows
+  that have no CometChat ID yet.
+- **From CometChat to your tables.** A CometChat webhook for `message_sent` (see [Webhooks](/fundamentals/webhooks))
+  calls your server, which inserts the message as a row with a unique `cometchat_id` column set to the CometChat
+  message ID, so a repeated delivery isn't stored twice, and a mark such as `mirrored_from = 'cometchat'`. The Database
+  Webhook's endpoint skips rows with that mark, so messages never go round in a loop, and the `message_sent` handler
+  skips the messages your endpoint sent.
+- **The history.** Set `IMPORT_BEFORE` to the time the mirror started: the import takes the messages before it, and
+  the mirror sends the rest.
+
+For help planning the switch, [contact sales](https://www.cometchat.com/contact-sales).
+
+Push notifications move too. Device push tokens aren't part of the import: when a user logs in to the CometChat
+version of your app, register the device's token with CometChat, as [Push notifications](/notifications/push-overview)
+describes. If your server sends its own chat notifications (for example from a Database Webhook or an Edge Function), stop sending them to users
+who have moved, or they get each message twice.
+
+Once everyone has moved, remove the Database Webhooks, the Realtime code and the chat tables' policies your app no
+longer uses, and decide how long to keep the old tables and the files in Storage.
+
+## Limits to plan for
+
+*Supabase details in this section are as of December 18, 2026.*
+
+Values for Supabase (the first three rows) are as of December 18, 2026.
+
+| Limit | Value |
+| --- | --- |
+| Supabase Data API reads | Up to 1,000 rows per request by default (max rows); your project may use another value |
+| Supabase Auth `listUsers()` | No documented maximum page size; the import asks for 1,000 per page |
+| Supabase Realtime stored messages | Kept 72 hours, and only for Broadcast from the database or with `persist` |
+| Data Import API | 50 entries per request, 60 requests per minute |
+| Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
+| Imported messages | Within your app's archival period (6 months by default); message data under 66,560 bytes, and text under 5,120 bytes with advanced moderation on |
+| Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
+| Message `muid` | Up to 100 characters |
+| User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
+| Repeated `muid` on Send message | Not rejected: retry only messages without a CometChat ID |
+| Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
+
+See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit, and Supabase's
+[configuration reference](https://supabase.com/docs/guides/local-development/cli/config) and
+[Broadcast](https://supabase.com/docs/guides/realtime/broadcast) documentation for its current values.
+
+## About this guide
+
+This guide was last checked on December 18, 2026 against `@supabase/supabase-js` 2.120.1 and the Supabase UI
+Library's Realtime Chat component, and CometChat's JavaScript SDK 4.3.1 and React UI Kit 7.5.0. Third-party APIs,
+features and limits change over time, so check the provider's current documentation before you migrate.
+
+All third-party product names and trademarks mentioned in this documentation belong to their respective owners. They
+are referenced solely for identification and to assist developers in migrating their existing integrations to
+CometChat. CometChat is not affiliated with, sponsored by, or endorsed by the referenced providers. Third-party APIs,
+features, and services are subject to their respective terms and may change over time.
+
+## Related
+
+- [Data Import and Migration](/fundamentals/data-import-and-migration)
+- [Webhooks](/fundamentals/webhooks)
+- [Properties and constraints](/articles/properties-and-constraints)
