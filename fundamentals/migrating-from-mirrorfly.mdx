@@ -1,0 +1,1340 @@
+---
+title: "Migrating from MirrorFly"
+sidebarTitle: "From MirrorFly"
+description: "Move a MirrorFly chat app to CometChat: replace the MirrorFly UI Kit, the user registration and the SDK calls, and import your users, groups and messages with MirrorFly's admin API."
+canonical: "https://www.cometchat.com/docs/fundamentals/migrating-from-mirrorfly"
+---
+
+This guide covers moving an in-app chat built on MirrorFly to CometChat:
+
+- how MirrorFly concepts map to CometChat
+- how to replace the MirrorFly UI Kit, the user registration and the SDK calls
+- how to bring your users, groups and messages across
+
+The examples use React and JavaScript, with the `mirrorfly-sdk` and `mirrorfly-uikit` packages and MirrorFly's admin
+REST API on the MirrorFly side, and the [React UI Kit](/ui-kit/react/overview) and
+[JavaScript SDK](/sdk/javascript/overview) on the CometChat side. The same steps apply on every platform.
+
+The steps are the same whether MirrorFly hosts your deployment or you host it yourself. Step 3 says what to do if your
+deployment doesn't have the admin API it uses.
+
+## How MirrorFly maps to CometChat
+
+*MirrorFly details in this section are as of December 18, 2026.*
+
+| MirrorFly | CometChat |
+| --- | --- |
+| License key (in the app) and API credentials (on your server) | App ID and Region (in the app), REST API key (on your server) |
+| `SDK.initializeSDK({ licenseKey, callbackListeners })` | `CometChat.init()`, then listeners such as `CometChat.addMessageListener()` |
+| `SDK.register(userIdentifier)`, then `SDK.connect(username, password)` | `CometChat.login(authToken)`, with an [auth token](/rest-api/auth-tokens/create) your server creates (`POST /v3/users/{uid}/auth_tokens`) |
+| User (`userId`, `nickName`, `image`, `metaData`) | User (`uid`, `name`, `avatar`, `metadata`), with `metaData` in `metadata.mirrorflyMetaData` |
+| User or group JID (`SDK.getJid()`, `SDK.getGroupJid()`) | Not needed: CometChat addresses a user by `uid` and a group by `guid` |
+| Single chat | A one-to-one conversation between two users (no group) |
+| Group (`groupId`, `groupName`, `groupProfileImage`) | Private group (`guid`, `name`, `icon`) |
+| Group admin | Group member with the `admin` scope |
+| Group participant | Group member with the `participant` scope |
+| Text messages | Text messages |
+| Image, video, audio and file messages | Media messages (image, video, audio or file) |
+| Location and contact messages | [Custom messages](/sdk/javascript/send-message#custom-message) of type `location` and `contact` |
+| `ChatApp` from `mirrorfly-uikit` | [CometChat UI Kit](/ui-kit/react/overview) components: see [Step 1](#step-1-replace-the-ui-components) |
+| `messageListener` and the other callback listeners | `MessageListener`, `UserListener` and `GroupListener` |
+| Voice and video calls | [CometChat Calls](/calls/javascript/overview) |
+
+### Convert IDs first
+
+A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
+[lowercased automatically](/articles/properties-and-constraints). MirrorFly's [JavaScript SDK documentation](https://www.mirrorfly.com/docs/chat/javascript/v2/quick-start/) says a user
+identifier can contain only lowercase letters, digits, hyphens and underscores, which CometChat accepts too. Its admin
+API for [creating users](https://www.mirrorfly.com/docs/platformapi/adminapis/user/createuser/), though, accepts identifiers of up to 191 characters, as of December 18, 2026, and describes no
+character rules. Convert every MirrorFly user and group ID with one function, and use that same function in the app, on
+the server and in the import, so the same MirrorFly ID always becomes the same CometChat ID:
+
+```js title="chat-ids.js"
+export function toCometChatId(id) {
+  const raw = String(id);
+  // Only A-Z is lowercased. a-z, 0-9, `_` and `-` stay; any other character becomes `_`, one per UTF-16 code unit
+  // (so `😀` gives `__`). Port it exactly that way, so every platform makes the same IDs.
+  let out = raw.replace(/[A-Z]/g, (c) => c.toLowerCase()).replace(/[^a-z0-9_-]/g, '_');
+  // If the ID changed or is too long, add a short hash of the original so different IDs never merge.
+  // app_system is CometChat's own user, so it is treated as changed.
+  if (out !== raw || out.length > 100 || out === 'app_system') {
+    let h = 0;
+    for (const c of raw) h = (Math.imul(31, h) + c.codePointAt(0)) >>> 0;
+    out = `${out.slice(0, 90)}_${h.toString(36)}`;
+  }
+  return out;
+}
+```
+
+An ID that is already valid comes back unchanged, except `app_system`, which CometChat keeps for itself. MirrorFly
+group IDs are UUIDs in its documentation's examples, so they usually come back unchanged too. Keep this function exactly
+the same on every platform you port it to.
+
+## Before you start
+
+*MirrorFly details in this section are as of December 18, 2026.*
+
+Create a CometChat app and note its **App ID**, **Region** and a **REST API key** (Dashboard → Credentials). The REST
+API key has full access to your app: keep it on your server and never ship it in an app.
+
+### Replace the user registration
+
+According to MirrorFly's [JavaScript SDK quick start](https://www.mirrorfly.com/docs/chat/javascript/v2/quick-start/), a MirrorFly app starts the SDK with your license key, registers the user with
+`SDK.register()` and a user identifier, and connects with the username and password that the registration returns. Some
+apps create users from their server instead, with MirrorFly's Create User admin API. Replace both with one endpoint on
+your server that creates the CometChat user on first login and returns a CometChat auth token. It uses the CometChat
+REST API key, which must stay on your server.
+
+```js
+const COMETCHAT_API = `https://${COMETCHAT_APP_ID}.api-${COMETCHAT_REGION}.cometchat.io/v3`;
+
+async function cometchat(method, path, body) {
+  const res = await fetch(`${COMETCHAT_API}${path}`, {
+    method,
+    headers: { apikey: COMETCHAT_REST_API_KEY, 'content-type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status}`), { code: json.error?.code });
+  return json.data;
+}
+
+// CometChat names are up to 100 characters: cut a longer one by character, so an emoji isn't cut in half.
+const fitName = (name) => Array.from(name).slice(0, 100).join('');
+
+// The size CometChat's server measures: PHP's json_encode writes "/" as "\/" and every non-ASCII character as
+// \uXXXX (an emoji takes two), so it can be several times the UTF-8 size. Numbers are counted as PHP writes them:
+// 1e-7 as 1.0e-7, 0.00001 as 1.0e-5, and integers from 2**63 as floats (9.223372036854776e+18).
+// PHP also writes an object whose keys are 0, 1, 2 ... in order as a list, which is shorter ({} becomes []).
+const serverBytes = (value) => {
+  let quoted = 0; // numbers rewritten below as strings: their two quotes aren't part of PHP's size
+  const json = JSON.stringify(value, (k, v) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const keys = Object.keys(v); // an object keyed "0", "1", ... in order reaches the server as a list: [...]
+      return keys.every((key, i) => key === String(i)) ? Object.values(v) : v;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) || (Number.isInteger(v) && Math.abs(v) < 2 ** 63)) return v;
+    const [digits, exponent] = v.toExponential().split('e');
+    if (Number(exponent) >= -4 && Number(exponent) <= 16) return v; // PHP writes these as JavaScript does
+    quoted += 1;
+    return `${digits.includes('.') ? digits : `${digits}.0`}e${exponent}`; // as PHP writes it
+  });
+  return json.replace(/[\u0080-￿]/g, '\\uXXXX').replace(/\//g, '\\/').length - 2 * quoted;
+};
+const METADATA_LIMIT = 5120; // CometChat refuses user, group and message metadata of this many bytes or more
+
+// A user's, group's or message's metadata: your own fields, and the MirrorFly metaData under `mirrorflyMetaData`, so
+// neither can overwrite the other. CometChat refuses metadata of 5 KB or more. If it doesn't fit, the largest metaData
+// fields are left out, and the full name too if it can't fit even without them. The left-out names are listed, as many
+// as fit, with a count when the list is cut.
+function fitMetadata(custom, fields) {
+  const extra = { ...fields };
+  const kept = { ...custom };
+  const omitted = [];
+  let listed = 0; // how many omitted names are listed
+  const metadata = () => ({
+    ...extra,
+    mirrorflyMetaData: Object.keys(kept).length ? kept : undefined,
+    mirrorflyMetaDataOmitted: listed ? omitted.slice(0, listed) : undefined,
+    omittedMetaDataCount: omitted.length > listed ? omitted.length : undefined,
+  });
+  if (serverBytes(metadata()) < METADATA_LIMIT) return metadata(); // it all fits: nothing to work out
+  const n = Object.keys(kept).length; // if every metaData field is left out, only their count is kept
+  if (extra.fullName !== undefined && serverBytes({ ...extra, omittedMetaDataCount: n || undefined }) >= METADATA_LIMIT) {
+    delete extra.fullName;
+    extra.fullNameOmitted = true;
+  }
+  // The size each field adds, measured as [key, value]: {"0": …} alone would be measured as a list
+  const size = Object.fromEntries(Object.keys(kept).map((key) => [key, serverBytes([key, kept[key]])]));
+  const largestFirst = Object.keys(kept).sort((a, b) => size[b] - size[a]); // worked out once
+  while (serverBytes(metadata()) >= METADATA_LIMIT && largestFirst.length) {
+    const largest = largestFirst.shift();
+    omitted.push(largest);
+    delete kept[largest];
+  }
+  listed = omitted.length; // the whole list, which needs no count, if it fits
+  if (serverBytes(metadata()) >= METADATA_LIMIT) {
+    listed = 0;
+    while (listed < omitted.length - 1) {
+      listed += 1;
+      if (serverBytes(metadata()) >= METADATA_LIMIT) { listed -= 1; break; }
+    }
+  }
+  if (serverBytes(metadata()) >= METADATA_LIMIT) throw new Error(`metadata is 5 KB or more without metaData: ${Object.keys(extra)}`);
+  return metadata();
+}
+
+// A user's or group's name and metadata. A name that was cut is kept whole in metadata.fullName if the metadata still
+// fits; otherwise metadata.fullNameOmitted is set.
+const named = (name, fields, custom = {}) =>
+  ({ name: fitName(name), metadata: fitMetadata(custom, { ...fields, fullName: fitName(name) !== name ? name : undefined }) });
+
+// Replaces SDK.register() in the app, or your server's call to MirrorFly's Create User API
+app.post('/chat-token', requireSession, async (req, res) => {
+  const mirrorflyUserId = req.user.id;           // the user identifier your app registered with MirrorFly
+  const uid = toCometChatId(mirrorflyUserId);
+  // Your table: CometChat uid -> the MirrorFly user it was made from. Only your server writes it.
+  const owner = await db.chatIds.claim(uid, mirrorflyUserId); // saves the pair if uid is new, returns the saved user
+  if (owner !== mirrorflyUserId) return res.status(409).json({ error: 'chat account conflict' });
+  // The app says which CometChat user its SDK is still logged in as: if it's this user, no token is needed. Otherwise
+  // CometChat returns the token it made earlier for this user without a device ID, or makes one if there's none.
+  if (req.query.loggedInAs === uid) return res.json({ uid });
+  try {
+    await cometchat('POST', '/users', { uid, ...named(req.user.name || mirrorflyUserId, { '@private': { mirrorflyUserId } }) });
+  } catch (err) {
+    if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
+  }
+  const { authToken } = await cometchat('POST', `/users/${uid}/auth_tokens`, {});
+  res.json({ authToken, uid }); // the app checks uid against the login the SDK kept
+});
+```
+
+`db.chatIds` stands for a table in your own database. Two MirrorFly IDs can become the same CometChat ID (for example
+`Ana.Lee` and `ana_lee_…`), so the route only hands out a token for the CometChat user that was made from this MirrorFly
+user. The check can't use the CometChat user's `metadata`, because users can edit their own metadata from the app.
+`claim()` must be atomic: insert the pair only if the uid is new (for example with `INSERT … ON CONFLICT DO NOTHING`),
+then return the MirrorFly user saved for that uid. The import in Step 3 claims every user it imports. If your CometChat
+app already has users that didn't come from MirrorFly, save their uids in the table first with an empty MirrorFly user
+ID (no MirrorFly user has one), so the route refuses them.
+
+Each part of the MirrorFly login has a counterpart:
+
+| MirrorFly | What it did | In CometChat |
+| --- | --- | --- |
+| License key passed to `SDK.initializeSDK()` | Named your MirrorFly app | The App ID and Region you pass to `CometChat.init()` or `UIKitSettingsBuilder` |
+| `SDK.register(userIdentifier)` | Registered the user and returned a generated username and password | The route above creates the user on first login and returns an auth token |
+| `SDK.connect(username, password)` | Opened the user's connection | `CometChat.login(authToken)`. The SDK keeps the login, so the app asks for a token only when it isn't still logged in as that user |
+| `SDK.logout()` | Closed the connection | `CometChat.logout()` |
+
+A CometChat auth token has no expiry. It works until you revoke it, or until the user has 100 newer active tokens: each
+user keeps at most 100, and the oldest are archived. The route asks CometChat for a token only when the app isn't still
+logged in as that user, and CometChat then returns the token it made earlier for the user without a device ID, or makes
+one.
+
+## Step 1: Replace the UI components
+
+*MirrorFly details in this section are as of December 18, 2026.*
+
+MirrorFly's [web UI Kit](https://www.mirrorfly.com/docs/uikit/web/quick-start/) (`mirrorfly-uikit`, a React library) renders the whole chat with one `ChatApp` component, which takes your
+license key and the user identifier, and shows a single conversation when you pass it `customConversation`. These
+[React UI Kit](/ui-kit/react/overview) components replace it:
+
+| MirrorFly UI Kit | CometChat UI Kit |
+| --- | --- |
+| `ChatApp` (chat list and conversation) | `CometChatConversations` next to `CometChatMessageHeader`, `CometChatMessageList` and `CometChatMessageComposer` |
+| `ChatApp` with `customConversation` (one conversation) | `CometChatMessageHeader`, `CometChatMessageList` and `CometChatMessageComposer` for one user or group |
+| `mirrorfly-uikit/dist/assets/scss/bundle.css` | [UI Kit theming](/ui-kit/react/theming) |
+
+The UI Kit needs the CometChat SDK to be initialised and logged in before it renders. Do that once, at startup, with
+the auth token from your `/chat-token` route. The SDK keeps the last login in the browser, and that may be another
+account's: someone else may have used your app in the same browser. So reuse it only if it is the CometChat user your
+server returns for the person signed in to your app now, and log it out otherwise:
+
+```tsx title="src/main.tsx"
+import { createRoot } from 'react-dom/client';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { CometChatProvider, CometChatUIKit, UIKitSettingsBuilder } from '@cometchat/chat-uikit-react';
+import { mirrorflyMessages } from './mirrorfly-messages';
+import App from './App';
+
+// One provider for the whole app, so the chat list and every single conversation share one UI Kit. The list is made
+// once: a new list on each render would rebuild the plugins.
+const plugins = [mirrorflyMessages];
+
+const settings = new UIKitSettingsBuilder()
+  .setAppId(COMETCHAT_APP_ID)
+  .setRegion(COMETCHAT_REGION)
+  .subscribePresenceForAllUsers()
+  .build();
+
+CometChatUIKit.init(settings)
+  .then(async () => {
+    // The SDK keeps its login in the browser, so it can belong to someone who used this browser before. Your server
+    // says which CometChat user goes with the person signed in now: if it's someone else, log in again.
+    const user = await CometChat.getLoggedinUser();
+    const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(user?.getUid() ?? '')}`, { method: 'POST' });
+    const { authToken, uid } = res.ok ? await res.json() : {};
+    if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+    if (user?.getUid() !== uid) {
+      if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+      if (user) await CometChatUIKit.logout();
+      await CometChatUIKit.loginWithAuthToken(authToken);
+    }
+    createRoot(document.getElementById('root')!).render(
+      <CometChatProvider plugins={plugins}>
+        <App />
+      </CometChatProvider>,
+    );
+  })
+  .catch((err) => {
+    console.error('Chat could not start', err); // show your own error screen: the chat needs a CometChat login
+  });
+```
+
+When a user signs out of your app, call `CometChatUIKit.logout()` as well.
+
+The import creates three custom message types: `location`, `contact`, and `mirrorfly` for any other kind of MirrorFly
+message. The `CometChatProvider` in `main.tsx` registers them with the UI Kit. Mount it only there: the components below
+don't add their own. Replace the labels with your app's own renderers for fields you intend participants to see.
+
+```tsx title="src/mirrorfly-messages.tsx"
+import type { CustomMessage } from '@cometchat/chat-sdk-javascript';
+import type { CometChatMessagePlugin } from '@cometchat/chat-uikit-react';
+
+export const mirrorflyMessages: CometChatMessagePlugin = {
+  id: 'mirrorfly-import',
+  messageCategories: ['custom'],
+  messageTypes: ['location', 'contact', 'mirrorfly'],
+  renderBubble(message) {
+    const data = (message as CustomMessage).getCustomData() as {
+      latitude?: number; longitude?: number; name?: string;
+    };
+    if (message.getType() === 'location') {
+      if (typeof data.latitude !== 'number' || typeof data.longitude !== 'number') return <span>Location</span>;
+      return <span>Location: {data.latitude}, {data.longitude}</span>;
+    }
+    if (message.getType() === 'contact') return <span>Contact: {data.name || 'no name'}</span>;
+    return <span>Message</span>;
+  },
+  getLastMessagePreview: (message) =>
+    ({ location: 'Location', contact: 'Contact' } as Record<string, string>)[message.getType()] ?? 'Message',
+};
+```
+
+Then replace `ChatApp` with the conversation list and the message view:
+
+<CodeGroup>
+```tsx MirrorFly
+import { ChatApp } from 'mirrorfly-uikit/dist';
+import 'mirrorfly-uikit/dist/assets/scss/bundle.css';
+
+export function Chat({ userIdentifier }: { userIdentifier: string }) {
+  return <ChatApp licenseKey={MIRRORFLY_LICENSE_KEY} userIdentifier={userIdentifier} />;
+}
+```
+
+```tsx CometChat
+import { useState } from 'react';
+import type { User, Group, Conversation } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatConversations,
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+} from '@cometchat/chat-uikit-react';
+
+export function Chat() {
+  const [user, setUser] = useState<User>();
+  const [group, setGroup] = useState<Group>();
+  const open = (conversation: Conversation) => {
+    const withWhom = conversation.getConversationWith();
+    if (conversation.getConversationType() === 'user') { setUser(withWhom as User); setGroup(undefined); }
+    else { setGroup(withWhom as Group); setUser(undefined); }
+  };
+  return (
+    <div style={{ display: 'flex', height: '600px' }}>
+      <div style={{ width: 360 }}>
+        <CometChatConversations onItemClick={open} />
+      </div>
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
+        {(user || group) && (
+          <>
+            <CometChatMessageHeader user={user} group={group} />
+            <CometChatMessageList user={user} group={group} />
+            <CometChatMessageComposer user={user} group={group} />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+```
+</CodeGroup>
+
+A `ChatApp` with `customConversation` showed one conversation by the other user's MirrorFly ID. In CometChat that is a
+one-to-one conversation with the user `toCometChatId(userId)`, and a MirrorFly group is the group
+`toCometChatId(groupId)`. The component below converts the ID with `toCometChatId` from
+[`chat-ids.js`](#convert-ids-first). In a TypeScript app, add this declaration next to that file, so TypeScript knows its
+type:
+
+```ts title="src/chat-ids.d.ts"
+export function toCometChatId(id: string): string;
+```
+
+```tsx
+import { useEffect, useState } from 'react';
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import {
+  CometChatMessageHeader,
+  CometChatMessageList,
+  CometChatMessageComposer,
+} from '@cometchat/chat-uikit-react';
+import { toCometChatId } from './chat-ids';
+
+// Replaces <ChatApp customConversation={…} />: one conversation, with a MirrorFly user or group, by its MirrorFly ID.
+// height is the view's own, in pixels by default: a percentage works only inside a parent that has a height.
+export function SingleConversation({ userId, groupId, height = 600 }: {
+  userId?: string; groupId?: string; height?: number | string;
+}) {
+  const [chat, setChat] = useState<{ user?: CometChat.User; group?: CometChat.Group }>();
+  useEffect(() => {
+    let current = true; // false once the conversation changes: a slower, older lookup must not replace the new one
+    setChat(undefined); // show nothing, not the previous conversation, until this one is found
+    const found = userId
+      ? CometChat.getUser(toCometChatId(userId)).then((user) => ({ user }))
+      : CometChat.getGroup(toCometChatId(groupId ?? '')).then((group) => ({ group }));
+    found.then((chat) => { if (current) setChat(chat); }, console.error);
+    return () => { current = false; };
+  }, [userId, groupId]);
+  if (!chat) return null;
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height }}>
+      <CometChatMessageHeader {...chat} />
+      <CometChatMessageList {...chat} />
+      <CometChatMessageComposer {...chat} />
+    </div>
+  );
+}
+```
+
+Keep your routes. A route like `/chat/:userId` can stay as it is: convert the parameter as above and existing links
+keep working after the import. Remove the MirrorFly UI Kit's stylesheet and apply your colours and fonts with the UI
+Kit's [theming](/ui-kit/react/theming).
+
+On other platforms, use the matching UI Kit: [React Native](/ui-kit/react-native/overview),
+[Flutter](/ui-kit/flutter/overview), [iOS](/ui-kit/ios/overview), [Android](/ui-kit/android/overview),
+[Angular](/ui-kit/angular/overview) or [Vue](/ui-kit/vue/overview). They have the same components. For a chat that
+you add to a website without a build, use the [CometChat Widget](/widget/html/overview).
+
+## Step 2: Replace the SDK calls
+
+*MirrorFly details in this section are as of December 18, 2026.*
+
+If your app draws its own chat screens on the MirrorFly SDK, keep them and replace the SDK calls. Install
+`@cometchat/chat-sdk-javascript` (see the [JavaScript SDK](/sdk/javascript/overview)) and remove `mirrorfly-sdk`.
+
+<CodeGroup>
+```js MirrorFly
+import * as SDK from 'mirrorfly-sdk';
+
+await SDK.initializeSDK({
+  licenseKey: MIRRORFLY_LICENSE_KEY,
+  callbackListeners: {
+    messageListener: (event) => handleMessageEvent(event), // new messages, receipts and typing, in every chat
+    presenceListener: (presence) => showPresence(presence),
+  },
+});
+const registered = await SDK.register(userIdentifier);
+await SDK.connect(registered.data.username, registered.data.password);
+
+const jid = otherUserId ? SDK.getJid(otherUserId) : SDK.getGroupJid(groupId);
+const toJid = jid.userJid ?? jid.groupJid;
+const history = await SDK.getChatMessages({ toJid, limit: 50 });
+
+await SDK.sendTextMessage({ toJid, messageText: text });
+await SDK.sendSeenStatus(toJid, lastMessageId);
+await SDK.sendTypingStatus(toJid);
+await SDK.sendTypingGoneStatus(toJid);
+
+const recentChats = await SDK.getRecentChatsByPagination({ limit: 20 });
+
+await SDK.logout();
+```
+
+```js CometChat
+import { CometChat } from '@cometchat/chat-sdk-javascript';
+import { toCometChatId } from './chat-ids';
+
+const settings = new CometChat.AppSettingsBuilder()
+  .setRegion(COMETCHAT_REGION)
+  .subscribePresenceForAllUsers()
+  .autoEstablishSocketConnection(true)
+  .build();
+await CometChat.init(COMETCHAT_APP_ID, settings);
+const current = await CometChat.getLoggedinUser(); // kept in the browser: it may be the previous user's
+const res = await fetch(`/chat-token?loggedInAs=${encodeURIComponent(current?.getUid() ?? '')}`, { method: 'POST' });
+const { authToken, uid } = res.ok ? await res.json() : {};
+if (!uid) throw new Error(`No CometChat login for this user (${res.status})`); // never open the chat without one
+if (current?.getUid() !== uid) {
+  if (!authToken) throw new Error(`No CometChat token for ${uid} (${res.status})`); // keep the saved login
+  if (current) await CometChat.logout();
+  await CometChat.login(authToken);
+}
+
+// No JID: a user is addressed by uid and a group by guid.
+const receiver = otherUserId ? toCometChatId(otherUserId) : toCometChatId(groupId);
+const receiverType = otherUserId ? CometChat.RECEIVER_TYPE.USER : CometChat.RECEIVER_TYPE.GROUP;
+// The listener gets the messages of every conversation the user is in: show only this conversation's.
+const inConversation = (message) => message.getReceiverType() === receiverType
+  && (otherUserId ? message.getSender().getUid() === receiver : message.getReceiverId() === receiver);
+CometChat.addMessageListener('chat', new CometChat.MessageListener({
+  onTextMessageReceived: (message) => { if (inConversation(message)) showMessage(message); },
+  onMediaMessageReceived: (message) => { if (inConversation(message)) showMessage(message); },
+  onCustomMessageReceived: (message) => { if (inConversation(message)) showMessage(message); },
+  onTypingStarted: (typing) => showTyping(typing),
+  onTypingEnded: (typing) => hideTyping(typing),
+  onMessagesRead: (receipt) => showReceipt(receipt),
+}));
+CometChat.addUserListener('presence', new CometChat.UserListener({
+  onUserOnline: (user) => showPresence(user),
+  onUserOffline: (user) => showPresence(user),
+}));
+
+const builder = new CometChat.MessagesRequestBuilder().setLimit(50);
+const request = (otherUserId ? builder.setUID(receiver) : builder.setGUID(receiver)).build();
+const messages = await request.fetchPrevious(); // call it again for each older page
+
+const sent = await CometChat.sendMessage(new CometChat.TextMessage(receiver, text, receiverType));
+showMessage(sent);
+if (messages.length) await CometChat.markAsRead(messages.at(-1)); // the latest message, and every one before it
+CometChat.startTyping(new CometChat.TypingIndicator(receiver, receiverType));
+CometChat.endTyping(new CometChat.TypingIndicator(receiver, receiverType));
+
+const conversations = await new CometChat.ConversationsRequestBuilder().setLimit(20).build().fetchNext();
+
+CometChat.removeMessageListener('chat');
+CometChat.removeUserListener('presence');
+await CometChat.logout();
+```
+</CodeGroup>
+
+The other calls map like this:
+
+| MirrorFly JavaScript SDK | CometChat JavaScript SDK |
+| --- | --- |
+| `SDK.sendMediaFileMessage({ toJid, messageType, fileMessageParams })` | `CometChat.sendMediaMessage()`: see [Media message](/sdk/javascript/send-message#media-message) |
+| `SDK.getLastSeen()` | `user.getLastActiveAt()`: see [User presence](/sdk/javascript/user-presence) |
+| `SDK.createGroup(name, userJids, image, isHistoryOn)` | `CometChat.createGroup()` or `CometChat.createGroupWithMembers()`: see [Create a group](/sdk/javascript/create-group) |
+| `SDK.addParticipants(groupJid, name, userJids)` | `CometChat.addMembersToGroup()`: see [Add members](/sdk/javascript/group-add-members) |
+| `SDK.removeParticipant(groupJid, userJid, isAdmin)` | `CometChat.kickGroupMember()`: see [Kick and ban members](/sdk/javascript/group-kick-ban-members) |
+| `SDK.makeAsAdmin(groupJid, userJid)` | `CometChat.updateGroupMemberScope()` with the `admin` scope: see [Change member scope](/sdk/javascript/group-change-member-scope) |
+| `SDK.userExitGroup(groupJid, userJid, isAdmin)` | `CometChat.leaveGroup()`: see [Leave a group](/sdk/javascript/leave-group) |
+| `SDK.editTextMessage()` | `CometChat.editMessage()`: see [Edit a message](/sdk/javascript/edit-message) |
+| `SDK.deleteMessagesForEveryone()` | `CometChat.deleteMessage()`: see [Delete a message](/sdk/javascript/delete-message) |
+| `SDK.blockUser()` | `CometChat.blockUsers()`: see [Block users](/sdk/javascript/block-users) |
+
+The two SDKs behave differently in a few places:
+
+- **Listeners.** MirrorFly takes its callback listeners once, in `SDK.initializeSDK()`, and its `messageListener` gets
+  new messages, receipts and typing events together. In CometChat you add each listener with a unique ID when a screen
+  opens, and remove it when the screen closes, or events show up twice.
+- **Sending.** CometChat's listener isn't called for your own messages, so show the message from the promise that
+  `CometChat.sendMessage()` returns. See [Send a message](/sdk/javascript/send-message).
+- **History.** Where `SDK.getChatMessages()` took a JID and a position, CometChat fetches history with a
+  `MessagesRequestBuilder` request: keep one per conversation and call `fetchPrevious()` for each older page. See
+  [Message history](/sdk/javascript/receive-message#message-history).
+- **Receipts and typing.** MirrorFly sends delivery receipts automatically and seen receipts with `SDK.sendSeenStatus()`.
+  In CometChat, `CometChat.markAsRead()` marks a message and every message before it as read. Typing starts and ends
+  with `startTyping()` and `endTyping()`. See [Delivery and read receipts](/sdk/javascript/delivery-read-receipts) and
+  [Typing indicators](/sdk/javascript/typing-indicators).
+- **Recent chats.** Instead of `SDK.getRecentChats()`, fetch the user's recent conversations with
+  [`ConversationsRequestBuilder`](/sdk/javascript/retrieve-conversations).
+- **Group roles.** MirrorFly groups have admins and participants. CometChat groups have an owner and three scopes:
+  `admin`, `moderator` and `participant`. See [Change member scope](/sdk/javascript/group-change-member-scope).
+
+MirrorFly also has [voice and video call SDKs](https://www.mirrorfly.com/docs/audio-video/overview/); for calls in CometChat, see [CometChat Calls](/calls/javascript/overview).
+
+## Step 3: Import your users, groups and messages
+
+*MirrorFly details in this section are as of December 18, 2026.*
+
+<Note>
+**Moving your users' data.** Make sure you're allowed to move it before you start: your privacy policy, your agreements
+with your users and the privacy laws that apply to you should cover moving their data to a new provider. Export only
+what you need, keep the export files secure, and delete them once you've checked the import. If you copy files, keep
+the copies that imported messages, profile pictures or group icons link to, and keep them secure too; delete any other
+copies with the export files. Create your CometChat app in the region where your users' data needs to be stored.
+</Note>
+
+Export your data with MirrorFly's admin REST API and import it with the CometChat
+[Data Import API](/rest-api/data-import). Run the import before you release the CometChat version of the app.
+
+### Export from MirrorFly
+
+MirrorFly's [admin REST API documentation](https://www.mirrorfly.com/docs/platformapi/adminapis/get-started/) describes these endpoints, which the export uses:
+
+| Data | MirrorFly admin API |
+| --- | --- |
+| [Users](https://www.mirrorfly.com/docs/platformapi/adminapis/user/users/) | `GET /api/v1/users/userList`, with your license key |
+| [Groups](https://www.mirrorfly.com/docs/platformapi/adminapis/group/get-groups-list/) | `GET /api/v1/group/groupList`, with your license key |
+| [Group members](https://www.mirrorfly.com/docs/platformapi/adminapis/group/get-members-list/), with an admin flag | `GET /api/v1/group/view/groupMembers?groupId=…` |
+| [Each user's recent chats](https://www.mirrorfly.com/docs/platformapi/adminapis/chat/chatlog-recent/), to find the one-to-one chats | `GET /api/v1/chat/admin/chatlogs/recent?userId=…` |
+| [The messages of a one-to-one chat or a group](https://www.mirrorfly.com/docs/platformapi/adminapis/chat/chatlog-conversation/) | `GET /api/v1/chat/admin/chatlogs/conversation`, with `userOne` and `userTwo`, or `groupId` |
+
+The API's base URL and its credentials (a username and password) are in the **API Credentials** section of your
+MirrorFly console. The export logs in with them at `POST /api/v1/login` and sends the token it gets in the
+`Authorization` header. According to MirrorFly's documentation, the token is valid for up to 1 hour (as of December 18,
+2026), and a request with an expired token gets HTTP 401: the helper below then logs in again. Lists come in numbered
+pages and report `totalPages` and `totalRecords`. MirrorFly's documentation gives each list's default page size (as of
+December 18, 2026: 50 users, 10 groups, 10 members and 10 chats per page) but no maximum, and no rate limit. The export
+asks for 50 at a time and reads pages up to `totalPages`, so a smaller page size from the server still reads every page.
+It stops if a list of users, groups or members comes back with fewer entries than its `totalRecords`.
+
+MirrorFly also has a [data export API](https://www.mirrorfly.com/docs/platformapi/adminapis/dataexport/register/) that prepares a CSV or JSON file of chats for a date range. Its documentation
+doesn't describe the fields in that file, so this guide uses the chat log endpoints, whose fields it does describe.
+
+The export has two parts. These helpers log in and read MirrorFly's API. Put them in a module of their own, for
+example `mirrorfly-api.js`: the import uses them too when it copies files.
+
+```js title="mirrorfly-api.js"
+// From the API Credentials section of your MirrorFly console. MIRRORFLY_API_BASE_URL is the API's base URL, starting with https.
+const MIRRORFLY_API = process.env.MIRRORFLY_API_BASE_URL;
+const MIRRORFLY_API_USERNAME = process.env.MIRRORFLY_API_USERNAME;
+const MIRRORFLY_API_PASSWORD = process.env.MIRRORFLY_API_PASSWORD;
+export const MIRRORFLY_LICENSE_KEY = process.env.MIRRORFLY_LICENSE_KEY;
+const PAGE_SIZE = 50; // MirrorFly's docs give each list's default page size, not a maximum
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+let mirrorflyToken = null;
+async function mirrorflyLogin() {
+  const res = await fetch(`${MIRRORFLY_API}/api/v1/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: MIRRORFLY_API_USERNAME, password: MIRRORFLY_API_PASSWORD }),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json.data?.token) throw new Error(`MirrorFly login: ${res.status}`);
+  mirrorflyToken = json.data.token;
+}
+
+// A GET request to MirrorFly's API. The token lasts up to an hour: on a 401, log in again and try once more.
+// Too many requests (429) or a server error: wait, then try again.
+export async function mirrorfly(path, params = {}) {
+  const url = new URL(`${MIRRORFLY_API}${path}`);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value));
+  let loggedInAgain = false;
+  for (let attempt = 0; ; attempt++) {
+    if (!mirrorflyToken) await mirrorflyLogin();
+    const res = await fetch(url, { headers: { authorization: mirrorflyToken, accept: '*/*' } });
+    if (res.status === 401 && !loggedInAgain) {
+      loggedInAgain = true;
+      mirrorflyToken = null;
+      continue;
+    }
+    if ((res.status === 429 || res.status >= 500) && attempt < 5) {
+      await sleep(1000 * 2 ** attempt);
+      continue;
+    }
+    if (!res.ok) throw new Error(`MirrorFly ${path}: ${res.status}`);
+    return res;
+  }
+}
+
+// Every page of a list, up to totalPages. An entry that shows up on two pages is kept once.
+export async function allPages(path, listKey, params, idOf) {
+  const items = new Map();
+  let total = 0;
+  for (let page = 1, pages = 1; page <= pages; page++) {
+    const { data } = await (await mirrorfly(path, { ...params, page, size: PAGE_SIZE })).json();
+    pages = Number(data?.totalPages) || 0;
+    total = Number(data?.totalRecords) || 0;
+    for (const item of data?.[listKey] ?? []) items.set(idOf(item), item);
+  }
+  return { items: [...items.values()], total };
+}
+
+// A list that must be complete: stops if it has fewer entries than MirrorFly counted.
+export async function completeList(what, path, listKey, params, idOf) {
+  const { items, total } = await allPages(path, listKey, params, idOf);
+  if (items.length < total) {
+    throw new Error(`${what}: read ${items.length} of ${total}. The list changed while it was read: pause changes and export again.`);
+  }
+  return items;
+}
+```
+
+The export itself writes everything to `mirrorfly-export.json`, readable only by you, and the import reads that file:
+
+```js title="export.js"
+import { renameSync, rmSync, writeFileSync } from 'node:fs';
+import { MIRRORFLY_LICENSE_KEY, allPages, completeList } from './mirrorfly-api.js';
+
+const users = await completeList('users', '/api/v1/users/userList', 'userList',
+  { licenseKey: MIRRORFLY_LICENSE_KEY }, (u) => u.userId);
+const groups = await completeList('groups', '/api/v1/group/groupList', 'groupsList',
+  { licenseKey: MIRRORFLY_LICENSE_KEY }, (g) => g.groupId);
+for (const g of groups) {
+  g.members = await completeList(`members of group ${g.groupId}`, '/api/v1/group/view/groupMembers', 'vcardList',
+    { groupId: g.groupId }, (m) => m.userId);
+}
+
+// The one-to-one chats: every pair of users that appears in a user's recent chats.
+const pairs = new Map();
+for (const u of users) {
+  const { items } = await allPages('/api/v1/chat/admin/chatlogs/recent', 'chatList', { userId: u.userId },
+    (c) => JSON.stringify([c.chatType, c.participant]));
+  for (const c of items) {
+    if (c.chatType !== 'singlechat' || !c.participant || c.participant === u.userId) continue;
+    const pair = [u.userId, c.participant].sort();
+    pairs.set(JSON.stringify(pair), pair);
+  }
+}
+
+// The messages of each chat. MSG_ONLY leaves out group notifications, such as members joining or leaving.
+const countMismatch = []; // chats that returned fewer messages than MirrorFly counted
+async function chatLog(chat, params) {
+  const { items, total } = await allPages('/api/v1/chat/admin/chatlogs/conversation', 'chatList',
+    { ...params, filterType: 'MSG_ONLY' }, (m) => m.messageId);
+  if (items.length < total) countMismatch.push({ ...chat, read: items.length, counted: total });
+  return { ...chat, messages: items };
+}
+const conversations = [];
+for (const pair of pairs.values()) {
+  conversations.push(await chatLog({ chatType: 'singlechat', users: pair }, { userOne: pair[0], userTwo: pair[1] }));
+}
+for (const g of groups) conversations.push(await chatLog({ chatType: 'groupchat', groupId: g.groupId }, { groupId: g.groupId }));
+
+// The whole export, readable only by you. Delete it once you've checked the import.
+rmSync('mirrorfly-export.json.tmp', { force: true }); // a new file, so it's created readable only by you
+writeFileSync('mirrorfly-export.json.tmp', JSON.stringify({ users, groups, conversations }), { mode: 0o600, flag: 'wx' });
+renameSync('mirrorfly-export.json.tmp', 'mirrorfly-export.json');
+console.log(`Exported ${users.length} users, ${groups.length} groups and ${conversations.length} chats`);
+if (countMismatch.length) console.log(`${countMismatch.length} chats returned fewer messages than MirrorFly counted`, countMismatch);
+```
+
+Some things MirrorFly's documentation doesn't describe, so check them in your rehearsal with a few chats you know:
+
+- **Sender IDs.** A chat log message names its sender in `fromUser`, which MirrorFly's [chat log documentation](https://www.mirrorfly.com/docs/platformapi/adminapis/chat/chatlog-conversation/) describes as the
+  sender's username (as of December 18, 2026). The import matches it with the `userId` of the user list. A sender who isn't in the user list
+  is treated as a deleted account (see [Import into CometChat](#import-into-cometchat)). If many senders end up in that
+  list, check whether your users' MirrorFly `username` differs from their `userId`.
+- **One-to-one chats.** The export finds them in each user's recent chats. MirrorFly's documentation doesn't say
+  whether that list includes every one-to-one chat a user has had, or only recent ones: check with MirrorFly before you
+  rely on it, and compare the chats the export found with a few users whose history you know.
+- **Groups.** MirrorFly's [groups list documentation](https://www.mirrorfly.com/docs/platformapi/adminapis/group/get-groups-list/)
+  says, as of December 18, 2026, that it lists the groups a user is a member of, or all the groups associated with the
+  admin login. The export calls it with the admin login and your license key: check that it finds as many groups as your
+  MirrorFly console shows.
+- **Message times.** MirrorFly's documentation calls `messageTime` an epoch timestamp without saying in what unit, so
+  the import works it out from the number's size (seconds, milliseconds or microseconds).
+- **Message counts.** If the export lists chats in `countMismatch`, messages may have been sent while it read them, or
+  `totalRecords` may count more than the messages it returns. Export again during a pause (see
+  [Step 4](#step-4-switch-over)) and compare.
+- **Deleted and edited messages.** The chat log documentation has no field that marks a message as edited or deleted
+  for everyone. Check how such messages appear in the export before you import them.
+
+If your self-hosted MirrorFly deployment doesn't have these admin APIs, export the same data from your own database
+into `mirrorfly-export.json`, with this shape, and run the import below unchanged:
+
+| Field | What it holds |
+| --- | --- |
+| `users[]` | `userId`, `nickName`, `image` (a URL on your own host, or a MirrorFly file token) and `metaData` (an object) |
+| `groups[]` | `groupId`, `groupName`, `groupProfileImage`, `metaData` and `members[]` |
+| `groups[].members[]` | `userId`, `isAdmin` (1 for a group admin) and `isAdminBlocked` (1 for a member an admin has blocked) |
+| `conversations[]` | `chatType` (`singlechat` or `groupchat`), `users` (the two user IDs of a one-to-one chat) or `groupId`, and `messages[]` |
+| `conversations[].messages[]` | `messageId`, `fromUser`, `messageTime`, `messageType` (`text`, `image`, `video`, `audio`, `file`, `location`, `contact` or another type), `message` (the text), `media` (`fileName`, `fileUrl` with the file's token, `caption`), `location` (`latitude`, `longitude`), `contact` (`name`, `phoneNumber` list) and `mentionedUsersIds` (an object keyed by user ID) |
+
+### Files
+
+According to MirrorFly's [Download Media API documentation](https://www.mirrorfly.com/docs/platformapi/userapis/chat/download-media/), a media message refers to its file by a token (`media.fileUrl`), and the file is
+downloaded through MirrorFly's API with an auth token. Its
+[chat log documentation](https://www.mirrorfly.com/docs/platformapi/adminapis/chat/chatlog-conversation/) also describes
+a `fileKey`, a key to encrypt and decrypt the uploaded file. An imported message can only link to a file by its URL, and CometChat's UI Kits and SDKs load
+that URL with a plain request that carries no credentials of yours. So CometChat can't keep that protection for a copied
+file: anyone who has its URL can open it.
+
+That's why, by default, the import doesn't copy files stored on MirrorFly. It leaves them out and lists each one in
+`filesLeftOut`, with its chat, message ID and file name, and saves the list in `files-left-out.json`, readable only by
+you, so you can deliver them through your own app with your own access checks. A media message whose file is left out
+isn't imported. Profile pictures and group images stored on MirrorFly are handled the same way: left out and listed, so
+those users and groups start with none. A picture on a host you control, listed in `OWN_FILE_HOSTS`, keeps its URL. A
+link to any other host is left out and listed too, so it never stays as a link to a file you don't control.
+
+Set `COPY_MIRRORFLY_FILES` to `true` only if it's acceptable for anyone who has a file's URL to open it. The import then
+downloads each file stored on MirrorFly with MirrorFly's [Download Media API](https://www.mirrorfly.com/docs/platformapi/userapis/chat/download-media/) (`GET /api/v1/media/download`, with the
+file's token), stores it somewhere you control, and imports that URL. MirrorFly's documentation lists that API among its
+user APIs, and doesn't say whether it accepts the admin token or returns the file already decrypted: copy one file of
+each type in your rehearsal and check that it opens before you rely on it. Choose before your first import: users and
+groups that are already imported keep the pictures they were imported with.
+
+`storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent
+URL. The URL must not be one that anyone can work out from the key, because users can see the IDs the keys are made
+from, so `keepFile()` names the stored file after an HMAC of the key, made with a secret only your server has: the name
+can't be guessed but stays the same when the import runs again. Store each file under that name, so running the import
+again replaces the file instead of adding a copy.
+
+```js
+import { createHmac } from 'node:crypto';
+import { mirrorfly } from './mirrorfly-api.js';
+
+// false: files stored on MirrorFly are left out and listed. true: they're copied to your storage, where anyone who has
+// a file's URL can open it.
+const COPY_MIRRORFLY_FILES = false;
+const filesLeftOut = []; // files that weren't copied, with where they were used
+
+// Hosts you control, whose links are kept as they are (for example, the CDN your app stores profile pictures on).
+const OWN_FILE_HOSTS = new Set([/* 'images.example.com' */]);
+// A secret only your server has, so the names of stored files can't be guessed from the IDs users can see.
+const FILE_NAME_SECRET = process.env.FILE_NAME_SECRET;
+const MIME_TYPES = new Map([['jpg', 'image/jpeg'], ['jpeg', 'image/jpeg'], ['png', 'image/png'], ['gif', 'image/gif'],
+  ['svg', 'image/svg+xml'], ['mp4', 'video/mp4'], ['mp3', 'audio/mpeg'], ['wav', 'audio/wav'], ['pdf', 'application/pdf'],
+  ['doc', 'application/msword'], ['xls', 'application/vnd.ms-excel'], ['csv', 'text/csv'],
+  ['ppt', 'application/vnd.ms-powerpoint'], ['txt', 'text/plain']]);
+const extensionOf = (name) => (/\.([^.]+)$/.exec(name)?.[1] ?? '').toLowerCase();
+
+// A link on a host you control is kept. A MirrorFly file token is copied to your storage when COPY_MIRRORFLY_FILES is
+// true, and listed in filesLeftOut otherwise ({ leftOut: true }). A link to any other host is always listed.
+async function keepFile(ref, key, name, owner) {
+  if (!ref) return null;
+  const isLink = URL.canParse(ref) && /^https?:$/.test(new URL(ref).protocol);
+  if (isLink) {
+    const u = new URL(ref);
+    if (u.protocol === 'https:' && OWN_FILE_HOSTS.has(u.host) && !u.username && !u.password) return { url: ref };
+    filesLeftOut.push({ ...owner, file: name, host: u.host });
+    return { leftOut: true };
+  }
+  if (!COPY_MIRRORFLY_FILES) {
+    filesLeftOut.push({ ...owner, file: name });
+    return { leftOut: true };
+  }
+  if (!FILE_NAME_SECRET) throw new Error('Set FILE_NAME_SECRET before you copy files');
+  const res = await mirrorfly('/api/v1/media/download', { fileToken: ref });
+  const buffer = Buffer.from(await res.arrayBuffer());
+  const mimeType = MIME_TYPES.get(extensionOf(name)) || 'application/octet-stream';
+  const storedName = createHmac('sha256', FILE_NAME_SECRET).update(key).digest('hex');
+  const url = await storeFile(storedName, name, mimeType, buffer);
+  if (!url) throw new Error(`Storage returned no permanent URL for ${key}`);
+  return { url, mimeType, size: buffer.length };
+}
+```
+
+### Convert messages
+
+Each message in a MirrorFly chat log becomes one CometChat message:
+
+- A message in a one-to-one chat goes to the other user; a message in a group goes to the group.
+- Text (`text`) becomes a text message, with the uids of the users it mentions in `metadata.mentionedUids`.
+- Images, video, audio and files (`image`, `video`, `audio`, `file`) become media messages of the same type when
+  `COPY_MIRRORFLY_FILES` is `true`, with the caption as the message's text. By default they're left out and listed in
+  `filesLeftOut`.
+- A location (`location`) becomes a [custom message](/sdk/javascript/send-message#custom-message) of type `location`,
+  with the latitude and longitude in `customData`. A contact (`contact`) becomes a custom message of type `contact`, with
+  its name and phone numbers in `customData`. Any other type becomes a custom message of type `mirrorfly`, with the
+  MirrorFly type and text in `customData`.
+- Each CometChat message gets a `muid` made from SHA-256 hashes of the chat and the MirrorFly message ID, so it stays
+  within 100 characters and two MirrorFly messages never share one. The MirrorFly message ID is kept in
+  `metadata.mirrorflyMessageId`.
+- A message that has nothing to import, or no time it was sent, is left out and listed. The import also leaves out, and
+  lists, any message that is over CometChat's size limits.
+
+```js
+import { createHash } from 'node:crypto';
+
+const SYSTEM_UID = 'mirrorfly-system'; // owns every group: MirrorFly's docs describe group admins, not an owner
+
+// A MUID is up to 100 characters. The SHA-256 of the chat and of the message ID (32 hex characters each) keep it short
+// and unique, even if a message ID is reused in another chat.
+const sha = (id) => createHash('sha256').update(id).digest('hex').slice(0, 32);
+const chatKey = (c) => JSON.stringify(c.chatType === 'singlechat' ? [c.chatType, ...c.users] : [c.chatType, c.groupId]);
+const muidOf = (c, messageId) => `mf-${sha(chatKey(c))}-${sha(String(messageId))}`;
+const MEDIA_TYPES = new Set(['image', 'video', 'audio', 'file']);
+
+// MirrorFly's docs don't say whether messageTime is in seconds, milliseconds or microseconds: its size tells.
+// Returns milliseconds, or null when there is no usable time.
+function sentAtMs(messageTime) {
+  const t = Number(messageTime);
+  if (!Number.isFinite(t) || t <= 0) return null;
+  if (t >= 1e14) return Math.floor(t / 1000);  // microseconds
+  if (t >= 1e11) return Math.floor(t);         // milliseconds
+  return Math.floor(t * 1000);                 // seconds
+}
+
+// `notImported` collects the messages that are left out on purpose, and why.
+async function toCometChatMessage(m, c, notImported) {
+  const chat = c.chatType === 'singlechat' ? { users: c.users } : { groupId: c.groupId };
+  const sender = toCometChatId(m.fromUser);
+  let receiverType = 'group';
+  let receiver = toCometChatId(c.groupId);
+  if (c.chatType === 'singlechat') {
+    const pair = c.users.map(toCometChatId);
+    if (!pair.includes(sender)) {
+      notImported.push({ ...chat, id: m.messageId, reason: 'the sender is not one of the two users' });
+      return null;
+    }
+    receiverType = 'user';
+    receiver = pair.find((uid) => uid !== sender);
+  }
+  const at = sentAtMs(m.messageTime);
+  if (at === null) {
+    notImported.push({ ...chat, id: m.messageId, reason: 'no time it was sent' });
+    return null;
+  }
+  const base = { muid: muidOf(c, m.messageId), sender, receiverType, receiver, category: 'message',
+    sentAt: Math.floor(at / 1000) };                    // seconds, not milliseconds
+  const mentioned = [...new Set(Object.keys(m.mentionedUsersIds ?? {}).map(toCometChatId))]; // each mentioned user once
+  const fields = { mirrorflyMessageId: String(m.messageId) };
+  let metadata;
+  try {
+    metadata = fitMetadata({}, { ...fields, mentionedUids: mentioned.length ? mentioned : undefined });
+  } catch { // too many mentions to list in 5 KB: keep their number
+    metadata = fitMetadata({}, { ...fields, mentionedUidsOmitted: mentioned.length });
+  }
+
+  if (m.messageType === 'text') {
+    if (!m.message?.trim()) {
+      notImported.push({ ...chat, id: m.messageId, reason: 'nothing to import' });
+      return null;
+    }
+    return { ...base, type: 'text', data: { text: m.message, metadata } };
+  }
+  if (MEDIA_TYPES.has(m.messageType)) {
+    const name = m.media?.fileName || 'file';
+    const file = await keepFile(m.media?.fileUrl, `files/${base.muid}`, name, { ...chat, id: m.messageId });
+    if (!file) notImported.push({ ...chat, id: m.messageId, reason: 'no file' });
+    if (!file || file.leftOut) return null; // a file left out is listed in filesLeftOut
+    const extension = extensionOf(name) || file.mimeType?.split('/')[1] || 'bin';
+    const attachment = {
+      url: file.url,
+      name,
+      mimeType: file.mimeType || MIME_TYPES.get(extension) || 'application/octet-stream',
+      extension,
+      size: file.size === undefined ? undefined : String(file.size),
+    };
+    const caption = m.media?.caption?.trim() ? m.media.caption : undefined;
+    return { ...base, type: m.messageType, data: { text: caption, attachments: [attachment], metadata } };
+  }
+  if (m.messageType === 'location') {
+    const latitude = Number(m.location?.latitude);
+    const longitude = Number(m.location?.longitude);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+      notImported.push({ ...chat, id: m.messageId, reason: 'a location without coordinates' });
+      return null;
+    }
+    return { ...base, category: 'custom', type: 'location', data: { customData: { latitude, longitude }, metadata } };
+  }
+  if (m.messageType === 'contact') {
+    const contact = { name: m.contact?.name ?? '', phoneNumber: m.contact?.phoneNumber ?? [] };
+    return { ...base, category: 'custom', type: 'contact', data: { customData: contact, metadata } };
+  }
+  return { ...base, category: 'custom', type: 'mirrorfly',
+    data: { customData: { messageType: m.messageType ?? null, message: m.message ?? null }, metadata } };
+}
+```
+
+### Import into CometChat
+
+Use a separate working directory for each MirrorFly source and CometChat destination. The retry file records the
+provider, destination App ID and region. A mismatch stops the import and leaves the file intact. Run one importer there
+at a time, and pause other changes to destination groups and memberships until the import finishes.
+
+Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
+60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
+failed, so you can fix them and run the import again safely. Copy it from
+[Migrating from Socket.IO or Firebase](/fundamentals/migrating-from-socketio-firebase#step-1-import-users-rooms-and-members),
+along with the `cometchat()`, `fitName()`, `serverBytes()`, `fitMetadata()` and `named()` helpers and your `db.chatIds`
+table from [Before you start](#replace-the-user-registration).
+
+```js
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+
+// CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
+// app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
+const ARCHIVAL_MONTHS = 6;
+const MARGIN_MS = 60 * 60 * 1000; // an hour, because the boundary moves while a request is on its way
+// The oldest message time CometChat accepts right now, plus the margin. CometChat works it out in UTC.
+function oldestAccepted() {
+  if (ARCHIVAL_MONTHS === null) return 0;
+  const d = new Date();
+  d.setUTCMonth(d.getUTCMonth() - ARCHIVAL_MONTHS);
+  return d.getTime() + MARGIN_MS;
+}
+
+// The users already in your CometChat app, deactivated ones included. Only the others are sent: once the app is full,
+// CometChat refuses every user import request with HTTP 402, even one whose users all exist, and every user in a
+// request counts toward the limit before CometChat checks whether it exists.
+// 1,000 users a page (the most CometChat allows), one request a second to stay under its rate limit. AI agents (role
+// @agentic) are listed only when you ask for that role, so they are listed separately.
+async function existingUids() {
+  const uids = new Set();
+  for (const role of ['', '&role=%40agentic']) {
+    for (let page = 1; ; page++) {
+      const users = await cometchat('GET', `/users?withDeactivated=true&perPage=1000&page=${page}${role}`);
+      await new Promise((resolve) => setTimeout(resolve, 1000)); // after every request, the last one too
+      if (!users.length) break;
+      for (const u of users) uids.add(u.uid);
+    }
+  }
+  return uids;
+}
+
+// Removals that fail are saved in not-removed.json. Read it before changing the destination.
+const journalScope = { provider: 'mirrorfly', appId: COMETCHAT_APP_ID, region: COMETCHAT_REGION };
+function loadRemovalJournal() {
+  if (!existsSync('not-removed.json')) return { entries: [] };
+  const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
+  if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
+      journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
+    throw new Error('Check the original provider, CometChat App ID and region for not-removed.json. Use a separate folder for each import.');
+  }
+  return journal;
+}
+const savedJournal = loadRemovalJournal();
+const toRetry = new Map(); // guid -> { source, uids } whose removal failed on an earlier run
+for (const { guid, source, uid } of savedJournal.entries) {
+  if (typeof guid !== 'string' || !guid || typeof uid !== 'string' || !uid) {
+    throw new Error('Check the saved guid and uid in not-removed.json before retrying');
+  }
+  if (typeof source !== 'string' || !source || (toRetry.has(guid) && toRetry.get(guid).source !== source)) {
+    throw new Error(`Check the original provider ID for ${guid} in your export and correct its source in not-removed.json before retrying`);
+  }
+  if (!toRetry.has(guid)) toRetry.set(guid, { source, uids: [] });
+  toRetry.get(guid).uids.push(uid);
+}
+
+// Stops before anything is imported if two MirrorFly IDs would become the same CometChat ID.
+function assertNoClashes(ids, reserved = []) {
+  const seen = new Map(reserved.map((id) => [id, '(reserved)']));
+  for (const id of ids) {
+    const converted = toCometChatId(id);
+    if (seen.has(converted)) throw new Error(`${id} and ${seen.get(converted)} both become ${converted}`);
+    seen.set(converted, id);
+  }
+}
+
+// Stops before anything is imported if a GUID this import uses already belongs to a CometChat group it didn't make.
+// A group from an earlier run of the import is fine: its metadata has the same `key`. `made`: [guid, source ID] pairs.
+async function assertGroupsAreOurs(made, key, requireExisting = false) {
+  const source = new Map(made);
+  // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
+  // each of those goes in a different request.
+  const requests = [];
+  const seen = new Map(); // a number -> how many GUIDs so far read as it
+  for (const guid of source.keys()) {
+    const number = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/.test(guid) ? String(Number(guid)) : null;
+    const round = number === null ? 0 : (seen.get(number) ?? 0);
+    if (number !== null) seen.set(number, round + 1);
+    (requests[round] ??= []).push(guid);
+  }
+  for (const guids of requests) {
+    for (let i = 0; i < guids.length; i += 100) {
+      const batch = guids.slice(i, i + 100);
+      // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
+      const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
+      const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      if (requireExisting) {
+        const returned = new Set(found.map((g) => g.guid));
+        const missing = batch.filter((guid) => !returned.has(guid));
+        if (missing.length) throw new Error(`CometChat groups missing after import: ${missing.join(', ')}`);
+      }
+      const foreign = found.filter((g) => g.metadata?.[key] !== source.get(g.guid)).map((g) => g.guid);
+      if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
+    }
+  }
+}
+
+// Importing a message from someone who isn't in the group adds them to it. This removes them again: every sender
+// who isn't in `keep`. It tries every one and returns the removals that failed.
+async function removeFormerMembers(guid, keep, senders) {
+  const failed = [];
+  for (const uid of new Set(senders)) {
+    if (keep.has(uid)) continue;
+    try {
+      await cometchat('DELETE', `/groups/${guid}/members/${uid}`);
+    } catch (err) {
+      // Already removed, or deactivated, on an earlier run.
+      if (err.code !== 'ERR_NOT_A_MEMBER' && err.code !== 'ERR_UID_NOT_FOUND' && err.code !== 'ERR_GUID_NOT_FOUND') failed.push({ guid, uid, error: err.message });
+    }
+  }
+  return failed;
+}
+const notRemoved = []; // former members whose removal failed on this run: the import stops with an error at the end
+// Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
+const saveNotRemoved = () => {
+  const entries = [...notRemoved,
+    ...[...toRetry].flatMap(([guid, { source, uids }]) => uids.map((uid) => ({ guid, source, uid })))];
+  writeFileSync('not-removed.json.tmp', JSON.stringify({ ...journalScope, entries }, null, 2));
+  renameSync('not-removed.json.tmp', 'not-removed.json');
+};
+// Removes a group's former members, with those whose removal failed last time, and saves the ones that failed.
+async function removeAndSave(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) {
+    console.log(`Not retried in ${guid}: the saved entries belong to another source group`, saved.uids);
+    toRetry.delete(guid);
+  }
+  const failed = await removeFormerMembers(guid, keep, [...senders, ...(toRetry.get(guid)?.uids ?? [])]);
+  toRetry.delete(guid);
+  if (failed.length) console.log(`${failed.length} former members could not be removed from ${guid}`, failed);
+  for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
+  saveNotRemoved();
+}
+
+const exported = JSON.parse(readFileSync('mirrorfly-export.json', 'utf8'));
+const groups = exported.groups;
+const conversations = exported.conversations;
+
+// Every member and sender needs a user. Someone who isn't in MirrorFly's user list is treated as a deleted account:
+// created so their messages keep their sender, but never a member or an owner, and refused by the token route.
+const users = new Map(exported.users.map((u) => [u.userId, u]));
+const missingUsers = new Set();
+for (const g of groups) for (const m of g.members) if (!users.has(m.userId)) missingUsers.add(m.userId);
+for (const c of conversations) {
+  for (const id of c.users ?? []) if (!users.has(id)) missingUsers.add(id);
+  for (const m of c.messages) if (m.fromUser && !users.has(m.fromUser)) missingUsers.add(m.fromUser);
+}
+assertNoClashes([...users.keys(), ...missingUsers], [SYSTEM_UID]);
+assertNoClashes(groups.map((g) => g.groupId));
+const expectedGroups = groups.map((g) => [toCometChatId(g.groupId), g.groupId]);
+await assertGroupsAreOurs(expectedGroups, 'mirrorflyGroupId');
+
+// Claim every uid in your table (see Before you start), so the token route never hands it to someone else. The system
+// user is saved as '(system user)' and a deleted account as '(deleted) <ID>', so the route refuses both. An empty
+// MirrorFly user ID is an account that didn't come from MirrorFly.
+const claims = [[SYSTEM_UID, '(system user)'],
+  ...[...users.keys()].map((id) => [toCometChatId(id), id]),
+  ...[...missingUsers].map((id) => [toCometChatId(id), `(deleted) ${id}`])];
+for (const [uid, mirrorflyUserId] of claims) {
+  const owner = await db.chatIds.claim(uid, mirrorflyUserId);
+  if (owner !== mirrorflyUserId) throw new Error(`${uid} already belongs to MirrorFly user "${owner}"`);
+}
+
+const userEntries = [{ uid: SYSTEM_UID, name: 'System' }];
+for (const u of users.values()) {
+  const uid = toCometChatId(u.userId);
+  const avatar = await keepFile(u.image, `avatars/${uid}`, 'avatar', { user: u.userId });
+  userEntries.push({
+    uid,
+    ...named(u.nickName || u.userId, { '@private': { mirrorflyUserId: u.userId } }, u.metaData ?? {}),
+    avatar: avatar?.url,
+  });
+}
+for (const id of missingUsers) {
+  userEntries.push({ uid: toCometChatId(id), ...named(id, { '@private': { mirrorflyUserId: id }, mirrorflyAccountMissing: true }) });
+}
+const existing = await existingUids();
+await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) => u.uid);
+
+const groupEntries = [];
+for (const g of groups) {
+  const guid = toCometChatId(g.groupId);
+  const icon = await keepFile(g.groupProfileImage, `groups/${guid}`, 'group image', { group: g.groupId });
+  groupEntries.push({
+    guid,
+    ...named(g.groupName || g.groupId, { mirrorflyGroupId: g.groupId }, g.metaData ?? {}),
+    icon: icon?.url,
+    type: 'private',
+    owner: SYSTEM_UID,
+  });
+}
+await importAll('groups', groupEntries, (g) => g.guid);
+// A duplicate GUID can appear after the initial check. Verify all imported groups before adding members or messages.
+await assertGroupsAreOurs(expectedGroups, 'mirrorflyGroupId', true);
+
+const blockedLeftOut = []; // members an admin had blocked in the group, left out
+const memberUids = new Map(); // MirrorFly group ID -> the uids imported as its members
+for (const g of groups) {
+  const guid = toCometChatId(g.groupId);
+  const entries = [];
+  for (const m of g.members) {
+    const uid = toCometChatId(m.userId);
+    if (missingUsers.has(m.userId)) continue; // a deleted account is never a member
+    if (Number(m.isAdminBlocked) === 1) { blockedLeftOut.push({ group: g.groupId, user: m.userId }); continue; }
+    entries.push({ memberId: `${guid}_member_${uid}`, guid, uid, scope: Number(m.isAdmin) === 1 ? 'admin' : 'participant' });
+  }
+  memberUids.set(g.groupId, new Set(entries.map((e) => e.uid)));
+  await importAll('members', entries, (e) => e.memberId);
+}
+
+const DATA_LIMIT = 66560; // CometChat refuses message data of this many bytes or more, as its server measures them
+// With advanced moderation on, it also refuses text of 5,120 bytes or more. If your app doesn't use advanced
+// moderation, set this to false so long messages are kept.
+const ADVANCED_MODERATION = true;
+const TEXT_LIMIT = ADVANCED_MODERATION ? 5120 : Infinity;
+// Whether CometChat accepts a message's data, as its server measures it.
+const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata ?? {}) < METADATA_LIMIT
+  && serverBytes(data.text ?? '') < TEXT_LIMIT;
+
+const notImported = []; // messages left out on purpose, and why
+const tooOld = [];      // messages older than the archival period and its margin, per chat
+let nearCutoff = 0;     // messages within MARGIN_MS of the limit, left out to be safe (not counted in tooOld)
+const tooBig = [];      // messages CometChat would refuse
+const muids = new Map(); // MUID -> the MirrorFly message it was made from
+for (const c of conversations) {
+  const chat = c.chatType === 'singlechat' ? { users: c.users } : { groupId: c.groupId };
+  const since = oldestAccepted(); // again, just before importing: the cutoff moves on while the import runs
+  // Oldest first, as MirrorFly's docs don't give the chat log's order.
+  const sorted = c.messages.map((m) => ({ m, at: sentAtMs(m.messageTime) ?? 0 }))
+    .sort((a, b) => a.at - b.at || String(a.m.messageId).localeCompare(String(b.m.messageId)));
+  const recent = sorted.filter(({ at }) => at >= since || at === 0); // no time: listed by toCometChatMessage
+  const near = sorted.filter(({ at }) => at > 0 && at < since && at >= since - MARGIN_MS).length;
+  const older = sorted.length - recent.length - near;
+  if (older) tooOld.push({ ...chat, messages: older });
+  nearCutoff += near;
+  const messages = [];
+  for (const { m } of recent) {
+    const row = await toCometChatMessage(m, c, notImported);
+    if (!row) continue;
+    if (!fits(row.data)) {
+      tooBig.push({ ...chat, id: m.messageId, muid: row.muid, reason: "over CometChat's size limits" });
+      continue;
+    }
+    messages.push(row);
+  }
+  for (const m of messages) { // two MirrorFly messages with one MUID would import as one: stop instead
+    const source = `${chatKey(c)} ${m.data.metadata.mirrorflyMessageId}`;
+    const other = muids.get(m.muid.toLowerCase());
+    if (other) throw new Error(`${other} and ${source} both get the MUID ${m.muid}`);
+    muids.set(m.muid.toLowerCase(), source);
+  }
+  try {
+    await importAll('messages', messages, (m) => m.muid);
+  } finally {
+    // Also when some messages failed, so nobody stays in a group they had left while you fix the import.
+    if (c.chatType === 'groupchat') {
+      const keep = new Set([SYSTEM_UID, ...(memberUids.get(c.groupId) ?? [])]);
+      await removeAndSave(toCometChatId(c.groupId), c.groupId, keep, messages.map((m) => m.sender));
+    }
+  }
+}
+
+// Saved removals for groups this run didn't import. Only in a group this import made: one deleted since, or that is
+// no longer the group made for that ID, is left alone and dropped from the file.
+for (const [guid, { source }] of [...toRetry]) {
+  const group = await cometchat('GET', `/groups/${encodeURIComponent(guid)}`).catch((err) => {
+    if (err.code === 'ERR_GUID_NOT_FOUND') return null;
+    throw err;
+  });
+  if (group?.metadata?.mirrorflyGroupId === source) await removeAndSave(guid, source, new Set([SYSTEM_UID]), []);
+  else {
+    console.log(`Not retried in ${guid}: the group was deleted, or isn't the one this import made`, toRetry.get(guid).uids);
+    toRetry.delete(guid);
+    saveNotRemoved();
+  }
+}
+
+const tooOldCount = tooOld.reduce((sum, c) => sum + c.messages, 0);
+console.log(`${tooOldCount} messages older than your app's archival period were left out`, tooOld);
+if (nearCutoff > 0) console.log(`${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them.`);
+console.log(`${notImported.length} messages were left out on purpose`, notImported);
+if (tooBig.length) console.log(`${tooBig.length} messages were over CometChat's size limits and were left out`, tooBig);
+// The whole list, readable only by you, replaced on every run (empty when nothing was left out).
+rmSync('files-left-out.json.tmp', { force: true }); // a new file, so it's created readable only by you
+writeFileSync('files-left-out.json.tmp', JSON.stringify(filesLeftOut, null, 2), { mode: 0o600, flag: 'wx' });
+renameSync('files-left-out.json.tmp', 'files-left-out.json');
+if (filesLeftOut.length) console.log(`${filesLeftOut.length} files were left out (saved in files-left-out.json)`);
+if (missingUsers.size) console.log(`${missingUsers.size} users not in MirrorFly's user list were imported as deleted accounts`, [...missingUsers]);
+if (blockedLeftOut.length) console.log(`${blockedLeftOut.length} members blocked by a group admin were left out`, blockedLeftOut);
+if (notRemoved.length) {
+  console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
+  throw new Error('Some former members are still in their groups: run the import again to remove them');
+}
+```
+
+Things to know about the import:
+
+- **Your plan limits how many users you can import.** Users over the limit fail with `ERR_PLAN_QUOTA_RESTRICTION`, and
+  once the app is full every user import request is refused with HTTP 402, so check your plan before you start.
+  Deactivating users in CometChat doesn't free room.
+- **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
+  CometChat support to turn it on.
+- **Messages older than your app's archival period are rejected.** The period is 6 months by default, and CometChat can
+  change it for your app: set `ARCHIVAL_MONTHS` to match, or to `null` if your app keeps all history. The import counts
+  the messages it leaves out for that reason, in each chat and in total, and how many of them were within the hour of
+  margin it keeps. To bring older history, contact CometChat before you import.
+- **Messages left out on purpose** are listed in `notImported` with their chat, ID and reason: messages with nothing to
+  import or no time they were sent, and messages in a one-to-one chat from someone who isn't one of its two users.
+- **Files** stored on MirrorFly are left out by default and listed in `files-left-out.json`, readable only by you; the
+  console shows only how many. See [Files](#files).
+- **Deleted accounts.** A sender or member who isn't in MirrorFly's user list is treated as a deleted account. The
+  import creates a CometChat user for them, named after their MirrorFly ID and marked `mirrorflyAccountMissing`, so their
+  messages keep their sender. It never imports them as a member or makes them an owner: if their messages add them to a
+  group, they're removed again like former members. It claims their uid as `(deleted) <ID>`, so the token route refuses it. If one of them is an active account, export again: the user list was incomplete.
+- **Groups are owned by a system user.** MirrorFly's [group management documentation](https://www.mirrorfly.com/docs/chat/javascript/v2/groupchat/manage-group/) describes group admins and participants, not an
+  owner, so every group is owned by `mirrorfly-system`. Group admins get the `admin` scope and everyone else the
+  `participant` scope. Give the right people the `moderator` scope afterwards if you need to.
+- **Blocked members.** A member whose `isAdminBlocked` is 1 is left out of the group and listed in `blockedLeftOut`.
+  MirrorFly's documentation doesn't describe what that block allows, so add them back, or ban them in CometChat, as your
+  app needs.
+- **Former members stay out.** Importing a message from someone who has left a group adds them to it, so the import
+  removes them again afterwards. A removal can leave a "kicked" action message in the group. With
+  **Include Group Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
+  a group's latest activity in the conversation list can be the removal of a former member, counted as unread. If a
+  removal fails, the import still tries the others, lists the failures and stops with an error at the end. It saves them
+  in `not-removed.json`: run it again from the same folder and it retries them. A saved group that was deleted since, or
+  is no longer the group the import made, is left alone and dropped from the file. Their messages stay. Removing members
+  needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with `ERR_PLAN_RESTRICTION`,
+  so check your plan before you import groups that people have left.
+- **Other users can see profiles.** A user's name, avatar and metadata are visible to the other users of your app. The
+  MirrorFly user ID is kept in `metadata["@private"]`, which CometChat shows only to that user and to your server. The
+  MirrorFly `metaData` in `metadata.mirrorflyMetaData` is visible to everyone, so leave out any field that shouldn't be.
+  The export reads users' email addresses and mobile numbers from MirrorFly's user list, but the import doesn't copy
+  them to CometChat: delete the export file once you've checked the import.
+- **Long names and large metadata.** Names over 100 characters are cut, and the full name is kept in
+  `metadata.fullName`. CometChat metadata must stay under 5 KB, measured as its server encodes it (an emoji takes 12
+  bytes). When it doesn't fit, the import leaves out the largest `metaData` fields and lists their names in
+  `mirrorflyMetaDataOmitted`.
+- **Large messages.** Messages over 66,560 bytes of data, or, with advanced moderation on, 5,120 bytes of text, are left
+  out and listed in `tooBig`. If your app doesn't use advanced moderation, set `ADVANCED_MODERATION` to `false` so long
+  messages are kept.
+- **Not imported:** group notifications (members joining or leaving), read and delivery receipts, reactions, replies
+  (they come in as ordinary messages), mutes, blocks between users, archived and pinned chats, and topics. See
+  [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
+- **Locations, contacts and other message types** use the three custom message types registered by the UI Kit plugin
+  in [Step 1](#step-1-replace-the-ui-components).
+- **Large apps.** The export reads every chat's messages into memory, and the recent chats of every user. For a very
+  large app, export and import one chat at a time.
+
+## Step 4: Switch over
+
+*MirrorFly details in this section are as of December 18, 2026.*
+
+The simplest switch is a short maintenance window: stop sending messages through MirrorFly, run the export and the
+import, release the CometChat version of your app, and require users to update. Rehearse the whole export and import
+first in a separate CometChat test app. Then run the real import once, in the window, into your production app: a
+second run into the same app doesn't pick up messages that were edited or deleted, or members who left, after the
+first.
+
+If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new
+MirrorFly message to CometChat and each CometChat message back. The
+[Socket.IO and Firebase guide](/fundamentals/migrating-from-socketio-firebase#step-2-mirror-new-messages-both-ways)
+shows this pattern for a backend you run yourself. For help planning it,
+[contact sales](https://www.cometchat.com/contact-sales).
+
+Push notifications move too. Device push tokens aren't part of the import: when a user logs in to the CometChat
+version of your app, register the device's token with CometChat, as [Push notifications](/notifications/push-overview)
+describes. If you set up push notifications in MirrorFly, devices that still run the MirrorFly version can keep getting them,
+so a user with both versions installed can get the same message twice until everyone has moved. Then turn off
+push notifications in MirrorFly.
+
+Once everyone has moved, remove the MirrorFly SDK and UI Kit from your app, and the MirrorFly API credentials and
+license key from your server. Then delete `mirrorfly-export.json`, and `files-left-out.json` once you've delivered or
+dropped those files.
+
+## Limits to plan for
+
+*MirrorFly details in this section are as of December 18, 2026.*
+
+Values for MirrorFly (the first row) are as of December 18, 2026.
+
+| Limit | Value |
+| --- | --- |
+| MirrorFly admin API | Login token valid for up to 1 hour; default page sizes of 50 users, 10 groups, 10 members and 10 chats; MirrorFly's documentation gives no maximum page size and no rate limit |
+| Data Import API | 50 entries per request, 60 requests per minute |
+| Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
+| Imported messages | Within your app's archival period (6 months by default); message data under 66,560 bytes, and text under 5,120 bytes with advanced moderation on |
+| Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
+| Message `muid` | Up to 100 characters |
+| User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
+| Repeated `muid` on Send message | Not rejected: retry only messages without a CometChat ID |
+| Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
+
+See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit, and MirrorFly's
+[admin API documentation](https://www.mirrorfly.com/docs/platformapi/adminapis/get-started/) for theirs.
+
+## About this guide
+
+This guide was last checked on December 18, 2026 against `mirrorfly-sdk` 7.1.0, `mirrorfly-uikit` 4.1.9 and MirrorFly's
+admin REST API documentation, and CometChat's JavaScript SDK 4.3.1 and React UI Kit 7.5.0. Third-party APIs, features
+and limits change over time, so check the provider's current documentation before you migrate.
+
+All third-party product names and trademarks mentioned in this documentation belong to their respective owners. They
+are referenced solely for identification and to assist developers in migrating their existing integrations to
+CometChat. CometChat is not affiliated with, sponsored by, or endorsed by the referenced providers. Third-party APIs,
+features, and services are subject to their respective terms and may change over time.
+
+## Related
+
+- [Data Import and Migration](/fundamentals/data-import-and-migration)
+- [Webhooks](/fundamentals/webhooks)
+- [Properties and constraints](/articles/properties-and-constraints)
+- [CometChat Calls](/calls/javascript/overview)
