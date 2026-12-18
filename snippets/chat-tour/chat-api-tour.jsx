@@ -798,6 +798,44 @@ const reasons = await CometChat.getFlagReasons();
     if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
   }, [messages, threadOf, open, mobileTab]);
 
+  // Start over with a clean slate: a brand-new group, an empty preview and step 1. The previous
+  // try's group is deleted (best effort) so nothing from it can show up again.
+  const restart = () => {
+    const CC = sdk.current;
+    const old = groupRef.current;
+    if (CC) {
+      CC.removeMessageListener(LISTENER_ID);
+      CC.removeMessageListener(EVENTS_LISTENER_ID);
+      if (old) {
+        Promise.resolve()
+          .then(() => CC.deleteGroup(old))
+          .catch(() => {});
+      }
+    }
+    groupRef.current = null;
+    guidRef.current = "tour-" + Math.random().toString(36).slice(2, 10);
+    firstMessage.current = null;
+    threadParentRef.current = null;
+    statusRef.current = {};
+    moderationWaiters.current = {};
+    running.current = {};
+    eventSeq.current = 0;
+    setResults({});
+    setConnection("offline");
+    setMe(null);
+    setGroup(null);
+    setMessages({});
+    setThreadOf(null);
+    setReaction(REACTIONS[0]);
+    setEvents([]);
+    setListening(false);
+    setDraft("");
+    setMobileTab("code");
+    setStep(0);
+  };
+
+  const anyRunning = Object.values(results).some((r) => r && r.status === "running");
+
   const close = () => {
     setOpen(false);
     if (window.location.hash === "#start-tour") history.replaceState(null, "", window.location.pathname + window.location.search);
@@ -1027,6 +1065,10 @@ html.dark .cct-steps button.cct-active{background:rgba(104,82,214,.2);color:#fff
 html.dark .cct-steps button.cct-done{color:#e5e7eb}
 .cct-active .cct-num{border-color:#6852D6;color:#6852D6}
 .cct-done .cct-num{background:#6852D6;border-color:#6852D6;color:#fff}
+.cct-restart{margin-top:8px;background:none;border:0;padding:6px 10px;text-align:left;font-size:13px;color:#6852D6;cursor:pointer;border-radius:8px}
+.cct-restart:hover:not(:disabled){background:#f1effc}
+html.dark .cct-restart:hover:not(:disabled){background:rgba(104,82,214,.2)}
+.cct-restart:disabled{opacity:.5;cursor:default}
 .cct-skill{margin-top:12px;border:1px solid rgba(0,0,0,.08);border-radius:10px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#4b5563;display:flex;gap:8px;align-items:flex-start;justify-content:space-between}
 html.dark .cct-skill{border-color:rgba(255,255,255,.1);color:#9ca3af}
 .cct-main{overflow:hidden}
@@ -1172,8 +1214,15 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
           </li>
         ))}
       </ol>
-      <button type="button" className="cct-btn cct-primary" onClick={() => setOpen(true)}>
-        Start the tour →
+      <button
+        type="button"
+        className="cct-btn cct-primary"
+        onClick={() => {
+          if (done === total) restart();
+          setOpen(true);
+        }}
+      >
+        {done > 0 && done < total ? "Resume the tour →" : "Start the tour →"}
       </button>
     </div>
   );
@@ -1234,6 +1283,11 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
                 </button>
               </li>
             </ul>
+            {done > 0 && (
+              <button type="button" className="cct-restart" onClick={restart} disabled={anyRunning}>
+                ↺ Start over
+              </button>
+            )}
             <div className="cct-skill">
               <span>
                 &gt;_ Add chat to my app:
@@ -1274,6 +1328,9 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
                     <a className="cct-btn cct-ghost" href="https://www.cometchat.com/contact-sales" target="_blank" rel="noreferrer">
                       Talk to an expert
                     </a>
+                    <button type="button" className="cct-btn cct-ghost" onClick={restart}>
+                      ↺ Restart the tour
+                    </button>
                   </div>
                   <div className="cct-eyebrow" style={{ marginTop: 28 }}>
                     Build the UI with a UI Kit
