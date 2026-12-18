@@ -191,7 +191,7 @@ export const ChatApiTour = () => {
   const checkModerationLater = (id) => {
     [4000, 9000, 16000].forEach((ms) =>
       setTimeout(async () => {
-        if (statusRef.current[id] !== "pending" || !sdk.current) return;
+        if (statusRef.current[id] !== "pending" || !sdk.current) return; // also false after a restart
         try {
           const m = await sdk.current.getMessageDetails(id);
           applyModeration(id, m.getModerationStatus && m.getModerationStatus());
@@ -528,9 +528,11 @@ await CometChat.sendMessage(reply);`,
         // The poll message normally arrives through onCustomMessageReceived; if it hasn't after a few
         // seconds, fetch the latest messages so the preview still shows it.
         setTimeout(async () => {
+          if (guidRef.current !== guid) return; // the tour was restarted: this try is gone
           if (Object.values(messagesRef.current).some((m) => m.poll && m.poll.id === res.id)) return;
           try {
             const latest = await new CC.MessagesRequestBuilder().setGUID(guid).setLimit(10).build().fetchPrevious();
+            if (guidRef.current !== guid) return;
             latest.filter((m) => m.getType && m.getType() === "extension_poll").forEach(upsert);
           } catch (e) {
             /* best effort */
