@@ -14,6 +14,9 @@ messages to CometChat while older versions of your app are still in use. Older v
 new versions use CometChat, and the messages you mirror both ways reach both until everyone has upgraded. The example
 mirrors text messages in groups, so check every kind of message your app uses.
 
+The examples use Node.js, Express and Socket.IO. `db` stands for your own data layer, so each `db.*` call is a query
+you write. The `COMETCHAT_*` constants and `MIRROR_STARTED_AT` come from your environment.
+
 ## What you no longer have to build
 
 *Socket.IO details in this section are as of December 17, 2026.*
@@ -205,7 +208,8 @@ async function assertGroupsAreOurs(rooms) {
 Then read your users and rooms and import them. A group's owner becomes a member when the group is imported.
 
 Read the users and rooms from your own database. Keep the ID map in your database too: a table
-from the lowercased ID to your ID, which refuses two IDs that differ only in case and the user ID `app_system`.
+from the lowercased ID to your ID, which refuses two IDs that differ only in case, and the user ID `app_system`, which
+CometChat keeps for itself.
 
 ```js
 const users = (await db.users.findAll()).map((u) => ({ uid: u.id, name: u.name }));
@@ -266,7 +270,8 @@ import { createHmac, randomUUID } from 'node:crypto';
 // message of their own. CometChat returns IDs lowercased, so the IDs are signed lowercased.
 const legacyMark = (id, receiver, sender, text) => createHmac('sha256', COMETCHAT_REST_API_KEY)
   .update([id, receiver.toLowerCase(), sender.toLowerCase(), text].join('\n')).digest('hex');
-// A time after this code went live, e.g. 2026-12-01T09:00:00Z. Step 3 imports the messages from before it.
+// The time the mirror goes live: a few minutes after you deploy it, e.g. 2026-12-01T09:00:00Z. Step 3 imports the
+// messages from before it.
 const MIRROR_STARTED_AT = Date.parse(process.env.MIRROR_STARTED_AT);
 // How long a claim stands before the scheduled job below treats the send as unfinished: longer than a send can take.
 const CLAIM_TIMEOUT_MS = 5 * 60 * 1000;
@@ -316,8 +321,11 @@ io.on('connection', (socket) => {
 
 The mirror sends messages on behalf of `senderId`, so make sure a user can only send as themselves: take the sender from
 a verified session, as above. Only your backend may set `mirroredFrom`, `mirroringAt`, `mirrorUncertain`,
-`mirrorRefused` or `cometchatId`, and users must never read the events the webhook below keeps in `cometchatDeferred`. Set `MIRROR_STARTED_AT` to a time after the mirror is live: messages
-created before it are left to the history import in Step 3, so no message is both mirrored and imported.
+`mirrorRefused` or `cometchatId`, and users must never read the events the webhook below keeps in `cometchatDeferred`.
+
+Set `MIRROR_STARTED_AT` to the time the mirror goes live: a few minutes after you deploy it, never before. A message
+created before that time is left to the history import in Step 3, and one created from then on is mirrored. So no
+message is both mirrored and imported, and none falls in a gap between the two.
 
 <Warning>
 Send message does not reject a repeated `muid`, so sending the same message twice creates two messages. Store the
@@ -333,12 +341,12 @@ Finish them with a scheduled job that does this for each such message:
 1. **Claim it** in a transaction, the way the mirror claims a message before it sends, and skip it if another run
    claimed it less than `CLAIM_TIMEOUT_MS` ago. Otherwise two runs can both find it not sent and both send it. For a
    refused message, clear `mirrorRefused` in the same write: if the job then stops before it saves the CometChat ID,
-   the message is left with only an old claim and is checked in step 3 instead of being sent again.
+   the message is left with only an old claim and is checked in item 3 below instead of being sent again.
 2. **A refused message: send it again**, with a growing delay between tries. Some refusals clear by themselves (429,
    or a member who was just added) and some need a fix from you (a sender who isn't in the group), so look at the ones
    still refused after a day.
-3. **An uncertain message or an old claim: check it first**, with `findMirrored()` below, once the mark is at least a
-   minute old. Don't check sooner: CometChat's message list can take a few seconds to show a new message, and until it
+3. **An uncertain message or an old claim: check it first**, with `findMirrored()` below, once its
+   `mirrorUncertain` time or its claim (`mirroringAt`) is at least a minute old. Don't check sooner: CometChat's message list can take a few seconds to show a new message, and until it
    does, `findMirrored()` reports the message as not sent. If it returns an ID, that is the message's CometChat ID. If
    the message was not sent, send it again. If it can't tell, change nothing: the job's claim expires and a later run
    checks again. A message that stays unclear for a day is one to look at yourself.
@@ -349,15 +357,24 @@ Finish them with a scheduled job that does this for each such message:
 `findMirrored()` reads the sender's messages in the group oldest first, every page from just before the message was
 created, and takes the first one whose `muid` is the message's ID. An edit can't change a message's `muid` or sender,
 and the mirror sent its message before anyone could copy it, so that first message is the only one that can be the
-mirror's. It is the mirror's if it still carries a valid mark, or if the webhook below kept its `message_sent` event:
-the webhook keeps an event only when the message carried a valid mark when it was sent, and a later edit doesn't change
-what it kept. Otherwise it can't tell. The message may have been edited before the webhook saw it, or the sender may
-have sent a message with that `muid` themselves. If no message with that `muid` is listed but the webhook kept an event for it, the message was sent: it
-may have been deleted for good, or not be listed yet. It can't tell then either, and the message isn't sent again. Leaving it unclear is safer than either guess: taking a message the
-mirror didn't send would hide it, and sending again would show the message twice. CometChat message IDs can be larger
-than JavaScript numbers hold exactly, so they are compared as strings, never with `Number()`. Messages imported later can have
-higher IDs but older send times, so after the first page the lookup pages by the last message's ID alone, which
-CometChat follows in send order.
+mirror's.
+
+It is the mirror's if it still carries a valid mark, or if the webhook below kept its `message_sent` event: the webhook
+keeps an event only when the message carried a valid mark when it was sent, and a later edit doesn't change what it
+kept. Otherwise it can't tell. The message may have been edited before the webhook saw it, or the sender may have sent
+a message with that `muid` themselves.
+
+If no message with that `muid` is listed but the webhook kept an event for it, the message was sent: it may have been
+deleted for good, or not be listed yet. It can't tell then either, and the message isn't sent again. Leaving it unclear
+is safer than either guess: taking a message the mirror didn't send would hide it, and sending again would show the
+message twice.
+
+Two details of the lookup:
+
+- CometChat message IDs can be larger than JavaScript numbers hold exactly, so they are compared as strings, never with
+  `Number()`.
+- Messages imported later can have higher IDs but older send times, so after the first page the lookup pages by the last
+  message's ID alone, which CometChat follows in send order.
 
 ```js
 // What happened to `message` ({ id, roomId, senderId, sentAt } with sentAt in milliseconds): { id } of the mirror's
@@ -395,8 +412,9 @@ Basic Auth with the username `cometchat` and a long random password, and turn on
 only that username.
 
 `message_sent` fires for every message, including the ones your backend sent in the previous step, so the handler skips
-messages that carry a valid `legacyMark`. Messages the handler writes are marked `mirroredFrom: 'cometchat'`, and the
-mirror skips those. Messages never go round in a loop. The handler also names each message after its CometChat ID, so a
+messages that carry a valid `legacyMark`. The handler stores a message from CometChat directly and doesn't go through
+`mirrorToCometChat`, so it is never sent back. It marks the message `mirroredFrom: 'cometchat'`, which Step 3 uses to
+leave it out of the import. Messages never go round in a loop. The handler also names each message after its CometChat ID, so a
 retried delivery isn't stored twice. The mark is checked against the message's own ID, group, sender and text, and the
 handler then checks that the CometChat message is the one the mirror saved for that ID, so a user who copies the mark
 onto a new message doesn't hide it. If the mirror hasn't saved the CometChat ID yet, the handler can't tell the two
@@ -481,12 +499,12 @@ The [note on moving your users' data](#step-1-import-users-rooms-and-members) in
 and its files too.
 
 Once mirroring runs, import every message that was sent before it started. Use the same `importAll` helper with
-[Import messages](/rest-api/data-import-apis/messages/import-messages). Set `MIRROR_STARTED_AT` to the time the mirror
-from Step 2 went live: messages from then on are mirrored, and the import takes everything before. Leave out messages
-that started in CometChat, since they're already there.
+[Import messages](/rest-api/data-import-apis/messages/import-messages). Use the same `MIRROR_STARTED_AT` as in Step 2,
+the time the mirror goes live: messages from then on are mirrored, and the import takes everything before. Leave out
+messages that started in CometChat, since they're already there.
 
 ```js
-// When Step 2 went live: the MIRROR_STARTED_AT you set on the mirror, for example 2026-12-01T09:00:00Z.
+// The MIRROR_STARTED_AT you set in Step 2, the time the mirror goes live, for example 2026-12-01T09:00:00Z.
 const MIRROR_STARTED_AT = Date.parse(process.env.MIRROR_STARTED_AT);
 // CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
 // app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
@@ -600,8 +618,8 @@ one, for example a lock on the room's row in your database.
 - **Mirrored messages are skipped.** If a message from before `MIRROR_STARTED_AT` was mirrored anyway, it has the same
   `muid` and comes back as `ERR_IMPORT_MUID_ALREADY_EXISTS`. The copy that was sent live stays.
 - **Message IDs must be unique across the app.** The `muid` is the message's ID. The mirror in Step 2 makes its
-  IDs with `randomUUID()`, so they are; if your older message IDs and they can repeat between rooms, make the `muid` from the room ID and the
-  message ID together, in a way two different pairs can't share: joining them with `_` isn't enough (room `a_b` with
+  IDs with `randomUUID()`, so they are unique. If your older messages have IDs of your own that can repeat between
+  rooms, make the `muid` from the room ID and the message ID together, in a way two different pairs can't share: joining them with `_` isn't enough (room `a_b` with
   message `c` and room `a` with message `b_c` give the same result), so use, for example, the SHA-256 hex of
   `JSON.stringify([roomId, messageId])` (64 characters). Use the same function in the mirror, in `findMirrored()` and
   here.
@@ -652,7 +670,10 @@ app.post('/cometchat-token', requireSession, async (req, res) => {
 
 In the app, initialise the [JavaScript SDK](/sdk/javascript/overview), log in with the token, and use the SDK in place of
 your socket listeners. The SDK keeps its login in the browser, so check that it belongs to the user who is
-signed in now, and call `CometChat.logout()` when someone signs out of your app:
+signed in now, and call `CometChat.logout()` when someone signs out of your app.
+
+`getCometChatToken` is your own function: it calls the endpoint above, passing `loggedInAs` in the query string, and
+returns `{ authToken, uid }` (only `uid` when the app is still logged in as that user).
 
 ```js
 import { CometChat } from '@cometchat/chat-sdk-javascript';
@@ -705,13 +726,16 @@ code, and switch off the old chat backend. If messages have attachments, move th
 | --- | --- |
 | Data Import API | 50 entries per request, 60 requests per minute |
 | Imported users | Limited by your plan (`ERR_PLAN_QUOTA_RESTRICTION` over the limit) |
-| Imported messages | Within your app's archival period (6 months by default); empty text is rejected |
+| Imported messages | Within your app's archival period (6 months by default); message data under 66,560 bytes, and text under 5,120 bytes with advanced moderation on; empty text is rejected |
+| Repeated `muid` on import | Refused with `ERR_IMPORT_MUID_ALREADY_EXISTS`; the `importAll` helper counts it as done, so you can run the import again |
+| Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
+| Message `muid` | Up to 100 characters |
+| User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
 | Sending to a group | The sender must be a member |
 | Repeated `muid` on Send message | Not rejected: retry only messages without a CometChat ID |
-| User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
 | Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
 
-See [Properties and constraints](/articles/properties-and-constraints) for every limit.
+See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit.
 
 ## Other ways to migrate
 
@@ -728,3 +752,9 @@ All third-party product names and trademarks mentioned in this documentation bel
 are referenced solely for identification and to assist developers in migrating their existing integrations to
 CometChat. CometChat is not affiliated with, sponsored by, or endorsed by the referenced providers. Third-party APIs,
 features, and services are subject to their respective terms and may change over time.
+
+## Related
+
+- [Data Import and Migration](/fundamentals/data-import-and-migration)
+- [Webhooks](/fundamentals/webhooks)
+- [Properties and constraints](/articles/properties-and-constraints)
