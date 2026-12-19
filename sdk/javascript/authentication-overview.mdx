@@ -10,12 +10,13 @@ description: "Create users and authenticate them securely with the CometChat Jav
 | --- | --- |
 | Package | `@cometchat/chat-sdk-javascript` |
 | Import | `import { CometChat } from "@cometchat/chat-sdk-javascript";` |
-| Key methods | `CometChat.login(UID, authKey)` · `CometChat.login(authToken)` · `CometChat.getLoggedinUser()` · `CometChat.logout()` · `CometChat.createUser(user, authKey)` |
+| Key methods | `CometChat.login(authToken)` · `CometChat.login(UID, authKey)` (development only) · `CometChat.getLoggedinUser()` · `CometChat.logout()` · `CometChat.createUser(user, authKey)` |
 | Key classes | `CometChat.User` · `CometChat.CometChatException` |
 | Primary output | `login()` resolves to a `CometChat.User`; `getLoggedinUser()` resolves to the `CometChat.User` or `null` when no session exists; `logout()` resolves on success; all reject with `CometChat.CometChatException` |
 | Listeners registered | `CometChat.LoginListener` via `CometChat.addLoginListener(listenerID, ...)` / `CometChat.removeLoginListener(listenerID)`; key callbacks `loginSuccess`, `loginFailure`, `logoutSuccess`, `logoutFailure` |
 | Prerequisites | SDK initialized via [`CometChat.init()`](/sdk/javascript/setup-sdk), and the user must already exist (create via the [Dashboard](https://app.cometchat.com) or the [Create User API](https://api-explorer.cometchat.com/reference/creates-user)) |
 | Constraints | Auth Key login and `createUser()` with an Auth Key are for development/testing only — never ship an Auth Key in client code. For production, generate an [Auth Token](https://api-explorer.cometchat.com/reference/create-authtoken) server-side and pass it to `login(authToken)` |
+| Session ended by the SDK | When the server rejects the auth token (`AUTH_ERR_AUTH_TOKEN_NOT_FOUND`) or another tab logs out, the SDK logs out and `logoutSuccess` fires; log in again with a new token from your server |
 | Related | [User Management](/sdk/javascript/user-management) · [Connection Status](/sdk/javascript/connection-status) · [All Real-Time Listeners](/sdk/javascript/all-real-time-listeners) · [Send a Message](/sdk/javascript/send-message) |
 | Full reference | [`User`](/sdk/reference/entities#user) · [`CometChatException`](/sdk/reference/auxiliary#cometchatexception) |
 
@@ -44,67 +45,11 @@ The CometChat SDK maintains the session of the logged-in user within the SDK. Th
 
 </Warning>
 
-## Login using Auth Key
+## Check for an Existing Session
 
-This straightforward authentication method is ideal for proof-of-concept (POC) development or during the early stages of application development. For production environments, however, we strongly recommend using an [AuthToken](#login-using-auth-token) instead of an Auth Key to ensure enhanced security.
-
-<Tabs>
-<Tab title="TypeScript">
-```typescript
-let authKey: string = "AUTH_KEY";
-let uid: string = "user1";
-let name: string = "Kevin";
-
-let user: CometChat.User = new CometChat.User(uid);
-user.setName(name);
-
-CometChat.createUser(user, authKey).then(
-(user: CometChat.User) => {
-console.log("User created:", user);
-},
-(error: CometChat.CometChatException) => {
-console.log("Error:", error);
-}
-);
-
-````
-</Tab>
-<Tab title="JavaScript">
-```javascript
-let authKey = "AUTH_KEY";
-let uid = "user1";
-let name = "Kevin";
-
-let user = new CometChat.User(uid);
-user.setName(name);
-
-CometChat.createUser(user, authKey).then(
-  (user) => {
-    console.log("User created:", user);
-  },
-  (error) => {
-    console.log("Error:", error);
-  }
-);
-````
-
-</Tab>
-</Tabs>
-
-<Warning>
-  `createUser()` with Auth Key is for development only. In production, create
-  users server-side via the [REST
-  API](https://api-explorer.cometchat.com/reference/creates-user). See [User
-  Management](/sdk/javascript/user-management) for full details.
-</Warning>
-
-### Check for an Existing Session
-
-The SDK persists the logged-in user's session locally. Before calling `login()`, always check whether a session already exists — this avoids unnecessary login calls and keeps your app responsive.
+The SDK persists the logged-in user's session locally. Before calling `login()`, always check whether a session already exists. This avoids unnecessary login calls (and unnecessary auth tokens) and keeps your app responsive.
 
 ```javascript
-const authToken = "AUTH_TOKEN"; // or login(UID, authKey) during development
-
 function onLoggedIn(user) {
   // Everything that needs a logged-in user: register listeners, fetch conversations, render chat
   console.log("Logged in as:", user.getUid());
@@ -112,7 +57,7 @@ function onLoggedIn(user) {
 
 let user = await CometChat.getLoggedinUser();
 if (!user) {
-  user = await CometChat.login(authToken);
+  user = await CometChat.login(await getAuthToken()); // see Login using Auth Token
 }
 onLoggedIn(user);
 ```
@@ -123,13 +68,175 @@ If `getLoggedinUser()` returns `null`, no active session exists and you need to 
 `getLoggedinUser()` returns the cached user on every reload, so code placed only inside the `if (!user)` branch runs on the first login and never again. Keep post-login work in a function that both paths call.
 </Note>
 
-## Login with Auth Key
+## Login using Auth Token
 
-Auth Key login is the simplest way to get started. Pass a UID and your Auth Key directly from the client.
+Use this in production. Your server creates an auth token for the signed-in user and your client passes it to `login()`, so neither the Auth Key nor the REST API key ever reaches the browser.
+
+1. Your client asks **your** server for a token. Your server checks its own session to know who the user is.
+2. Your server [creates the CometChat user](https://api-explorer.cometchat.com/reference/creates-user) if this is their first login, and [creates an auth token](https://api-explorer.cometchat.com/reference/create-authtoken) for them.
+3. Your client passes the token to `login()`.
+
+### Create the token on your server
+
+The REST API key is a server secret: keep it in server environment variables, never in client code or a public (`VITE_`, `NEXT_PUBLIC_`) variable. This example uses Node 18+ and Express; any server language works the same way.
+
+```javascript
+// server.js: runs on YOUR server only
+const BASE = `https://${process.env.COMETCHAT_APP_ID}.api-${process.env.COMETCHAT_REGION}.cometchat.io/v3`;
+
+async function post(path, body) {
+  const res = await fetch(BASE + path, {
+    method: "POST",
+    headers: {
+      apikey: process.env.COMETCHAT_REST_API_KEY,
+      "content-type": "application/json",
+      accept: "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, json: await res.json().catch(() => ({})) };
+}
+
+async function createAuthToken(uid, name) {
+  let r = await post(`/users/${encodeURIComponent(uid)}/auth_tokens`, {});
+  if (r.json.error?.code === "ERR_UID_NOT_FOUND") {
+    // First login for this user: create them and get a token in the same call
+    r = await post("/users", { uid, name, withAuthToken: true });
+  }
+  const authToken = r.json.data?.authToken;
+  if (!authToken) throw new Error(`CometChat token request failed (${r.status})`);
+  return authToken;
+}
+
+// The uid comes from YOUR session, never from the request body
+app.post("/api/cometchat/token", requireSession, async (req, res) => {
+  try {
+    res.json({ authToken: await createAuthToken(req.user.id, req.user.name) });
+  } catch {
+    res.status(502).json({ error: "chat_token_unavailable" });
+  }
+});
+```
+
+UIDs may contain letters, digits, underscores and hyphens. Auth tokens don't expire by default; CometChat keeps a user's newest 100 tokens and retires the oldest. You can also store the token with your user and return it again instead of creating a new one.
+
+### Log in on the client
+
+Ask for a token only when there is no session, so a page reload doesn't create a new token.
+
+<Tabs>
+<Tab title="TypeScript">
+```typescript
+async function getAuthToken(): Promise<string> {
+  const res = await fetch("/api/cometchat/token", { method: "POST", credentials: "include" });
+  if (!res.ok) throw new Error(`CometChat token request failed: ${res.status}`);
+  const { authToken } = await res.json();
+  return authToken;
+}
+
+function onLoggedIn(user: CometChat.User): void {
+  // Register listeners, fetch conversations, render chat
+  console.log("Logged in as:", user.getUid());
+}
+
+try {
+  let user: CometChat.User | null = await CometChat.getLoggedinUser();
+  if (!user) {
+    user = await CometChat.login(await getAuthToken());
+  }
+  onLoggedIn(user); // runs for a restored session and after a fresh login
+} catch (error) {
+  console.log("Login failed with exception:", { error });
+}
+```
+</Tab>
+
+<Tab title="JavaScript">
+```javascript
+async function getAuthToken() {
+  const res = await fetch("/api/cometchat/token", { method: "POST", credentials: "include" });
+  if (!res.ok) throw new Error(`CometChat token request failed: ${res.status}`);
+  const { authToken } = await res.json();
+  return authToken;
+}
+
+function onLoggedIn(user) {
+  // Register listeners, fetch conversations, render chat
+  console.log("Logged in as:", user.getUid());
+}
+
+CometChat.getLoggedinUser().then(
+  (user) => {
+    if (user) {
+      onLoggedIn(user); // session restored, e.g. after a page reload
+    } else {
+      getAuthToken()
+        .then((authToken) => CometChat.login(authToken))
+        .then(
+          (user) => {
+            onLoggedIn(user); // fresh login
+          },
+          (error) => {
+            console.log("Login failed with exception:", { error });
+          }
+        );
+    }
+  },
+  (error) => {
+    console.log("Some Error Occurred", { error });
+  }
+);
+```
+</Tab>
+
+</Tabs>
+
+| Parameter | Description                                      |
+| --------- | ------------------------------------------------ |
+| authToken | Auth Token generated on your server for the user |
+
+On success, the `Promise` resolves with a [`User`](/sdk/reference/entities#user) object containing the logged-in user's details. If the token request fails, show the error. Don't fall back to Auth Key login.
+
+### When the SDK ends the session
+
+The SDK logs the user out by itself when the server stops accepting their auth token (error `AUTH_ERR_AUTH_TOKEN_NOT_FOUND`: the token was deleted, or retired after the user's 100 newest), and when another tab of your app logs out. The [Login Listener](#login-listener)'s `logoutSuccess` fires in each case. Log in again with a fresh token, unless your app signed out itself:
+
+```javascript
+let appSignedOut = false;
+let lastRelogin = 0;
+
+CometChat.addLoginListener(
+  "session-watch",
+  new CometChat.LoginListener({
+    logoutSuccess: async () => {
+      if (appSignedOut) return; // your app called CometChat.logout()
+      if (Date.now() - lastRelogin < 30000) return showSignIn(); // ended again right away: don't loop
+      lastRelogin = Date.now();
+      try {
+        onLoggedIn(await CometChat.login(await getAuthToken()));
+      } catch (error) {
+        showSignIn(); // your server refused: the user is signed out of your app too
+      }
+    },
+  })
+);
+
+// In your app's own sign-out:
+async function signOut() {
+  appSignedOut = true;
+  await CometChat.logout();
+}
+```
+
+Requests in flight when the session ends reject with `AUTH_ERR_AUTH_TOKEN_NOT_FOUND`; retry them after the new login. Listeners you registered stay registered.
+
+## Login using Auth Key (development only)
+
+Auth Key login is the quickest way to try the SDK: pass a UID and your Auth Key from the client. It puts the Auth Key in the browser, so use it only for prototypes and local development, and switch to [Auth Token login](#login-using-auth-token) before you ship. Keep the key in a development-only file (for example `.env.development.local`) so a production build never contains it.
 
 <Warning>
   Auth Keys are meant for development and testing only. For production, use
-  [Auth Token login](#login-with-auth-token) instead. Never ship Auth Keys in
+  [Auth Token login](#login-using-auth-token) instead. Never ship Auth Keys in
   client-side code.
 </Warning>
 
@@ -166,6 +273,19 @@ CometChat.getLoggedinUser().then(
 ```
 </Tab>
 
+<Tab title="JavaScript">
+```javascript
+const UID = "cometchat-uid-1";
+const authKey = "AUTH_KEY";
+
+let user = await CometChat.getLoggedinUser();
+if (!user) {
+  user = await CometChat.login(UID, authKey);
+}
+onLoggedIn(user);
+```
+</Tab>
+
 </Tabs>
 
 | Parameters | Description                                      |
@@ -175,162 +295,58 @@ CometChat.getLoggedinUser().then(
 
 After the user logs in, their information is returned in the `User` object on `Promise` resolved.
 
-## Login using Auth Token
+### Create a user with the Auth Key
 
-This advanced authentication procedure does not use the Auth Key directly in your client code thus ensuring safety.
-
-1. [Create a User](https://api-explorer.cometchat.com/reference/creates-user) via the CometChat API when the user signs up in your app.
-2. [Create an Auth Token](https://api-explorer.cometchat.com/reference/create-authtoken) via the CometChat API for the new user and save the token in your database.
-3. Load the Auth Token in your client and pass it to the `login()` method.
-
-<Tabs>
-<Tab title="JavaScript">
-```javascript
-const authToken = "AUTH_TOKEN";
-
-function onLoggedIn(user) {
-  // Register listeners, fetch conversations, render chat
-  console.log("Logged in as:", user.getUid());
-}
-
-CometChat.getLoggedinUser().then(
-  (user) => {
-    if (user) {
-      onLoggedIn(user); // session restored, e.g. after a page reload
-    } else {
-      CometChat.login(authToken).then(
-        (user) => {
-          onLoggedIn(user); // fresh login
-        },
-        (error) => {
-          console.log("Login failed with exception:", { error });
-        }
-      );
-    }
-  },
-  (error) => {
-    console.log("Some Error Occurred", { error });
-  }
-);
-```
-
-Alternatively, you can use the `async/await` syntax:
-
-```javascript
-const authToken = "AUTH_TOKEN";
-
-try {
-  let user = await CometChat.getLoggedinUser();
-  if (!user) {
-    user = await CometChat.login(authToken);
-  }
-  onLoggedIn(user); // runs for a restored session and after a fresh login
-} catch (error) {
-  console.log("Login failed with exception:", { error });
-}
-```
-
-</Tab>
-
-</Tabs>
-
-`authToken` is the Auth Token generated on your server for this user. On success, the `Promise` resolves with a [`User`](/sdk/reference/entities#user) object containing the logged-in user's details.
-
-## Login with Auth Token
-
-Auth Token login keeps your Auth Key off the client entirely. Your server generates a token via the REST API and passes it to the client.
-
-1. [Create the user](https://api-explorer.cometchat.com/reference/creates-user) via the REST API when they sign up (first time only).
-2. [Generate an Auth Token](https://api-explorer.cometchat.com/reference/create-authtoken) on your server and return it to the client.
-3. Pass the token to `login()`.
+During development you can also create users from the client with `createUser()`:
 
 <Tabs>
 <Tab title="TypeScript">
 ```typescript
-const authToken: string = "AUTH_TOKEN";
+let authKey: string = "AUTH_KEY";
+let uid: string = "user1";
+let name: string = "Kevin";
 
-function onLoggedIn(user: CometChat.User): void {
-  // Register listeners, fetch conversations, render chat
-  console.log("Logged in as:", user.getUid());
-}
+let user: CometChat.User = new CometChat.User(uid);
+user.setName(name);
 
-CometChat.getLoggedinUser().then(
-  (user: CometChat.User | null) => {
-    if (user) {
-      onLoggedIn(user); // session restored, e.g. after a page reload
-    } else {
-      CometChat.login(authToken).then(
-        (user: CometChat.User) => {
-          onLoggedIn(user); // fresh login
-        },
-        (error: CometChat.CometChatException) => {
-          console.log("Login failed with exception:", { error });
-        }
-      );
-    }
+CometChat.createUser(user, authKey).then(
+  (user: CometChat.User) => {
+    console.log("User created:", user);
   },
   (error: CometChat.CometChatException) => {
-    console.log("Some Error Occurred", { error });
+    console.log("Error:", error);
   }
 );
 ```
 </Tab>
-
 <Tab title="JavaScript">
 ```javascript
-const authToken = "AUTH_TOKEN";
+let authKey = "AUTH_KEY";
+let uid = "user1";
+let name = "Kevin";
 
-function onLoggedIn(user) {
-  // Register listeners, fetch conversations, render chat
-  console.log("Logged in as:", user.getUid());
-}
+let user = new CometChat.User(uid);
+user.setName(name);
 
-CometChat.getLoggedinUser().then(
+CometChat.createUser(user, authKey).then(
   (user) => {
-    if (user) {
-      onLoggedIn(user); // session restored, e.g. after a page reload
-    } else {
-      CometChat.login(authToken).then(
-        (user) => {
-          onLoggedIn(user); // fresh login
-        },
-        (error) => {
-          console.log("Login failed with exception:", { error });
-        }
-      );
-    }
+    console.log("User created:", user);
   },
   (error) => {
-    console.log("Some Error Occurred", { error });
+    console.log("Error:", error);
   }
 );
 ```
-
-Alternatively, you can use the `async/await` syntax:
-
-```javascript
-const authToken = "AUTH_TOKEN";
-
-try {
-  let user = await CometChat.getLoggedinUser();
-  if (!user) {
-    user = await CometChat.login(authToken);
-  }
-  onLoggedIn(user); // runs for a restored session and after a fresh login
-} catch (error) {
-  console.log("Login failed with exception:", { error });
-}
-```
-
 </Tab>
-
 </Tabs>
 
-| Parameter | Description                                      |
-| --------- | ------------------------------------------------ |
-| authToken | Auth Token generated on your server for the user |
-
-On success, the `Promise` resolves with a [`User`](/sdk/reference/entities#user) object containing the logged-in user's details.
+<Warning>
+  `createUser()` with Auth Key is for development only. In production, create
+  users server-side via the [REST
+  API](https://api-explorer.cometchat.com/reference/creates-user), as the token
+  endpoint above does. See [User Management](/sdk/javascript/user-management)
+  for full details.
+</Warning>
 
 ## Logout
 
