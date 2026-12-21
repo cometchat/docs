@@ -125,14 +125,15 @@ command stops with `sdk_version_mismatch`. The extractor and generator tests nee
   DOM.Iterable, `jsx` preserve, `types` none, `noEmit`. TS blocks add `strict`. JS blocks add `allowJs` and
   `checkJs`, with `strict` and `noImplicitAny` off.
 - **`skipLibCheck`.** On. It skips errors inside the SDK's and TypeScript's own declaration files. It never hides a
-  diagnostic in a block.
-- **One module per block.** `moduleDetection: force` makes each block its own module. A block sees only its own
-  code: no injected import, no `declare module` stub, no global catch-all. A name the block doesn't declare or
-  import fails. So does a module that isn't installed.
+  diagnostic in a block. Compiler trace and file-output callbacks are silent; only the safe renderer prints output.
+- **One compiler program per block.** `moduleDetection: force` makes each block its own module. Each program
+  contains one block and its explicit fixture, so global augmentations and imports cannot affect other blocks.
+  A block sees only its own code: no injected import, no `declare module` stub, no global catch-all.
+  A name the block doesn't declare or import fails. So does a module that isn't installed.
 - **Diagnostics.** Every syntax and semantic diagnostic of a block counts. `excludedDiagnostics` lists the codes the
   check drops, each with a reason. It is empty: no code is excluded.
 - **Fixtures.** A block marked `// fixture: <name>` (see above) gets that fixture's declarations, a global `.d.ts`
-  script compiled with that fixture's blocks only. `fixtures` maps names to `{ "declarations": "…" }`. It is empty,
+  script compiled separately with each marked block. `fixtures` maps names to `{ "declarations": "…" }`. It is empty,
   so every marker fails with `SNIPPET-FIXTURE-UNKNOWN`. A fixture that doesn't parse fails its blocks with
   `SNIPPET-FIXTURE-INVALID`.
 - **Folded fences and fence errors** are failures. They are never compiled.
@@ -189,6 +190,10 @@ node scripts/llms/snippet-baseline.mjs verify --source-ref HEAD --base-ref origi
 | `new_failure <id>` | A failing block the proposed file doesn't list |
 | `new_diagnostic <id> <key>` | A listed block has a diagnostic the proposed file doesn't list |
 | `stale_exception <id> [<key>]` | A proposed record or diagnostic that no longer fails: delete it |
+
+Before accepting a proposal, `verify` checks its metadata schema, source-commit form, corpus, versions, policy
+and lock digests, baseline digest and current counts. A mismatch stops with `proposed_metadata_mismatch`.
+When removing resolved exceptions, update the metadata as well so the revision works as the next trusted base.
 
 Removing a record or a diagnostic passes only when it no longer fails. Hash-only and located records follow the
 same rules. A line prints hashes and a fixed reason. A location is added only from a located record in the trusted

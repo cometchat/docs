@@ -99,6 +99,7 @@ function createHost(ts, options, virtual) {
   host.getDirectories = (p) => (inside(p) ? ts.sys.getDirectories(p) : []);
   host.realpath = (p) => p;
   host.writeFile = () => {};
+  host.trace = () => {};
   return host;
 }
 
@@ -122,45 +123,37 @@ export function checkBlocks(blocks, { config = loadConfig(), fixtures = config.f
   const virtualDir = join(TOOLING_DIR, '__snippets__');
   const results = blocks.map((block) => ({ block, diagnostics: [] }));
 
-  // One program per language group and fixture: a fixture's global declarations reach only its own blocks.
-  const groups = new Map();
-  results.forEach((result, index) => {
-    const language = normalizeLanguage(result.block.language);
+  // A separate program prevents global augmentations and imported declarations in one block from changing
+  // any other block's diagnostics. Virtual names also stay independent of corpus order and size.
+  for (const result of results) {
+    const { block, diagnostics } = result;
+    const language = normalizeLanguage(block.language);
     if (!EXTENSIONS[language]) throw new SafeError('unsupported_language');
-    const fixture = result.block.fixture ?? null;
-    if (fixture !== null && !Object.hasOwn(fixtures, fixture)) {
-      result.diagnostics.push({ code: 'SNIPPET-FIXTURE-UNKNOWN', line: 0, character: 0, message: `Unknown fixture ${fixture}` });
+    const fixtureName = block.fixture ?? null;
+    const known = fixtureName !== null && Object.hasOwn(fixtures, fixtureName);
+    if (fixtureName !== null && !known) {
+      diagnostics.push({ code: 'SNIPPET-FIXTURE-UNKNOWN', line: 0, character: 0, message: `Unknown fixture ${fixtureName}` });
     }
-    const known = fixture !== null && Object.hasOwn(fixtures, fixture) ? fixture : null;
-    const key = `${isTypeScript(language) ? 'ts' : 'js'}\u0000${known ?? ''}`;
-    if (!groups.has(key)) groups.set(key, { language, fixture: known, members: [] });
-    groups.get(key).members.push({ index, file: join(virtualDir, `${String(index).padStart(5, '0')}${EXTENSIONS[language]}`) });
-  });
-
-  for (const group of groups.values()) {
-    const options = compilerOptionsFor(config, group.language);
-    const virtual = new Map(group.members.map((m) => [m.file, results[m.index].block.code.replace(/\r\n?/g, '\n')]));
+    const options = compilerOptionsFor(config, language);
+    const file = join(virtualDir, `snippet${EXTENSIONS[language]}`);
+    const virtual = new Map([[file, block.code.replace(/\r\n?/g, '\n')]]);
     let fixtureFile = null;
-    if (group.fixture !== null) {
-      const fixture = fixtures[group.fixture];
-      if (!FIXTURE_NAME.test(group.fixture) || typeof fixture?.declarations !== 'string') throw new SafeError('invalid_config');
-      fixtureFile = join(virtualDir, '__fixtures__', `${group.fixture}.d.ts`);
+    if (known) {
+      const fixture = fixtures[fixtureName];
+      if (!FIXTURE_NAME.test(fixtureName) || typeof fixture?.declarations !== 'string') throw new SafeError('invalid_config');
+      fixtureFile = join(virtualDir, '__fixtures__', `${fixtureName}.d.ts`);
       virtual.set(fixtureFile, fixture.declarations);
     }
     const program = ts.createProgram([...virtual.keys()], options, createHost(ts, options, virtual));
     if (program.getOptionsDiagnostics().length || program.getGlobalDiagnostics().length) throw new SafeError('compiler_options');
-    const fixtureBroken = fixtureFile !== null && program.getSyntacticDiagnostics(program.getSourceFile(fixtureFile)).length > 0;
-    for (const member of group.members) {
-      const sourceFile = program.getSourceFile(member.file);
-      const target = results[member.index].diagnostics;
-      if (fixtureBroken) {
-        target.push({ code: 'SNIPPET-FIXTURE-INVALID', line: 0, character: 0, message: `Invalid fixture ${group.fixture}` });
-      }
-      for (const d of [...program.getSyntacticDiagnostics(sourceFile), ...program.getSemanticDiagnostics(sourceFile)]) {
-        if (excluded.has(d.code)) continue;
-        const at = d.start == null ? { line: 0, character: 0 } : sourceFile.getLineAndCharacterOfPosition(d.start);
-        target.push({ code: `TS${d.code}`, line: at.line, character: at.character, message: normalizeMessage(ts, d.messageText, virtualDir) });
-      }
+    if (fixtureFile !== null && program.getSyntacticDiagnostics(program.getSourceFile(fixtureFile)).length > 0) {
+      diagnostics.push({ code: 'SNIPPET-FIXTURE-INVALID', line: 0, character: 0, message: `Invalid fixture ${fixtureName}` });
+    }
+    const sourceFile = program.getSourceFile(file);
+    for (const d of [...program.getSyntacticDiagnostics(sourceFile), ...program.getSemanticDiagnostics(sourceFile)]) {
+      if (excluded.has(d.code)) continue;
+      const at = d.start == null ? { line: 0, character: 0 } : sourceFile.getLineAndCharacterOfPosition(d.start);
+      diagnostics.push({ code: `TS${d.code}`, line: at.line, character: at.character, message: normalizeMessage(ts, d.messageText, virtualDir) });
     }
   }
   return results;

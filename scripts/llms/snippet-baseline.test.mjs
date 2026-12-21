@@ -70,6 +70,34 @@ test('every block is its own module: a declaration never reaches another block',
   assert.deepEqual(codesOf(r[2]), ['TS2304']);
 });
 
+test('global augmentations cannot supply names to another block, including with the same fixture', () => {
+  const consumer = { language: 'ts', code: 'console.log(sharedOnlyElsewhere);', fixture: null };
+  const producer = { language: 'ts', code: 'declare global { const sharedOnlyElsewhere: number; }', fixture: null };
+  const alone = checkBlocks([consumer], { config })[0].diagnostics;
+  assert.deepEqual(alone.map((d) => d.code), ['TS2304']);
+  for (const blocks of [[producer, consumer], [consumer, producer]]) {
+    const r = checkBlocks(blocks, { config });
+    assert.deepEqual(r[blocks.indexOf(consumer)].diagnostics, alone);
+  }
+  const sameFixture = checkBlocks([producer, consumer].map((b) => ({ ...b, fixture: 'sharedFixture' })), {
+    config, fixtures: { sharedFixture: { declarations: 'declare const fixtureName: number;' } },
+  });
+  assert.deepEqual(sameFixture[1].diagnostics, alone);
+});
+
+test('an unrelated SDK import cannot change another block diagnostic or identity', () => {
+  for (const language of ['ts', 'js']) {
+    const consumer = { path: 'sdk/javascript/a.mdx', text: page(`${T}${language}`, 'CometChat.getLoggedinUser();', T) };
+    const importer = { path: 'sdk/javascript/b.mdx', text: page(`${T}${language}`, `import { CometChat } from "${SDK}";`, T) };
+    const [alone] = failuresOf([consumer]);
+    for (const pages of [[consumer, importer], [importer, consumer]]) {
+      const together = failuresOf(pages).find((f) => f.file === consumer.path);
+      assert.equal(together.id, alone.id);
+      assert.deepEqual(together.diagnostics, alone.diagnostics);
+    }
+  }
+});
+
 test('a fixture marker needs a defined fixture, and a fixture reaches only its own blocks', () => {
   const text = page(
     `${T}ts`, '// fixture: loggedIn', 'console.log(currentUser.getUid());', T,
@@ -456,6 +484,67 @@ test('CLI: bootstrap — a base without the file uses only the recorded commit a
   assert.deepEqual(boot.stdout.trim().split('\n').map((l) => l.split(' ')[0]), ['added_exception']);
   const exact = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', c, '--base-ref', b, '--bootstrap-ref', c, '--bootstrap-digest', digest]);
   assert.equal(exact.status, 0, exact.stderr);
+});
+
+for (const form of ['ordinary', 'opaque']) {
+  test(`CLI: ${form} reductions require current metadata and become a usable trusted base`, () => {
+    const t = makeRepo();
+    const b = t.commit('pages');
+    const captured = captureInto(t, b);
+    const c = commitBaseline(t, captured.jsonl, captured.meta, 'baseline');
+    const file = form === 'ordinary' ? 'sdk/javascript/public-page.mdx' : 'sdk/javascript/hidden-area.mdx';
+    t.write(file, PASSING);
+    const fixed = t.commit('fixed example');
+    const reduced = captureInto(t, fixed);
+    const stale = commitBaseline(t, reduced.jsonl, captured.meta, 'removed exception with old metadata');
+    const args = ['verify', '--repo', t.repo, '--base-ref', c];
+    const rejected = run(BASELINE_CLI, [...args, '--source-ref', stale]);
+    assert.deepEqual([rejected.status, rejected.stdout, rejected.stderr], [2, '', 'snippet-baseline: error proposed_metadata_mismatch\n']);
+    for (const field of ['counts', 'sdk', 'typescript', 'corpus', 'identity', 'sourceCommit', 'digests']) {
+      const bad = JSON.parse(reduced.meta);
+      if (field === 'counts') bad.counts.diagnostics += 1;
+      else if (field === 'digests') bad.digests.config = H('0');
+      else bad[field] = 'SENSITIVE';
+      const altered = commitBaseline(t, reduced.jsonl, JSON.stringify(bad), 'invalid proposed metadata');
+      const result = run(BASELINE_CLI, [...args, '--source-ref', altered]);
+      assert.deepEqual([result.status, result.stdout, result.stderr], [2, '', 'snippet-baseline: error proposed_metadata_mismatch\n']);
+    }
+    const accepted = commitBaseline(t, reduced.jsonl, reduced.meta, 'reduced baseline and metadata');
+    const first = run(BASELINE_CLI, [...args, '--source-ref', accepted]);
+    assert.equal(first.status, 0, first.stderr);
+    const next = t.commit('next revision');
+    const second = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', next, '--base-ref', accepted]);
+    assert.equal(second.status, 0, second.stderr);
+    assertSafe(second);
+  });
+}
+
+test('CLI: compiler tracing stays silent in both tools, including before failed classification', () => {
+  const t = makeRepo();
+  const b = t.commit('pages');
+  const tracing = path.join(t.tools, 'trace-config.json');
+  fs.writeFileSync(tracing, JSON.stringify({ ...config, compilerOptions: {
+    ...config.compilerOptions, common: { ...config.compilerOptions.common, traceResolution: true, extendedDiagnostics: true, listFiles: true },
+  } }));
+  t.write('sdk/javascript/hidden-area.mdx', page(`${T}ts`, 'import { value } from "SECRET-module-SENSITIVE";', T));
+  const imports = t.commit('module resolution input');
+  const check = run(CHECK_CLI, ['--repo', t.repo, '--source-ref', imports, '--config', tracing]);
+  assert.equal(check.status, 1);
+  assertSafe(check);
+  const bad = path.join(t.tools, 'SENSITIVE-missing-classifier');
+  const failedCapture = run(BASELINE_CLI, ['capture', '--repo', t.repo, '--source-ref', imports, '--config', tracing, '--classifier', bad]);
+  assert.deepEqual([failedCapture.status, failedCapture.stdout, failedCapture.stderr], [2, '', 'snippet-baseline: error classifier_failed\n']);
+  // Successful capture uses the same silent compiler host before it emits the classified artifact.
+  const out = path.join(t.tools, 'traced.jsonl');
+  const meta = path.join(t.tools, 'traced.meta.json');
+  const capture = run(BASELINE_CLI, ['capture', '--repo', t.repo, '--source-ref', imports, '--config', tracing,
+    '--classifier', t.classifier, '--output', out, '--meta', meta]);
+  assert.equal(capture.status, 0, capture.stderr);
+  assertSafe(capture);
+  const base = commitBaseline(t, fs.readFileSync(out, 'utf8'), fs.readFileSync(meta, 'utf8'), 'traced baseline');
+  const verify = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', base, '--base-ref', base, '--config', tracing]);
+  assert.equal(verify.status, 0, verify.stderr);
+  assertSafe(verify);
 });
 
 test('CLI: error paths print one fixed code and nothing they were given', () => {

@@ -370,6 +370,29 @@ function checkTrustedMeta(trusted, pins, configPath) {
   }
 }
 
+/** Accepted proposals must remain usable as the next trusted base, including after exception reductions. */
+function checkProposedMeta(text, baseline, pins, config, configPath, counts) {
+  let meta;
+  try {
+    meta = JSON.parse(text);
+  } catch {
+    throw new SafeError('proposed_metadata_mismatch');
+  }
+  const expectedCounts = { ...counts, records: baseline.records.size };
+  if (meta?.schema !== 'snippet-baseline-meta/v1' || meta?.identity !== IDENTITY_VERSION
+    || !/^[0-9a-f]{40}$/.test(meta?.sourceCommit ?? '')
+    || meta?.corpus !== `${config.corpus.directory}/*.mdx`
+    || meta?.sdk?.package !== pins.sdk.package || meta?.sdk?.version !== pins.sdk.version
+    || meta?.typescript !== pins.typescript
+    || meta?.digests?.baseline !== sha256(baseline.text)
+    || meta?.digests?.config !== fileDigest(configPath)
+    || meta?.digests?.lock !== fileDigest(join(TOOLING_DIR, 'package-lock.json'))
+    || !exactKeys(meta?.counts, Object.keys(expectedCounts))
+    || Object.entries(expectedCounts).some(([key, value]) => meta.counts[key] !== value)) {
+    throw new SafeError('proposed_metadata_mismatch');
+  }
+}
+
 /** Verify the corpus at `sourceRef` against the proposed and trusted baselines. Returns `{ lines, ok, matched }`. */
 export function verify({ repo, sourceRef = 'HEAD', proposedRef = sourceRef, baseRef, bootstrapRef, bootstrapDigest, configPath = CONFIG_PATH }) {
   const config = loadConfig(configPath);
@@ -377,11 +400,15 @@ export function verify({ repo, sourceRef = 'HEAD', proposedRef = sourceRef, base
   const trusted = loadTrusted({ repo, baseRef, bootstrapRef, bootstrapDigest });
   if (trusted.meta === null) throw new SafeError('trusted_base_unavailable');
   checkTrustedMeta(trusted, pins, configPath);
-  const proposedText = readAt(repo, resolveCommit(repo, proposedRef), BASELINE_PATH);
+  const proposedCommit = resolveCommit(repo, proposedRef);
+  const proposedText = readAt(repo, proposedCommit, BASELINE_PATH);
   const proposed = proposedText === null ? new Map() : parseBaseline(proposedText);
-  const { failures } = runCheck({ repo, commit: resolveCommit(repo, sourceRef), config });
+  const { failures, counts } = runCheck({ repo, commit: resolveCommit(repo, sourceRef), config });
   const current = new Map(failures.map((f) => [f.id, { id: f.id, diagnostics: f.diagnostics.map((d) => d.key) }]));
   const violations = compareBaselines({ trusted: trusted.records, proposed, current });
+  if (!violations.length) {
+    checkProposedMeta(readAt(repo, proposedCommit, META_PATH), { text: proposedText ?? '', records: proposed }, pins, config, configPath, counts);
+  }
   return { lines: renderViolations(violations, trusted.records), ok: violations.length === 0, matched: current.size };
 }
 
