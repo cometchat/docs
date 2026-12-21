@@ -883,6 +883,7 @@ await importAll('groups', groupEntries, (g) => g.guid);
 const inactive = new Set(sendbirdUsers.filter((u) => u.is_active === false).map((u) => toCometChatId(u.user_id)));
 
 const temporaryBans = []; // CometChat bans don't expire: lift each one when it ends on Sendbird
+const importedAt = Math.floor(Date.now() / 1000) - 60; // when the bans were imported, a minute early for clock differences
 for (const c of groupChannels) {
   const guid = toCometChatId(c.channel_url);
   const member = (uid, fields) => ({ memberId: `${guid}_member_${uid}`, guid, uid, ...fields });
@@ -891,7 +892,7 @@ for (const c of groupChannels) {
     ...c.joined.map((m) => member(toCometChatId(m.user_id), { scope: m.role === 'operator' ? 'admin' : 'participant' })),
     ...banned.map((b) => member(toCometChatId(b.user.user_id), { scope: 'participant', isBanned: true })),
   ].filter((m) => m.isBanned || !inactive.has(m.uid)), (m) => m.memberId);
-  for (const b of banned) temporaryBans.push({ guid, uid: toCometChatId(b.user.user_id), endsAt: b.end_at });
+  for (const b of banned) temporaryBans.push({ guid, uid: toCometChatId(b.user.user_id), endsAt: b.end_at, importedAt });
 }
 
 // Importing a message from someone who isn't in the group adds them to it. This removes them again: every sender
@@ -1042,15 +1043,31 @@ after ten years in CometChat too, as it would have on Sendbird.
 
 Run this once a day (or from your scheduler). It lifts each ban that has ended and saves the file after each one, so a
 ban that can't be lifted is tried again next time and doesn't hold up the others. A user whose ban is lifted is no
-longer in the group and can join it again (a private group needs them added back):
+longer in the group and can join it again (a private group needs them added back).
+Before it lifts a ban, it reads the group's action messages since the import: if anyone banned or unbanned that user
+in that group since then, the ban in place isn't the import's any more, so it's left as it is and logged.
 
 ```js
 import { readFileSync, writeFileSync } from 'node:fs';
 
+// Bans or unbans of this user in this group since the import. A ban the import made isn't one of them, so finding any
+// means someone changed the ban in CometChat: it isn't the import's to lift any more.
+async function changedSinceImport(b) {
+  const query = 'category=action&type=groupMember&affix=append&limit=100';
+  // Oldest first, every page. The next pages carry on after the last message seen and drop fromTimestamp.
+  for (let after; ;) {
+    const page = await cometchat('GET', `/groups/${encodeURIComponent(b.guid)}/messages?${query}&${after ? `id=${after}` : `fromTimestamp=${b.importedAt}`}`);
+    if (page.some((a) => a.data?.entities?.on?.entity?.uid === b.uid && ['banned', 'unbanned'].includes(a.data?.action))) return true;
+    if (page.length < 100) return false;
+    after = page.at(-1).id;
+  }
+}
+
 let bans = JSON.parse(readFileSync('temporary-bans.json', 'utf8'));
 for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
   try {
-    await cometchat('DELETE', `/groups/${b.guid}/bannedusers/${b.uid}`);
+    if (await changedSinceImport(b)) console.log(`${b.uid} in ${b.guid}: the ban was changed in CometChat after the import, so it's left as it is`);
+    else await cometchat('DELETE', `/groups/${b.guid}/bannedusers/${b.uid}`);
   } catch (err) {
     // Already lifted (the user may have joined again since), or deactivated: nothing left to do.
     if (!['ERR_NOT_A_BANNED_USER', 'ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND'].includes(err.code)) {
@@ -1165,6 +1182,8 @@ and the Sendbird environment variables.
 | User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
 | Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
 
+CometChat checks the message and metadata sizes above on apps created after it began enforcing them, so an older app
+may accept more. The import keeps to them either way.
 See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit.
 
 ## About this guide
