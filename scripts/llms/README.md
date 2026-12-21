@@ -205,32 +205,27 @@ failing block hashes the same way.
 ## Capture and reproduce
 
 ```bash
-node scripts/llms/snippet-baseline.mjs capture --source-ref 72ee48fadf53a740b998156f0bac18b975661871 \
+node scripts/llms/snippet-baseline.mjs capture --source-ref 5000052358ffba819d425727f193eb52f7efcd1e \
   --classifier <classifier> --output - [--meta <file>]
 ```
 
-The baseline was captured at `72ee48fadf53a740b998156f0bac18b975661871`, the commit that added the check. Run at
+The baseline was captured at `5000052358ffba819d425727f193eb52f7efcd1e`, the commit containing the isolated checker. Run at
 the commit that added the baseline, this prints `snippet-baseline.jsonl` byte for byte (SHA-256
-`fd27b261126861e2f295ee5432e0f6a20914605c99230ef2983a2fc9674098f3`). Two runs give the same bytes. Counts go to
+`e752117e2acc85bf015546725de4f3670a8cf656fada4c2c176e74511d740ac9`). Two runs give the same bytes. Counts go to
 stderr.
 
-At that revision: 78 pages, 751 JS/TS blocks, 16 passing, 735 failing with 2049 diagnostics, 0 folded fences, 0
-fence errors. 733 blocks don't import the SDK, and 732 of them fail. 586 failing blocks fail only because the SDK
-isn't imported (`TS2686`, and `TS2339` or `TS2551` on the SDK's global namespace). 149 have another diagnostic; 37
-have one that isn't an unknown name (`TS2304`).
-At `f059edc7` on `main` the same check finds 71 pages, 706 blocks, 703 failing and 17 folded fences.
+At that revision: 78 pages, 751 JS/TS blocks, 16 passing, 735 failing with 1974 diagnostics, 0 folded fences and
+0 fence errors. Earlier estimates used a different corpus and checking policy. Each block now needs its own
+imports and declarations; unknown names count, JS uses `checkJs` and TS uses strict checking. Prior page splits
+changed the corpus, and earlier fence repairs removed the folded fences.
 
 ## Bootstrap
 
-The commit that first added `snippet-baseline.jsonl` is the only bootstrap base:
-
-```bash
-git log --diff-filter=A --format=%H -- scripts/llms/snippet-baseline.jsonl
-```
-
-A check of a branch whose base has no baseline passes `--bootstrap-ref` with that commit and `--bootstrap-digest`
-with the digest above, both from its own trusted configuration, never from the branch under review. The set can
-only shrink from there: no later change adds a record or a diagnostic, even while a branch's base predates it.
+Use the exact bootstrap revision recorded with the baseline digest in the maintainer handoff. Select both from
+trusted configuration, never from the branch under review. A check of a branch whose base has no baseline passes
+that revision as `--bootstrap-ref` and the digest above as `--bootstrap-digest`. Without a trusted base or that
+exact bootstrap artifact, verification fails. Once initialized, the set can only shrink: no later change adds a
+record or diagnostic, even while a branch's base predates the bootstrap revision.
 
 ## Tests
 
