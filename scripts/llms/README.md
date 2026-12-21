@@ -43,14 +43,18 @@ are `js`, `javascript`, `jsx`, `ts`, `typescript` and `tsx`. Fragments are inclu
   `<Accordion>` or a list item works the same way: the opening line's indentation is removed from each code line.
 - **Opening options.** After the language, Mintlify options are a normal fence: a title (`index.ts`,
   `"Send message"`, `title="Send"`), `lines`, `wrap`, `expandable`, `highlight={1,3-4}`, `focus={…}`,
-  `theme={null}`, `{1,3-4}`. Punctuation inside quotes or `{…}` is part of an option.
+  `theme={null}`, `{1,3-4}`. Punctuation inside quotes or `{…}` is part of an option. A quote starts a value at
+  the start of the options or after a space or `=`; an apostrophe inside a word (`Don't`) is text. The body of a
+  normal fence runs to its own closer: a code line ending in backticks, or a shorter backtick run, is code.
 - **Folded fences.** Code written on the opening line renders as one line of inline code. The extractor reports it
   in `folded`, with its first and last line, and never as a block. A fence is folded when its opening line holds
-  a backtick, or `;`, ` = ` or `=>` outside quotes and `{…}`. It is also folded when it has options and a code line
-  ending in backticks comes before its closing line. The folded text runs to the first line that ends in backticks.
+  a backtick, or `;`, ` = ` or `=>` outside quotes and `{…}`. The folded text runs to the first line that ends in
+  backticks.
 - **Tabs.** `<Tabs>`, `</Tabs>`, `<Tab title="…">` and `</Tab>` are tracked outside code, inline code spans,
-  `{/* … */}` and `<!-- … -->`. A tag may continue over several lines. Tags written inside code never change
-  `tabs`.
+  `{/* … */}` and `<!-- … -->`. A prose line is read left to right, so a comment opener or tag inside an inline
+  code span is text. A tag ends at the first `>` outside its quoted and `{…}` values, so `title="A > B"` and
+  ``title={`TypeScript`}`` keep their title. A tag may continue over several lines. Tags written inside code never
+  change `tabs`.
 - **Errors.** An unclosed fence, folded fence, comment, tag or tab group is an error at its opening line. So is a
   misplaced `</Tab>` or `</Tabs>`, an option with an unclosed quote or brace, and a bad fixture marker. An
   unclosed fence yields no block; an unclosed option quote still yields its block.

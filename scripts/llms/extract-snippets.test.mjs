@@ -156,17 +156,63 @@ test('a folded fence is reported with its lines and never as a block', () => {
     `${T}typescript`, // 15: the next block is still found
     'let limit = 30;',
     T,
-    `${T}javascript let x`, // 18: options-looking, but closed by code ending in ticks
-    'foo(); ```',
   ), 'p.mdx');
   assert.deepEqual(r.errors, []);
   assert.deepEqual(r.folded, [
     { pagePath: 'p.mdx', line: 3, endLine: 3, language: 'typescript' },
     { pagePath: 'p.mdx', line: 6, endLine: 7, language: 'javascript' },
     { pagePath: 'p.mdx', line: 10, endLine: 12, language: 'javascript' },
-    { pagePath: 'p.mdx', line: 18, endLine: 19, language: 'javascript' },
   ]);
   assert.deepEqual(r.blocks.map((b) => [b.startLine, b.code, b.tabs]), [[15, 'let limit = 30;', []]]);
+});
+
+test('an options-only fence keeps body lines that end in backticks until its own closer', () => {
+  const r = extractSnippets(page(
+    `${T}js lines`, '// ```', 'console.log(1);', T, //           1-4: a comment ending in ticks is code
+    '`````md title="Example"', '````', 'example', '`````', // 5-8: a shorter run is code
+    `${T}ts title="Send"`, 'send(); ```', T, //                  9-11
+  ), 'p.mdx');
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.folded, []);
+  assert.deepEqual(r.blocks.map((b) => [b.startLine, b.endLine, b.metadata, b.code]), [
+    [1, 4, 'lines', '// ```\nconsole.log(1);'],
+    [5, 8, 'title="Example"', '````\nexample'],
+    [9, 11, 'title="Send"', 'send(); ```'],
+  ]);
+});
+
+test('comment openers and tags inside inline code are text', () => {
+  const r = extractSnippets(page(
+    'Use `{/*` for an MDX comment and `<!--` in HTML.', //        1
+    'Write ``<Tabs>`` or `` ` {/* `` as code.', //                2
+    `${T}js`, 'one;', T, //                                        3-5
+    '<Tabs>', //                                                   6
+    '<Tab title="A">', //                                          7
+    'An `</Tab>` and a `<Tab title="X">` in a sentence.', //       8
+    `${T}js`, 'two;', T, //                                        9-11
+    '</Tab>', '</Tabs>',
+  ), 'p.mdx');
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.blocks.map((b) => [b.startLine, b.code, b.tabs]), [
+    [3, 'one;', []],
+    [9, 'two;', [{ groupStartLine: 6, title: 'A' }]],
+  ]);
+});
+
+test('tab titles keep a quoted > and a constant template literal', () => {
+  const r = extractSnippets(page(
+    '<Tabs>',
+    '<Tab title="A > B">', `${T}js`, 'one;', T, '</Tab>', //            2-6
+    '<Tab title={`TypeScript`}>', `${T}ts`, 'two;', T, '</Tab>', //     7-11
+    '<Tab', '  title="C > D"', '>', `${T}js`, 'three;', T, '</Tab>', // 12-18: over several lines
+    '</Tabs>',
+  ));
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.blocks.map((b) => b.tabs), [
+    [{ groupStartLine: 1, title: 'A > B' }],
+    [{ groupStartLine: 1, title: 'TypeScript' }],
+    [{ groupStartLine: 1, title: 'C > D' }],
+  ]);
 });
 
 test('component-looking and fence-looking code does not change tab context or add blocks', () => {
@@ -274,10 +320,12 @@ test('malformed input gives located errors', () => {
   assert.deepEqual(folded.errors.map((e) => e.line), [1]);
   assert.deepEqual(folded.folded.map((f) => [f.line, f.endLine]), [[1, 2]]);
 
-  const ambiguous = extractSnippets(page(`${T}js title="Send`, 'a;', T));
-  assert.equal(ambiguous.blocks.length, 1);
-  assert.deepEqual(ambiguous.errors.map((e) => e.line), [1]);
-  assert.match(ambiguous.errors[0].message, /ambiguous fence options/);
+  for (const info of ['js title="Send', "js title='Unclosed", "js Don't title='Unclosed", 'js highlight={1,3']) {
+    const ambiguous = extractSnippets(page(`${T}${info}`, 'a;', T), 'p.mdx');
+    assert.equal(ambiguous.blocks.length, 1, info);
+    assert.deepEqual(ambiguous.errors.map((e) => e.line), [1], info);
+    assert.match(ambiguous.errors[0].message, /ambiguous fence options/, info);
+  }
 
   const tabs = extractSnippets(page('<Tab title="A">', '</Tab>', '</Tabs>', '<Tabs>', '<Tab title="B">', '{/* open'));
   assert.deepEqual(tabs.errors.map((e) => [e.line, e.message]), [

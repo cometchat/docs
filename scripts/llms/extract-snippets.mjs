@@ -9,84 +9,161 @@ export const CHECK_LANGUAGES = new Set(['js', 'javascript', 'jsx', 'ts', 'typesc
 
 const OPENING = /^(\s*)(`{3,})(.*)$/;
 const LANGUAGE = /^[A-Za-z0-9_+#.-]*/;
-const QUOTED_OR_BRACED = /"[^"]*"|'[^']*'|\{[^{}]*\}/g;
 // Code on the opening line, outside quoted titles and {…} option values: `;`, ` = ` or `=>`. A bare `(` is not
 // enough: titles such as `App.tsx (v4)` or `getTemplate()` are options.
 const CODE_SIGNAL = /;|\s=\s|=>/;
 const MARKER = /^\/\/\s*fixture\s*:/i;
 const VALID_MARKER = /^\/\/ fixture: ([A-Za-z_][A-Za-z0-9_]*)$/;
-const TAG = /<(\/?)(Tabs|Tab)(?=[\s/>]|$)([^>]*)(>?)/g;
+// The next thing that matters on a prose line: an inline code span, a comment, or a <Tabs>/<Tab> tag.
+const TOKEN = /`+|\{\/\*|<!--|<(\/?)(Tabs|Tab)(?=[\s/>]|$)/;
 const TITLE = /\btitle\s*=\s*(?:"([^"]*)"|'([^']*)'|\{\s*"([^"]*)"\s*\}|\{\s*'([^']*)'\s*\}|\{\s*`([^`]*)`\s*\})/;
 
 const leadingSpace = (line) => line.length - line.trimStart().length;
 
+/**
+ * Opening-line options outside quoted and {…} values. A quote opens a value at the start of the options or after a
+ * space or `=`; an apostrophe inside a word (`Don't`) is text. `unclosed` when a value opened and never closed.
+ */
+function optionsOutsideValues(rest) {
+  let outside = '';
+  for (let k = 0; k < rest.length; k++) {
+    const c = rest[k];
+    if (c === '"' || (c === "'" && (k === 0 || /[\s=]/.test(rest[k - 1])))) {
+      const end = rest.indexOf(c, k + 1);
+      if (end === -1) return { outside: outside + rest.slice(k + 1), unclosed: true };
+      outside += ' ';
+      k = end;
+    } else if (c === '{') {
+      const end = valueEnd(rest, k);
+      if (end === -1) return { outside: outside + rest.slice(k + 1), unclosed: true };
+      outside += ' ';
+      k = end;
+    } else if (c === '}') {
+      return { outside: outside + rest.slice(k + 1), unclosed: true };
+    } else {
+      outside += c;
+    }
+  }
+  return { outside, unclosed: false };
+}
+
+/** Index of the `}` that closes the `{` at `from`, skipping strings and template literals; -1 when none. */
+function valueEnd(text, from) {
+  let depth = 0;
+  for (let k = from; k < text.length; k++) {
+    const c = text[k];
+    if (c === '"' || c === "'" || c === '`') {
+      const end = text.indexOf(c, k + 1);
+      if (end === -1) return -1;
+      k = end;
+    } else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) return k;
+  }
+  return -1;
+}
+
 /** Opening-line metadata with code on it, or a backtick in it, means the fence is folded into inline code. */
 function classifyHeader(rest) {
   if (rest.includes('`')) return 'folded';
-  const outside = rest.replace(QUOTED_OR_BRACED, '');
+  const { outside, unclosed } = optionsOutsideValues(rest);
   if (CODE_SIGNAL.test(outside)) return 'folded';
-  if (/["{}]/.test(outside)) return 'ambiguous';
-  return 'normal';
+  return unclosed ? 'ambiguous' : 'normal';
 }
 
-/** Drop comments ({/* *\/}, <!-- -->) and inline code spans, so only real tags are left to scan. */
-function visibleText(line, state) {
-  let out = '';
-  let rest = line;
-  while (rest.length) {
+/** Index of the `>` that ends a tag's attributes, skipping quoted and {…} values; -1 when the text ends first. */
+function tagEnd(text, from) {
+  for (let k = from; k < text.length; k++) {
+    const c = text[k];
+    if (c === '"' || c === "'") {
+      const end = text.indexOf(c, k + 1);
+      if (end === -1) return -1;
+      k = end;
+    } else if (c === '{') {
+      const end = valueEnd(text, k);
+      if (end === -1) return -1;
+      k = end;
+    } else if (c === '>') return k;
+  }
+  return -1;
+}
+
+/** Apply one complete <Tabs>, </Tabs>, <Tab …> or </Tab> to the open groups. */
+function applyTag({ closing, name, line }, attrs, groups, error) {
+  if (!closing && attrs.trimEnd().endsWith('/')) return;
+  const top = groups[groups.length - 1];
+  if (name === 'Tabs' && !closing) {
+    groups.push({ groupStartLine: line, title: null, open: false });
+  } else if (name === 'Tabs') {
+    if (!top) error(line, '</Tabs> without <Tabs>');
+    else {
+      if (top.open) error(line, '</Tabs> closes a group whose <Tab> is still open');
+      groups.pop();
+    }
+  } else if (!closing) {
+    if (!top) error(line, '<Tab> outside <Tabs>');
+    else {
+      if (top.open) error(line, '<Tab> opens before the previous <Tab> closes');
+      const t = attrs.match(TITLE);
+      top.title = t ? t.slice(1).find((v) => v !== undefined).trim() : null;
+      top.open = true;
+    }
+  } else if (!top || !top.open) {
+    error(line, '</Tab> without <Tab>');
+  } else {
+    top.title = null;
+    top.open = false;
+  }
+}
+
+/**
+ * Read one prose line in source order: inline code spans and comments ({/* *\/}, <!-- -->) are skipped, and
+ * <Tabs>/<Tab> tags outside them are applied. A tag still open at the end of the line continues on the next.
+ */
+function scanLine(line, lineNo, state, groups, error) {
+  let pos = 0;
+  if (state.tag) {
+    const text = `${state.tag.text}\n${line}`;
+    const end = tagEnd(text, state.tag.attrsStart);
+    if (end === -1) {
+      state.tag.text = text;
+      return;
+    }
+    applyTag(state.tag, text.slice(state.tag.attrsStart, end), groups, error);
+    pos = end + 1 - (state.tag.text.length + 1);
+    state.tag = null;
+  }
+  while (pos < line.length) {
     if (state.comment) {
-      const end = rest.indexOf(state.comment.close);
-      if (end === -1) return out;
-      rest = rest.slice(end + state.comment.close.length);
+      const end = line.indexOf(state.comment.close, pos);
+      if (end === -1) return;
+      pos = end + state.comment.close.length;
       state.comment = null;
       continue;
     }
-    const jsx = rest.indexOf('{/*');
-    const html = rest.indexOf('<!--');
-    const starts = [jsx, html].filter((i) => i !== -1);
-    if (!starts.length) {
-      out += rest;
-      break;
-    }
-    const at = Math.min(...starts);
-    out += rest.slice(0, at);
-    state.comment = at === jsx ? { close: '*/}', line: state.line } : { close: '-->', line: state.line };
-    rest = rest.slice(at + (at === jsx ? 3 : 4));
-  }
-  return out.replace(/(`+)[^`]*?\1/g, '');
-}
-
-/** Track <Tabs>/<Tab> on visible text. A tag left open at the end of the text is returned, to continue on the next line. */
-function scanTags(text, lineNo, groups, error) {
-  for (const m of text.matchAll(TAG)) {
-    const [, closing, name, attrs, end] = m;
-    if (!end) return { text: text.slice(m.index), line: lineNo };
-    if (!closing && attrs.trimEnd().endsWith('/')) continue;
-    const top = groups[groups.length - 1];
-    if (name === 'Tabs' && !closing) {
-      groups.push({ groupStartLine: lineNo, title: null, open: false });
-    } else if (name === 'Tabs') {
-      if (!top) error(lineNo, '</Tabs> without <Tabs>');
-      else {
-        if (top.open) error(lineNo, '</Tabs> closes a group whose <Tab> is still open');
-        groups.pop();
-      }
-    } else if (!closing) {
-      if (!top) error(lineNo, '<Tab> outside <Tabs>');
-      else {
-        if (top.open) error(lineNo, '<Tab> opens before the previous <Tab> closes');
-        const t = attrs.match(TITLE);
-        top.title = t ? t.slice(1).find((v) => v !== undefined).trim() : null;
-        top.open = true;
-      }
-    } else if (!top || !top.open) {
-      error(lineNo, '</Tab> without <Tab>');
+    const m = line.slice(pos).match(TOKEN);
+    if (!m) return;
+    const at = pos + m.index;
+    const [token, closing, name] = m;
+    if (token[0] === '`') {
+      // A span closes at the next run of exactly the same length; an unmatched run is literal text.
+      const closer = new RegExp(`(?<!\`)${token}(?!\`)`, 'g');
+      closer.lastIndex = at + token.length;
+      const c = closer.exec(line);
+      pos = c ? c.index + token.length : at + token.length;
+    } else if (token === '{/*' || token === '<!--') {
+      state.comment = { close: token === '{/*' ? '*/}' : '-->', line: lineNo };
+      pos = at + token.length;
     } else {
-      top.title = null;
-      top.open = false;
+      const tag = { closing: Boolean(closing), name, line: lineNo, text: line.slice(at), attrsStart: token.length };
+      const end = tagEnd(tag.text, tag.attrsStart);
+      if (end === -1) {
+        state.tag = tag;
+        return;
+      }
+      applyTag(tag, tag.text.slice(tag.attrsStart, end), groups, error);
+      pos = at + end + 1;
     }
   }
-  return null;
 }
 
 function fixtureOf(lines, error, firstLineNo) {
@@ -120,11 +197,10 @@ export function extractSnippets(text, pagePath = '') {
   const errors = [];
   const error = (line, message) => errors.push({ pagePath, line, message });
   const groups = [];
-  const state = { comment: null, tag: null, line: 0 };
+  const state = { comment: null, tag: null };
 
   for (let i = 0; i < lines.length; i++) {
     const lineNo = i + 1;
-    state.line = lineNo;
     // A tag may span lines, but not a blank line or a fence: report it and read the line normally.
     if (state.tag && (!lines[i].trim() || OPENING.test(lines[i]))) {
       error(state.tag.line, 'tag never closes');
@@ -132,10 +208,7 @@ export function extractSnippets(text, pagePath = '') {
     }
     const open = state.comment || state.tag ? null : lines[i].match(OPENING);
     if (!open) {
-      const visible = visibleText(lines[i], state);
-      state.tag = state.tag
-        ? scanTags(`${state.tag.text}\n${visible}`, state.tag.line, groups, error)
-        : scanTags(visible, lineNo, groups, error);
+      scanLine(lines[i], lineNo, state, groups, error);
       continue;
     }
     const [, indentText, ticks, info] = open;
@@ -162,15 +235,6 @@ export function extractSnippets(text, pagePath = '') {
     while (j < lines.length && !close.test(lines[j])) j++;
     const body = lines.slice(i + 1, j);
 
-    // Opening options with no code, but the text ends on a line closed by backticks: folded, not a block.
-    if (rest && header === 'normal') {
-      const early = body.findIndex((l) => /\S\s*`{3,}\s*$/.test(l));
-      if (early !== -1) {
-        folded.push({ pagePath, line: lineNo, endLine: i + early + 2, language });
-        i += early + 1;
-        continue;
-      }
-    }
     if (j === lines.length) {
       error(lineNo, `\`\`\`${language} fence never closes`);
       break;
