@@ -96,3 +96,142 @@ node scripts/llms/extract-snippets.mjs sdk/javascript/*.mdx
 `check` counts the JS/TS blocks and `checkFolded` the folded JS/TS fences. On the 71 pages directly under
 `sdk/javascript/` at `f059edc76802439f60a8db03606f65cbafea4240` the extractor finds 706 JS/TS blocks and 17
 folded fences.
+
+# Snippet check and baseline
+
+`check-snippets.mjs` compiles every JS and TS block of the pages directly under `sdk/javascript/` (never `2.0/` or
+`3.0/`) against the published SDK typings. `snippet-baseline.jsonl` lists every block that fails today, so a check
+can refuse new failures while the list shrinks. `snippet-baseline.mjs` captures and verifies that list. Both read
+pages from a Git revision; neither switches or edits the checkout.
+
+## Install
+
+```bash
+npm ci --prefix scripts/llms
+```
+
+`package.json` pins TypeScript 5.6.3 and `@cometchat/chat-sdk-javascript` 4.3.1; `package-lock.json` locks them.
+The SDK version must equal `version` in `facts/javascript.json`, the lock and the installed package, or every
+command stops with `sdk_version_mismatch`. The extractor and generator tests need no install.
+
+## Policy
+
+`snippet-check.config.json` holds the whole policy. Changing it changes `digests.config` in the metadata, and
+`verify` then stops with `policy_mismatch` until a maintainer captures a new baseline.
+
+- **Typings.** SDK types come only from the installed package, through its `exports`. Module resolution sees only
+  `scripts/llms/node_modules`; a `node_modules` folder elsewhere on the machine is never read.
+- **Compiler.** Both languages: `target` ES2022, `module` ESNext, `moduleResolution` Bundler, `lib` ES2022, DOM and
+  DOM.Iterable, `jsx` preserve, `types` none, `noEmit`. TS blocks add `strict`. JS blocks add `allowJs` and
+  `checkJs`, with `strict` and `noImplicitAny` off.
+- **`skipLibCheck`.** On. It skips errors inside the SDK's and TypeScript's own declaration files. It never hides a
+  diagnostic in a block.
+- **One module per block.** `moduleDetection: force` makes each block its own module. A block sees only its own
+  code: no injected import, no `declare module` stub, no global catch-all. A name the block doesn't declare or
+  import fails. So does a module that isn't installed.
+- **Diagnostics.** Every syntax and semantic diagnostic of a block counts. `excludedDiagnostics` lists the codes the
+  check drops, each with a reason. It is empty: no code is excluded.
+- **Fixtures.** A block marked `// fixture: <name>` (see above) gets that fixture's declarations, a global `.d.ts`
+  script compiled with that fixture's blocks only. `fixtures` maps names to `{ "declarations": "…" }`. It is empty,
+  so every marker fails with `SNIPPET-FIXTURE-UNKNOWN`. A fixture that doesn't parse fails its blocks with
+  `SNIPPET-FIXTURE-INVALID`.
+- **Folded fences and fence errors** are failures. They are never compiled.
+
+## Identity
+
+Hashes are SHA-256, lower-case hex, of a JSON array that starts with `snippet-identity/v1`.
+
+- **Block:** page path, language (`javascript` → `js`, `typescript` → `ts`), kind (`block`, `folded` or `error`),
+  fixture name, code with LF endings, and its occurrence among identical tuples on that page. A folded fence's code is
+  its trimmed lines; a fence error's is the message and the trimmed line. No line number, tab or prose is hashed, so
+  editing text above a block keeps its identity. Two identical blocks on a page are two identities.
+- **Diagnostic:** block identity, code (`TS2304`, `SNIPPET-…`), line and character within the block, and the message
+  with machine paths replaced. The same block gaining a diagnostic gets a new key.
+
+## Baseline format
+
+One JSON record per line, sorted by `id`, LF, final newline. Two forms:
+
+```json
+{"id":"<block hash>","kind":"block","file":"sdk/javascript/<page>.mdx","line":12,"language":"ts","reason":"Existing snippet diagnostic","owner":"raj-dubey1","diagnostics":[{"key":"<diagnostic hash>","code":"TS2304","line":13}]}
+{"id":"<block hash>","diagnostics":["<diagnostic hash>"],"reason":"Existing snippet diagnostic","owner":"raj-dubey1"}
+```
+
+- **Located record.** `line` is the opening fence; each diagnostic's `line` is its page line. Lines are for reading
+  only and may move. No message text is stored. `kind` `folded` uses the reason `Existing folded fence`, `error`
+  uses `Existing fence error`; both have no diagnostics.
+- **Hash-only record.** Only hashes, a fixed reason and the owner: no page, line, code, language or text. The
+  diagnostic keys are sorted and keep repeats. At capture, a classifier decides which failures are stored this way.
+  It reads `{"items":[{"id","path","texts"}]}` on stdin and prints `{"opaque":[<id>…]}`. The maintainers keep it
+  outside this repository. Capture has no default: without a working classifier it stops with `classifier_failed`.
+
+`owner` is the code owner of `sdk/javascript/`. `snippet-baseline.meta.json` records the captured revision, SDK
+and TypeScript versions, the config, lock and baseline digests, and the counts. It has no time or machine path.
+
+## Verify
+
+```bash
+node scripts/llms/snippet-baseline.mjs verify --source-ref HEAD --base-ref origin/main
+```
+
+`verify` needs no classifier. It checks the pages at `--source-ref` and compares three sets:
+
+- the **trusted** baseline: the file at `--base-ref`. When that revision has no baseline, the file at
+  `--bootstrap-ref`, accepted only if its SHA-256 equals `--bootstrap-digest`. Neither: `trusted_base_unavailable`.
+  The trusted metadata must match the trusted baseline, the installed versions, the config and the lock;
+- the **proposed** baseline: the file at `--proposed-ref` (default `--source-ref`); none means empty;
+- the **current** failures.
+
+| Output | When |
+|---|---|
+| `added_exception <id> [<key>]` | The proposed file lists a record or diagnostic the trusted one lacks |
+| `altered_exception <id>` | A trusted record changed form, kind, file, language, reason or owner |
+| `new_failure <id>` | A failing block the proposed file doesn't list |
+| `new_diagnostic <id> <key>` | A listed block has a diagnostic the proposed file doesn't list |
+| `stale_exception <id> [<key>]` | A proposed record or diagnostic that no longer fails: delete it |
+
+Removing a record or a diagnostic passes only when it no longer fails. Hash-only and located records follow the
+same rules. A line prints hashes and a fixed reason. A location is added only from a located record in the trusted
+baseline, never from the pages, the proposed file or a message. Errors print one fixed code, such as
+`git_error`, `malformed_baseline` or `invalid_arguments`, and nothing they were given. Exit codes: 0 clean, 1
+violations, 2 error. `node scripts/llms/check-snippets.mjs [--source-ref <ref>]` prints the counts and the
+failing block hashes the same way.
+
+## Capture and reproduce
+
+```bash
+node scripts/llms/snippet-baseline.mjs capture --source-ref 72ee48fadf53a740b998156f0bac18b975661871 \
+  --classifier <classifier> --output - [--meta <file>]
+```
+
+The baseline was captured at `72ee48fadf53a740b998156f0bac18b975661871`, the commit that added the check. Run at
+the commit that added the baseline, this prints `snippet-baseline.jsonl` byte for byte (SHA-256
+`fd27b261126861e2f295ee5432e0f6a20914605c99230ef2983a2fc9674098f3`). Two runs give the same bytes. Counts go to
+stderr.
+
+At that revision: 78 pages, 751 JS/TS blocks, 16 passing, 735 failing with 2049 diagnostics, 0 folded fences, 0
+fence errors. 733 blocks don't import the SDK, and 732 of them fail. 586 failing blocks fail only because the SDK
+isn't imported (`TS2686`, and `TS2339` or `TS2551` on the SDK's global namespace). 149 have another diagnostic; 37
+have one that isn't an unknown name (`TS2304`).
+At `f059edc7` on `main` the same check finds 71 pages, 706 blocks, 703 failing and 17 folded fences.
+
+## Bootstrap
+
+The commit that first added `snippet-baseline.jsonl` is the only bootstrap base:
+
+```bash
+git log --diff-filter=A --format=%H -- scripts/llms/snippet-baseline.jsonl
+```
+
+A check of a branch whose base has no baseline passes `--bootstrap-ref` with that commit and `--bootstrap-digest`
+with the digest above, both from its own trusted configuration, never from the branch under review. The set can
+only shrink from there: no later change adds a record or a diagnostic, even while a branch's base predates it.
+
+## Tests
+
+```bash
+npm ci --prefix scripts/llms
+node --test scripts/llms/snippet-baseline.test.mjs
+```
+
+Synthetic pages only. The CLI tests build throwaway Git repositories and run both CLIs as subprocesses.
