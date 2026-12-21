@@ -10,7 +10,7 @@ export const MigratePrompt = ({ defaultProvider } = {}) => {
     { value: "ably", label: "Ably" },
     { value: "agora", label: "Agora Chat" },
     { value: "amazon-chime", label: "Amazon Chime SDK" },
-    { value: "firestore", label: "Cloud Firestore" },
+    { value: "firestore", label: "Firebase/Firestore" },
     { value: "mirrorfly", label: "MirrorFly" },
     { value: "pubnub", label: "PubNub" },
     { value: "pusher", label: "Pusher" },
