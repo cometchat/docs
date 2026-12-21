@@ -1,10 +1,8 @@
 // Migration prompt: one copyable prompt for moving an app from another chat provider to CometChat, with the
 // provider chosen from a dropdown. Same look and behaviour as HeroPrompt (hero-prompt.jsx).
-// A provider with a migration skill in @cometchat/skills points the agent at cometchat.com/skill.md, which names
-// Sendbird, Stream Chat and Twilio Conversations; every other provider points it at that provider's migration guide.
-// When a skill is released for another provider, set skill: true on it.
-// index.mdx and data-import-and-migration.mdx use it with defaultProvider="stream"; each migrating-from-*.mdx guide
-// passes its own provider. Pages wrap it in <Visibility for="humans"> and give agents the same instruction as text.
+// Every provider points the agent at cometchat.com/skill.md, like HeroPrompt. index.mdx, data-import-and-migration.mdx
+// and migrate-with-agent-skills.mdx use it with defaultProvider="stream"; each migrating-from-*.mdx guide passes its
+// own provider. Pages wrap it in <Visibility for="humans"> and give agents the same instruction as text.
 export const MigratePrompt = ({ defaultProvider } = {}) => {
   const providers = [
     { value: "ably", label: "Ably" },
@@ -14,21 +12,20 @@ export const MigratePrompt = ({ defaultProvider } = {}) => {
     { value: "mirrorfly", label: "MirrorFly" },
     { value: "pubnub", label: "PubNub" },
     { value: "pusher", label: "Pusher" },
-    { value: "sendbird", label: "Sendbird", skill: true },
+    { value: "sendbird", label: "Sendbird" },
     { value: "socketio", label: "Socket.IO" },
-    { value: "stream", label: "Stream", skill: true },
+    { value: "stream", label: "Stream" },
     { value: "supabase", label: "Supabase" },
     { value: "talkjs", label: "TalkJS" },
     { value: "tencent", label: "Tencent Cloud Chat" },
-    { value: "twilio", label: "Twilio Conversations", skill: true },
+    { value: "twilio", label: "Twilio Conversations" },
   ];
   const initial = providers.find((p) => p.value === defaultProvider) || providers[0];
   const [choice, setChoice] = useState(initial.value);
   const [status, setStatus] = useState("idle"); // idle | copied | failed
   const timer = useRef(null);
   const provider = providers.find((p) => p.value === choice);
-  const target = provider.skill ? "cometchat.com/skill.md" : `cometchat.com/docs/fundamentals/migrating-from-${provider.value}`;
-  const prompt = `Migrate my ${provider.label} app to CometChat: ${target}`;
+  const prompt = `Migrate my ${provider.label} app to CometChat: cometchat.com/skill.md`;
   // Focus ring for keyboard users only, as in HeroPrompt: Chrome treats a clicked <select> as :focus-visible, so the
   // component tracks the last input (key or pointer) and sets data-kbd="true" only when the select gets focus from
   // the keyboard. The copy button uses :focus-visible, which buttons do not get on a mouse click.
@@ -97,7 +94,7 @@ export const MigratePrompt = ({ defaultProvider } = {}) => {
           <svg className="pointer-events-none absolute right-1.5 text-gray-500 dark:text-gray-400" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
         </span>
         <span className="text-gray-500 dark:text-gray-400 whitespace-nowrap">app to CometChat:</span>
-        <span className="break-all text-gray-900 dark:text-white">{target}</span>
+        <span className="break-all text-gray-900 dark:text-white">cometchat.com/skill.md</span>
         <button
           type="button"
           onClick={copy}
