@@ -49,8 +49,10 @@ steps apply on every platform.
 A CometChat `uid` or `guid` can be up to 100 characters of letters, numbers, `_` and `-`, and is
 [lowercased automatically](/articles/properties-and-constraints). A message's `muid` follows the same rule. Supabase
 Auth user IDs are UUIDs, and Postgres writes a UUID as 36 lowercase characters of `0-9`, `a-f` and `-`, so a Supabase
-user ID is a valid CometChat `uid` as it is. The same goes for `uuid` and `bigint` room and message IDs, as in the
-example schema in [Step 3](#the-example-schema). The examples use your IDs unchanged, so the app, your server and the
+user ID is a valid CometChat `uid` as it is. The same goes for `uuid` room and message IDs, as in the example schema in
+[Step 3](#the-example-schema), and for `bigint` ones. JavaScript can't hold every `bigint` exactly (above
+9,007,199,254,740,991 it rounds), so the import reads every ID as text (`id::text`); read them as text in your app and
+server too if your IDs can get that large. The examples use your IDs unchanged, so the app, your server and the
 import all use the same ID for the same user or room.
 
 If your rooms or messages use text IDs of your own, check them. If any of them has an upper-case letter or a character
@@ -151,6 +153,8 @@ app.post('/chat-token', async (req, res) => {
   // of a user who has been deleted.
   const { data, error } = await supabase.auth.getUser(jwt);
   if (error) return res.sendStatus(401);
+  // A user Supabase Auth has banned gets no CometChat login until the ban ends.
+  if (data.user.banned_until && Date.parse(data.user.banned_until) > Date.now()) return res.sendStatus(403);
   const uid = data.user.id;
   if (!isCometChatId(uid)) return res.status(409).json({ error: 'not a valid CometChat uid' });
   // The app says which CometChat user its SDK is still logged in as: if it's this user, no token is needed. Otherwise
@@ -754,9 +758,9 @@ Import users, then groups, then members, then messages. The `importAll` helper s
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
 failed, so you can fix them and run the import again safely. Copy `importAll()` from
 [Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members), and
-`existingUids()` and `assertGroupsAreOurs()` from
-[Migrating from TalkJS](/fundamentals/migrating-from-talkjs#import-into-cometchat). The Supabase client and the
-`cometchat()` and `fitName()` helpers are on this page, in
+`existingUids()` from [Migrating from TalkJS](/fundamentals/migrating-from-talkjs#convert-messages) and
+`assertGroupsAreOurs()` from [its import step](/fundamentals/migrating-from-talkjs#import-into-cometchat). The Supabase
+client and the `cometchat()` and `fitName()` helpers are on this page, in
 [Replace the sign-in to the chat](#replace-the-sign-in-to-the-chat), and the code below defines `serverBytes()`.
 
 Run one import at a time, in its own folder, and pause changes to rooms and memberships until it finishes.
@@ -811,14 +815,22 @@ const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metada
 
 const authUsers = await listAuthUsers();
 const profiles = new Map((await readAll('profiles', 'id, display_name, avatar_url', ['id'])).map((p) => [p.id, p]));
-const rooms = await readAll('rooms', 'id, name, is_direct, created_at', ['id']);
-const roomMembers = await readAll('room_members', 'room_id, user_id, role, joined_at, last_read_at', ['room_id', 'user_id']);
+// IDs are read as text (::text), so a bigint ID keeps every digit.
+const rooms = await readAll('rooms', 'id::text, name, is_direct, created_at', ['id']);
+const roomMembers = await readAll('room_members', 'room_id::text, user_id::text, role, joined_at, last_read_at',
+  ['room_id', 'user_id']);
 const allMessages = await readAll('messages',
-  'id, room_id, user_id, content, file_bucket, file_path, file_name, file_type, reply_to, created_at, edited_at, deleted_at',
+  'id::text, room_id::text, user_id::text, content, file_bucket, file_path, file_name, file_type, reply_to::text, '
+    + 'created_at, edited_at, deleted_at',
   ['created_at', 'id'], (query) => query.lt('created_at', IMPORT_BEFORE));
 
-// Users who can sign in. A soft-deleted account, or an ID in your tables with no Supabase Auth user, is a deleted user.
+// Users with an account. A soft-deleted account, or an ID in your tables with no Supabase Auth user, is a deleted user.
 const live = new Set([...authUsers.values()].filter((u) => !u.deleted_at).map((u) => u.id));
+// Users Supabase Auth has banned keep their rooms, so they're back when the ban ends. Until then /chat-token refuses
+// them a CometChat login. They're listed when the import finishes.
+const bannedUsers = [...authUsers.values()]
+  .filter((u) => live.has(u.id) && u.banned_until && Date.parse(u.banned_until) > Date.now())
+  .map((u) => ({ user: u.id, until: u.banned_until }));
 const membersOf = new Map(rooms.map((r) => [r.id, []]));
 const membersLeftOut = []; // members whose account was deleted
 for (const member of roomMembers) {
@@ -990,6 +1002,7 @@ if (nearCutoff) console.log(`${nearCutoff} messages were within an hour of the l
 console.log(`${notImported.length} messages were left out on purpose`, notImported);
 if (tooBig.length) console.log(`${tooBig.length} messages were over CometChat's size limits and were left out`, tooBig);
 if (membersLeftOut.length) console.log(`${membersLeftOut.length} members whose account was deleted were left out`, membersLeftOut);
+if (bannedUsers.length) console.log(`${bannedUsers.length} users are banned in Supabase Auth: imported, and refused a login until the ban ends`, bannedUsers);
 if (notRemoved.length) {
   console.log(`${notRemoved.length} former members could not be removed from their groups`, notRemoved);
   throw new Error('Some former members are still in their groups: run the import again to remove them');
@@ -1007,6 +1020,8 @@ Things to know about the import:
   import, so the import sets each one's `createdAt` to a second before the earliest sign-up, room creation, join or
   message it has. A user who is already in your CometChat app keeps the `createdAt` it has, and `existingUids()` leaves
   them out of the import, so run the import before anyone logs in to the CometChat version of your app.
+- **Banned users are imported.** A user Supabase Auth has banned keeps their rooms and is listed in `bannedUsers`;
+  `/chat-token` refuses them a CometChat login until the ban ends.
 - **Data import has to be turned on for your app.** If an import request fails with `ERR_DATA_IMPORT_DISABLED`, contact
   CometChat support to turn it on.
 - **Messages older than your app's archival period are rejected.** The period is 6 months by default, and CometChat can
@@ -1122,6 +1137,8 @@ longer uses, and decide how long to keep the old tables and the files in Storage
 | Repeated `muid` on Send message | Not rejected: retry only messages without a CometChat ID |
 | Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
 
+CometChat checks the message and metadata sizes above on apps created after it began enforcing them, so an older app
+may accept more. The import keeps to them either way.
 See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit, and Supabase's
 configuration reference and its documentation on Broadcast for the current values.
 
