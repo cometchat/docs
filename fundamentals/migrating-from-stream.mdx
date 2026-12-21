@@ -775,8 +775,9 @@ That's why, by default, the import doesn't copy files stored on Stream. It leave
 `filesLeftOut`, with its channel and message ID, so you can deliver them through your own app with your own access
 checks. A left-out file gets no message of its own, so a message with no text and only left-out files isn't imported.
 User avatars and channel images stored on Stream are handled the same way: left out and listed by default, so those
-users and groups start with none. Set `COPY_STREAM_FILES` to `true` only if it's acceptable for anyone who has a
-file's URL to open it. The import then downloads each file stored on Stream and stores it somewhere you control, so
+users and groups start with none. So is a file stored on Stream inside a giphy, link-preview or custom attachment, or
+in the custom fields of a message, user or channel: its URL is taken out and listed, or replaced by your copy. Set
+`COPY_STREAM_FILES` to `true` only if it's acceptable for anyone who has a file's URL to open it. The import then downloads each file stored on Stream and stores it somewhere you control, so
 your history doesn't depend on links that expire. Choose before your first import: a message that's already imported
 isn't imported again, so turning it on later adds only the file messages that were left out.
 
@@ -828,6 +829,38 @@ async function imageOf(value, key, name, owner) {
     return undefined;
   }
   return (await keepFile(value, key, name)).url;
+}
+
+// A value inside an attachment or custom data: each URL of a file stored on Stream in it is copied to your storage, or
+// taken out and listed in filesLeftOut, as COPY_STREAM_FILES says. `path` names where it was, such as
+// attachments[0].image_url.
+async function withoutStreamFiles(value, path, owner) {
+  if (typeof value === 'string') {
+    const url = httpUrl(value);
+    if (!url || !isStreamFile(url)) return value;
+    if (!COPY_STREAM_FILES) {
+      filesLeftOut.push({ ...owner, file: path });
+      return undefined;
+    }
+    return (await keepFile(url, `${owner.id ?? owner.user ?? owner.channel}-${path}`, path.split('.').at(-1))).url;
+  }
+  if (Array.isArray(value)) {
+    const kept = [];
+    for (const [i, item] of value.entries()) {
+      const out = await withoutStreamFiles(item, `${path}[${i}]`, owner);
+      if (out !== undefined) kept.push(out);
+    }
+    return kept;
+  }
+  if (value && typeof value === 'object') {
+    const kept = {};
+    for (const [key, item] of Object.entries(value)) {
+      const out = await withoutStreamFiles(item, `${path}.${key}`, owner);
+      if (out !== undefined) kept[key] = out;
+    }
+    return kept;
+  }
+  return value;
 }
 ```
 
@@ -922,7 +955,13 @@ async function toCometChatMessages(m, c, direct, notImported) {
   };
   const attachments = m.attachments ?? [];
   const files = attachments.filter(isFile);
-  const others = attachments.filter((a) => !isFile(a));
+  // A file stored on Stream inside a giphy, link-preview or custom attachment, or in the message's custom fields, is
+  // copied or left out like any other file.
+  const others = [];
+  for (const [i, a] of attachments.entries()) {
+    if (!isFile(a)) others.push(await withoutStreamFiles(a, `attachments[${i}]`, { channel: c.cid, id: m.id }));
+  }
+  const custom = await withoutStreamFiles(m.custom ?? {}, 'custom', { channel: c.cid, id: m.id });
   // Only giphy, link-preview or custom attachments: a custom message keeps them in customData, not in the metadata.
   const customOnly = !m.text?.trim() && !files.some((a) => !leaveOut(a.asset_url || a.image_url)) && others.length > 0;
   const ids = {
@@ -932,19 +971,21 @@ async function toCometChatMessages(m, c, direct, notImported) {
   };
   // Giphy, link-preview and custom attachments are kept before the custom fields, unless they can't fit on their own.
   const attached = others.length && !customOnly ? { ...ids, streamAttachments: others } : ids;
-  const n = Object.keys(m.custom ?? {}).length; // room for the count of custom fields left out, if any
+  const n = Object.keys(custom).length; // room for the count of custom fields left out, if any
   const attachmentsFit = serverBytes({ ...attached, omittedCustomCount: n || undefined }) < METADATA_LIMIT;
-  const metadata = fitMetadata(attachmentsFit ? attached : ids, m.custom);
+  const metadata = fitMetadata(attachmentsFit ? attached : ids, custom);
   if (!attachmentsFit) notImported.push({ cid: c.cid, id: m.id, reason: 'attachments over 5,120 bytes: left out of the metadata' });
   if (metadata.streamCustomOmitted || metadata.omittedCustomCount) {
     notImported.push({ cid: c.cid, id: m.id, reason: 'metadata over 5,120 bytes: custom fields left out',
       fields: metadata.streamCustomOmitted ?? [], count: metadata.omittedCustomCount ?? metadata.streamCustomOmitted.length });
   }
+  // MUIDs: m-<message ID> for the message and f<n>-<message ID> for each of its files, so no Stream message ID, even one
+  // you chose yourself, can give the MUID of another message or file.
   const messages = [];
   if (m.text?.trim()) {
-    messages.push({ ...base, muid: toCometChatId(m.id), type: 'text', data: { text: m.text, metadata } });
+    messages.push({ ...base, muid: toCometChatId(`m-${m.id}`), type: 'text', data: { text: m.text, metadata } });
   } else if (customOnly) {
-    messages.push({ ...base, muid: toCometChatId(m.id), category: 'custom', type: 'stream',
+    messages.push({ ...base, muid: toCometChatId(`m-${m.id}`), category: 'custom', type: 'stream',
       data: { customData: { attachments: others }, metadata } });
   }
   for (const [i, a] of files.entries()) {
@@ -970,7 +1011,7 @@ async function toCometChatMessages(m, c, direct, notImported) {
     const type = mimeType === 'application/octet-stream'
       ? MEDIA_TYPES[a.type] ?? 'file'
       : ['image', 'video', 'audio'].find((t) => mimeType.startsWith(`${t}/`)) ?? 'file';
-    messages.push({ ...base, muid: toCometChatId(`${m.id}-file-${i}`), type, data: { attachments: [attachment], metadata } });
+    messages.push({ ...base, muid: toCometChatId(`f${i}-${m.id}`), type, data: { attachments: [attachment], metadata } });
   }
   const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata) < METADATA_LIMIT
     && serverBytes(data.text ?? '') < TEXT_LIMIT;
@@ -1136,7 +1177,8 @@ const userEntries = [{ uid: SYSTEM_UID, name: 'System' }];
 for (const u of users.values()) {
   const uid = toCometChatId(u.id);
   const avatar = await imageOf(u.image, `avatars/${uid}`, 'avatar', { user: uid });
-  userEntries.push({ uid, ...named(u.name || u.id, { streamUserId: u.id }, u.custom), avatar });
+  const custom = await withoutStreamFiles(u.custom ?? {}, 'custom', { user: uid });
+  userEntries.push({ uid, ...named(u.name || u.id, { streamUserId: u.id }, custom), avatar });
 }
 const existing = await existingUids();
 await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) => u.uid);
@@ -1151,7 +1193,7 @@ for (const c of groupChannels) {
   const { name, image, ...custom } = c.custom ?? {};
   groupEntries.push({
     guid,
-    ...named(name || c.id, { streamCid: c.cid }, custom),
+    ...named(name || c.id, { streamCid: c.cid }, await withoutStreamFiles(custom, 'custom', { channel: c.cid })),
     icon: await imageOf(image, `channels/${guid}`, 'image', { channel: c.cid }),
     type: PUBLIC_CHANNEL_TYPES.has(c.type) ? 'public' : 'private',
     owner: ownerOf(c),
@@ -1160,6 +1202,7 @@ for (const c of groupChannels) {
 await importAll('groups', groupEntries, (g) => g.guid);
 
 const temporaryBans = []; // CometChat bans don't expire: lift these yourself when they end
+const importedAt = Math.floor(Date.now() / 1000) - 60; // when the bans were imported, a minute early for clock differences
 for (const c of groupChannels) {
   const guid = toCometChatId(c.cid);
   const member = (uid, fields) => ({ memberId: `${guid}_member_${uid}`, guid, uid, ...fields });
@@ -1168,7 +1211,7 @@ for (const c of groupChannels) {
     const uid = toCometChatId(m.user_id);
     if (isBanned(m)) {
       entries.push(member(uid, { scope: 'participant', isBanned: true }));
-      if (m.ban_expires) temporaryBans.push({ guid, uid, endsAt: nsToMs(m.ban_expires) });
+      if (m.ban_expires) temporaryBans.push({ guid, uid, endsAt: nsToMs(m.ban_expires), importedAt });
     } else if (isJoined(m) && !inactive.has(uid)) {
       const moderator = m.channel_role === 'channel_moderator' || m.is_moderator;
       entries.push(member(uid, { scope: moderator ? 'moderator' : 'participant' }));
@@ -1281,17 +1324,33 @@ if (inactive.size) await cometchat('DELETE', '/users', { uidsToDeactivate: [...i
 Stream bans can end on their own; CometChat bans last until someone lifts them. The import saves the temporary bans in
 `temporary-bans.json`. Run this once a day (or from your scheduler) until the file is empty. It saves the file after
 each ban, and a ban it can't lift stays in the file for the next run without holding up the others. A user whose ban is
-lifted is no longer in the group and can join it again (a private group needs them added back):
+lifted is no longer in the group and can join it again (a private group needs them added back).
+Before it lifts a ban, it reads the group's action messages since the import: if anyone banned or unbanned that user
+in that group since then, the ban in place isn't the import's any more, so it's left as it is and logged.
 
 ```js
 import { readFileSync, writeFileSync } from 'node:fs';
+
+// Bans or unbans of this user in this group since the import. A ban the import made isn't one of them, so finding any
+// means someone changed the ban in CometChat: it isn't the import's to lift any more.
+async function changedSinceImport(b) {
+  const query = 'category=action&type=groupMember&affix=append&limit=100';
+  // Oldest first, every page. The next pages carry on after the last message seen and drop fromTimestamp.
+  for (let after; ;) {
+    const page = await cometchat('GET', `/groups/${encodeURIComponent(b.guid)}/messages?${query}&${after ? `id=${after}` : `fromTimestamp=${b.importedAt}`}`);
+    if (page.some((a) => a.data?.entities?.on?.entity?.uid === b.uid && ['banned', 'unbanned'].includes(a.data?.action))) return true;
+    if (page.length < 100) return false;
+    after = page.at(-1).id;
+  }
+}
 
 const DONE = new Set(['ERR_NOT_A_BANNED_USER', 'ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND']); // already lifted, or deactivated
 const bans = JSON.parse(readFileSync('temporary-bans.json', 'utf8'));
 const failed = [];
 for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
   try {
-    await cometchat('DELETE', `/groups/${b.guid}/bannedusers/${b.uid}`);
+    if (await changedSinceImport(b)) console.log(`${b.uid} in ${b.guid}: the ban was changed in CometChat after the import, so it's left as it is`);
+    else await cometchat('DELETE', `/groups/${b.guid}/bannedusers/${b.uid}`);
   } catch (err) {
     if (!DONE.has(err.code)) { failed.push(`${b.guid}/${b.uid}: ${err.message}`); continue; } // tried again next run
   }
@@ -1414,6 +1473,8 @@ Once everyone has moved, remove the Stream webhooks, the user-token endpoint and
 | User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
 | Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
 
+CometChat checks the message and metadata sizes above on apps created after it began enforcing them, so an older app
+may accept more. The import keeps to them either way.
 See [Properties and constraints](/articles/properties-and-constraints) for every CometChat limit.
 
 ## About this guide
