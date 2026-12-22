@@ -1329,7 +1329,7 @@ const reasons = await CometChat.getFlagReasons();
               <span>{m.text}</span>
             </div>
           )}
-          {blocked && <div className="cct-blocked-note">Blocked by moderation. Only you can see this message.</div>}
+          {blocked && <div className="cct-blocked-note">Blocked by moderation. It isn't delivered to the rest of the group.</div>}
           {m.moderation === "pending" && <div className="cct-meta">Waiting for moderation…</div>}
           {m.reactions.length > 0 && (
             <div className="cct-reactions">
