@@ -904,7 +904,11 @@ const reasons = await CometChat.getFlagReasons();
         /* the step below reports the error */
       }
     }
-    if (guidRef.current !== tryGuid) return; // the tour restarted (its demo user was replaced): drop this run
+    if (guidRef.current !== tryGuid) {
+      // The tour restarted (its demo user was replaced): drop this run, but still honour a tab switch.
+      if (offlinePending.current && document.hidden) goOffline();
+      return;
+    }
     setResults((r) => ({ ...r, [s.id]: { status: "running" } }));
     if (s.id === "poll" || s.id === "events" || s.id === "moderate") setThreadOf(null);
     const t0 = performance.now();
