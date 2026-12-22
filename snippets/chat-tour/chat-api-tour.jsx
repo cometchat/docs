@@ -34,6 +34,9 @@ export const ChatApiTour = () => {
   const CLEANUP_KEY = `cometchat-api-tour:cleanup:${TOUR_CONFIG.appId}`;
   // This browser's own demo user, from the session service. Kept until shortly before it expires.
   const SESSION_KEY = `cometchat-api-tour:session:${TOUR_CONFIG.appId}`;
+  // Which demo user the configured auth token signed in last time (a hash of the token, never the
+  // token), so an SDK session that is still there can be reused instead of logging in again.
+  const LOGIN_KEY = `cometchat-api-tour:login:${TOUR_CONFIG.appId}`;
   const SAVE_TTL_MS = 24 * 60 * 60 * 1000;
   const useSessions = !!TOUR_CONFIG.sessionUrl && !/^YOUR_/.test(TOUR_CONFIG.sessionUrl);
   const configured =
@@ -271,6 +274,12 @@ export const ChatApiTour = () => {
   const offlinePending = useRef(false); // the tab was hidden while a step ran: log out once it ends
   const savedUid = useRef(null); // the demo user saved progress belongs to, until the first login checks it
 
+  const tokenKey = (t) => {
+    let h = 0;
+    for (let i = 0; i < (t || "").length; i++) h = (h * 31 + t.charCodeAt(i)) | 0;
+    return String(h);
+  };
+
   const ensureLogin = () => {
     if (userRef.current) return Promise.resolve(userRef.current);
     if (loginRef.current) {
@@ -294,11 +303,24 @@ export const ChatApiTour = () => {
       await CC.init(cfg.appId, new CC.AppSettingsBuilder().setRegion(cfg.region).autoEstablishSocketConnection(false).build());
       sdk.current = CC;
       attachListeners(CC);
-      // Start from a fresh session: a session restored from an earlier visit can miss events.
-      if (await CC.getLoggedinUser()) await CC.logout();
+      // Already logged in (a session the SDK kept, for example after the tab was closed before the
+      // logout finished)? Reuse it when it is the demo user this page would sign in anyway.
+      let user = null;
+      const existing = await CC.getLoggedinUser();
+      if (existing) {
+        let expected = null;
+        if (useSessions) {
+          const saved = readJson(SESSION_KEY, null);
+          if (saved && saved.uid && saved.expiresAt - Date.now() > 10 * 60 * 1000) expected = saved.uid;
+        } else {
+          const last = readJson(LOGIN_KEY, null);
+          if (last && last.token === tokenKey(cfg.authToken)) expected = last.uid;
+        }
+        if (expected && existing.getUid() === expected) user = existing;
+        else await CC.logout(); // someone else's session: sign in as the demo user instead
+      }
       let cached = false;
-      let user;
-      try {
+      if (!user) try {
         const session = await getSession(false);
         cached = !!session.fromCache;
         user = await CC.login(session.authToken);
@@ -309,6 +331,7 @@ export const ChatApiTour = () => {
         // this browser starts over with a new demo user.
         user = await CC.login((await getSession(true)).authToken);
       }
+      if (!useSessions) writeJson(LOGIN_KEY, { token: tokenKey(cfg.authToken), uid: user.getUid() });
       if (epoch !== epochRef.current) {
         // The visitor left or switched tabs while this login ran.
         await CC.logout().catch(() => {});
