@@ -182,7 +182,11 @@ app.post('/chat-token', requireSession, async (req, res) => {
   // CometChat returns the token it made earlier for this user without a device ID, or makes one if there's none.
   if (req.query.loggedInAs === uid) return res.json({ uid });
   try {
-    await cometchat('POST', '/users', { uid, ...named(req.user.name || appUserId, { '@private': { appUserId } }) });
+    await cometchat('POST', '/users', {
+      uid,
+      ...named(req.user.name || appUserId, { '@private': { appUserId } }),
+      avatar: req.user.avatarUrl || undefined,   // the user's picture: a public URL, or nothing
+    });
   } catch (err) {
     if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
   }
@@ -198,6 +202,10 @@ The check can't use the CometChat user's `metadata`, because users can edit thei
 then return the user saved for that uid. The import in Step 3 claims every user it imports. If your CometChat app
 already has users that didn't come from your database, save their uids in the table first with an empty user ID (no
 user of yours has one), so the route refuses them.
+
+The route and the import in Step 3 only create users: a user who already exists keeps the name and avatar they were
+created with, including a user the route created before the import ran. When a user changes their name or picture in
+your app, update their CometChat user too (`PUT /users/{uid}` with `name` and `avatar`).
 
 Each part of Pusher's authorization has a counterpart:
 
@@ -798,7 +806,7 @@ async function toCometChatMessage(m, room, pair, notImported) {
 
 Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps
 under 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the
-entries that failed, so you can fix them and run the import again safely. Copy `importAll()` from
+entries that failed, so you can fix them and run the import again safely. Copy `importAll()`, with the `ALREADY_IMPORTED` set it reads, from
 [Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members), and
 `groupMembers()` from that guide's
 [Step 3](/fundamentals/migrating-from-socketio#step-3-import-the-message-history). The `cometchat()`, `serverBytes()`,
@@ -807,7 +815,7 @@ entries that failed, so you can fix them and run the import again safely. Copy `
 table. Run one importer at a time, in its own working directory.
 
 ```js
-import { renameSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 
 // CometChat rejects messages older than your app's archival period: 6 months, unless CometChat changed it for your
 // app. Set ARCHIVAL_MONTHS to match, or to null if your app keeps all history.
@@ -889,7 +897,11 @@ const TEXT_LIMIT = ADVANCED_MODERATION ? 5120 : Infinity;
 const fits = (data) => serverBytes(data) < DATA_LIMIT && serverBytes(data.metadata ?? {}) < METADATA_LIMIT
   && serverBytes(data.text ?? '') < TEXT_LIMIT;
 
-const direct = findDirectRooms();
+// With a mirror (Step 4), the rooms saved in direct-rooms-mirror.json before it went live, so the mirror and the import
+// make the same rooms one-to-one conversations. Otherwise, worked out now.
+const direct = IMPORT_BEFORE
+  ? new Map(Object.entries(JSON.parse(readFileSync('direct-rooms-mirror.json', 'utf8'))))
+  : findDirectRooms();
 const groupRooms = rooms.filter((r) => !direct.has(r.id)); // every other room becomes a group, even an empty one
 assertNoClashes(appUsers.map((u) => u.id), [SYSTEM_UID]);
 assertNoClashes(groupRooms.map((r) => r.id));
@@ -1064,12 +1076,27 @@ doesn't pick up messages that were edited or deleted, or rooms that changed betw
 conversation, after the first.
 
 If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved. Your server already
-saves every message, so the [Socket.IO guide](/fundamentals/migrating-from-socketio#step-2-mirror-new-messages-both-ways)
-applies almost as it is: your server sends each new message to CometChat, and a CometChat webhook sends each message
-from the new app back to your server, which saves it and calls `pusher.trigger()` where that guide broadcasts with
-Socket.IO, so older app versions receive it. Use this guide's `muidOf()` as the `muid` in the mirror, and set
-`IMPORT_BEFORE` to the time the mirror went live, so no message is both mirrored and imported. Pusher refuses event data
-of 10 KB or more, so a longer message from the new app can't reach older versions that way.
+saves every message, so start from the mirror in the
+[Socket.IO guide](/fundamentals/migrating-from-socketio#step-2-mirror-new-messages-both-ways): your server sends each new
+message to CometChat, and a CometChat webhook sends each message from the new app back to your server, which saves it
+and calls `pusher.trigger()` where that guide broadcasts with Socket.IO, so older app versions receive it. Change it in
+three ways:
+
+- **One-to-one rooms.** That mirror sends to groups only, and its webhook skips every other message. In a room this
+  guide turns into a one-to-one conversation, send with `receiverType: 'user'` and the other member's uid as
+  `receiver`. Have the webhook take `receiverType: 'user'` messages too, and find their room in `direct-rooms.json` by
+  the sender and receiver uids.
+- **Decide those rooms before the mirror starts.** The import writes `direct-rooms.json` only when it finishes, but the
+  mirror needs the list first. Set `IMPORT_BEFORE` to the time the mirror goes live. Once that time has passed, run the
+  import's reading part and save the rooms, without importing anything:
+  `writeFileSync('direct-rooms-mirror.json', JSON.stringify(Object.fromEntries(findDirectRooms())))`. Give the mirror
+  the same rooms with their two CometChat uids (`toCometChatId`), as in `direct-rooms.json`. With `IMPORT_BEFORE` set,
+  the import reads `direct-rooms-mirror.json` instead of working the rooms out again, because members and senders can
+  change while the mirror runs.
+- **No message twice.** Use this guide's `muidOf()` as the `muid` in the mirror. With `IMPORT_BEFORE` set to the time
+  the mirror went live, no message is both mirrored and imported.
+
+Pusher refuses event data of 10 KB or more, so a longer message from the new app can't reach older versions that way.
 For help setting it up, [contact sales](https://www.cometchat.com/contact-sales).
 
 Push notifications move too: each device registers its token with CometChat when the user logs in to the CometChat
