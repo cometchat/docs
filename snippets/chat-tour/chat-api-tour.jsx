@@ -65,7 +65,6 @@ export const ChatApiTour = () => {
   const sdk = useRef(null);
   const guidRef = useRef("tour-" + Math.random().toString(36).slice(2, 10));
   const firstMessageId = useRef(null);
-  const connectingRef = useRef(null);
   const [hydrated, setHydrated] = useState(false);
   const threadParentRef = useRef(null);
   const eventSeq = useRef(0);
@@ -264,6 +263,8 @@ export const ChatApiTour = () => {
   // disconnects and logs out. Coming back logs in again and, once step 1 has run, reconnects.
   // With a session service the login waits for step 1, so page views alone don't create users.
   const loginRef = useRef(null); // the login in flight
+  const loginEpoch = useRef(0); // the epoch that login started in
+  const logoutRef = useRef(null); // the logout in flight
   const userRef = useRef(null); // the logged-in demo user, null while logged out
   const epochRef = useRef(0); // bumped on every logout, so a login that finishes late is undone
   const wantSocket = useRef(false); // step 1 has run in this try: keep the WebSocket open while visible
@@ -271,9 +272,15 @@ export const ChatApiTour = () => {
 
   const ensureLogin = () => {
     if (userRef.current) return Promise.resolve(userRef.current);
-    if (loginRef.current) return loginRef.current;
+    if (loginRef.current) {
+      if (loginEpoch.current === epochRef.current) return loginRef.current;
+      // That login started before the visitor left and will undo itself: wait for it, then log in again.
+      return loginRef.current.catch(() => {}).then(() => ensureLogin());
+    }
     const epoch = epochRef.current;
+    loginEpoch.current = epoch;
     const attempt = (async () => {
+      if (logoutRef.current) await logoutRef.current; // never log in while a logout is in flight
       const CC = await loadSdk();
       // autoEstablishSocketConnection(false): login doesn't open the WebSocket; step 1 does.
       await CC.init(cfg.appId, new CC.AppSettingsBuilder().setRegion(cfg.region).autoEstablishSocketConnection(false).build());
@@ -305,10 +312,10 @@ export const ChatApiTour = () => {
       return user;
     })();
     loginRef.current = attempt;
-    attempt.then(
-      () => (loginRef.current = null),
-      () => (loginRef.current = null)
-    );
+    const clear = () => {
+      if (loginRef.current === attempt) loginRef.current = null;
+    };
+    attempt.then(clear, clear);
     return attempt;
   };
 
@@ -322,10 +329,15 @@ export const ChatApiTour = () => {
       return 0;
     }
     setConnection("connecting");
+    const epoch = epochRef.current;
     const t0 = performance.now();
     CC.connect();
     for (let waited = 0; CC.getConnectionStatus() !== CC.CONNECTION_STATUS.CONNECTED; waited += 100) {
-      if (waited >= 15000) throw Object.assign(new Error("The WebSocket did not connect in time."), { code: "TOUR_SOCKET_TIMEOUT" });
+      if (epoch !== epochRef.current) throw Object.assign(new Error("The tour was paused while connecting."), { code: "TOUR_PAUSED" });
+      if (waited >= 15000) {
+        setConnection("offline");
+        throw Object.assign(new Error("The WebSocket did not connect in time."), { code: "TOUR_SOCKET_TIMEOUT" });
+      }
       await new Promise((r) => setTimeout(r, 100));
     }
     setConnection("connected");
@@ -364,7 +376,13 @@ export const ChatApiTour = () => {
     } catch (e) {
       /* not connected */
     }
-    if (wasIn) CC.logout().catch(() => {});
+    if (wasIn) {
+      const out = CC.logout().catch(() => {});
+      logoutRef.current = out;
+      out.then(() => {
+        if (logoutRef.current === out) logoutRef.current = null;
+      });
+    }
   };
 
   const checkModerationLater = (id) => {
@@ -454,7 +472,7 @@ export const ChatApiTour = () => {
       title: "Connect a user",
       body: (
         <p>
-          Everything starts with the SDK. <code>CometChat.init</code> points it at your app and region, and <code>CometChat.login</code> authenticates a user. With <code>autoEstablishSocketConnection(false)</code> you decide when the WebSocket that delivers real-time events opens: <code>CometChat.connect()</code> opens it and <code>CometChat.disconnect()</code> closes it. This page signs the demo user in when it opens and connects when you run this step. It disconnects and signs out when you leave the page or switch tabs, and picks up again when you come back.
+          Everything starts with the SDK. <code>CometChat.init</code> points it at your app and region, and <code>CometChat.login</code> authenticates a user. With <code>autoEstablishSocketConnection(false)</code> you decide when the WebSocket that delivers real-time events opens: <code>CometChat.connect()</code> opens it and <code>CometChat.disconnect()</code> closes it. This page signs the demo user in {useSessions ? "when you run this step" : "when it opens"} and connects when you run this step. It disconnects and signs out when you leave the page or switch tabs, and picks up again when you come back.
         </p>
       ),
       file: "connect.js",
@@ -1058,7 +1076,13 @@ const reasons = await CometChat.getFlagReasons();
     const onVisibility = () => {
       if (document.hidden) return goOffline();
       offlinePending.current = false;
-      if (!useSessions || wantSocket.current) ensureOnline().catch(() => {});
+      if (!useSessions || wantSocket.current) {
+        ensureOnline().then(
+          // Moderation re-checks that ran while logged out failed: schedule them again.
+          () => Object.keys(statusRef.current).forEach((id) => statusRef.current[id] === "pending" && checkModerationLater(id)),
+          () => {}
+        );
+      }
     };
     const onPageHide = () => goOffline(true);
     // SDK 4.3.1: after logout() it still calls the userSessions endpoint, and that call's
@@ -1355,7 +1379,8 @@ const reasons = await CometChat.getFlagReasons();
   const statusLabel = !configured ? "Not configured" : connection === "connected" ? "Connected" : connection === "connecting" ? "Connecting" : "Offline";
 
   const summary = [
-    ["CometChat.login()", "authenticated a user and opened the WebSocket"],
+    ["CometChat.login()", "authenticated a user"],
+    ["CometChat.connect()", "opened the WebSocket for real-time events"],
     ["CometChat.createGroup()", "created a group and joined it"],
     ["CometChat.sendMessage()", "sent a message with a link preview"],
     ["CometChat.addReaction()", "reacted to it"],
