@@ -222,6 +222,7 @@ async function assertGroupsAreOurs(rooms) {
 ```
 
 Then read your users and rooms and import them. A group's owner becomes a member when the group is imported.
+`fitName` keeps names within CometChat's 100 characters, and gives a name to a user or room that has none.
 
 The examples assume `rooms/{roomId}` documents with `name`, `members` (an array of user IDs) and `createdBy`, and
 `rooms/{roomId}/messages/{messageId}` documents with `senderId`, `text` and `createdAt`. Change the field names to match
@@ -239,10 +240,15 @@ import { getFirestore } from 'firebase-admin/firestore';
 initializeApp();
 const idMap = getFirestore().collection('cometchatIds');
 
-// Saves the lowercased ID -> your ID. Refuses two of your IDs that differ only in case, and the user ID
-// app_system, which CometChat keeps for itself.
+// Owns every group, so a user whose Firebase account is deleted never owns one. Pick an ID none of your users has.
+const SYSTEM_UID = 'firebase-system';
+// Names can be up to 100 characters.
+const fitName = (name) => Array.from(name).slice(0, 100).join('');
+
+// Saves the lowercased ID -> your ID. Refuses two of your IDs that differ only in case, the user ID app_system, which
+// CometChat keeps for itself, and SYSTEM_UID.
 async function rememberId(kind, id) {
-  if (kind === 'user' && id.toLowerCase() === 'app_system') throw new Error('app_system is CometChat\'s own user ID');
+  if (kind === 'user' && ['app_system', SYSTEM_UID].includes(id.toLowerCase())) throw new Error(`${id} is kept for CometChat or this import`);
   const ref = idMap.doc(`${kind}_${id.toLowerCase()}`);
   await getFirestore().runTransaction(async (tx) => {
     const saved = await tx.get(ref);
@@ -252,33 +258,45 @@ async function rememberId(kind, id) {
 }
 const originalId = async (kind, cometchatId) => (await idMap.doc(`${kind}_${cometchatId}`).get()).get('id');
 
-const users = [];
+const users = [{ uid: SYSTEM_UID, name: 'System' }];
 let pageToken;
 do {
   const page = await getAuth().listUsers(1000, pageToken);
-  users.push(...page.users.map((u) => ({ uid: u.uid, name: u.displayName ?? u.uid })));
+  users.push(...page.users.map((u) => ({ uid: u.uid, name: fitName(u.displayName || 'User') })));
   pageToken = page.pageToken;
 } while (pageToken);
+// Users who can sign in. A room can still name a user whose account was deleted; CometChat refuses a member or a
+// message sender it doesn't know, so they're handled below and in Step 3.
+const accounts = new Set(users.map((u) => u.uid).filter((uid) => uid !== SYSTEM_UID));
 
 const rooms = (await getFirestore().collection('rooms').get()).docs;
 const groups = rooms.map((room) => ({
   guid: room.id,
-  name: room.get('name'),
+  name: fitName(room.get('name') || 'Conversation'),
   type: 'private',
-  owner: room.get('createdBy'),
+  owner: SYSTEM_UID,
   metadata: { roomId: room.id },
 }));
-const members = rooms.flatMap((room) => room.get('members')
-  .filter((uid) => uid !== room.get('createdBy'))
-  .map((uid) => ({ memberId: `${room.id}_member_${uid}`, guid: room.id, uid, scope: 'participant' })));
+const membersLeftOut = []; // members whose account was deleted
+const members = rooms.flatMap((room) => room.get('members').flatMap((uid) => {
+  if (!accounts.has(uid)) { membersLeftOut.push({ room: room.id, uid }); return []; }
+  // The room's creator, if still a member, becomes a group admin; everyone else is a participant.
+  return [{ memberId: `${room.id}_member_${uid}`, guid: room.id, uid, scope: uid === room.get('createdBy') ? 'admin' : 'participant' }];
+}));
 
-for (const u of users) await rememberId('user', u.uid);
+for (const u of users) if (u.uid !== SYSTEM_UID) await rememberId('user', u.uid);
 for (const g of groups) await rememberId('group', g.guid);
 await assertGroupsAreOurs(groups.map((g) => g.guid));
 await importAll('users', users, (u) => u.uid);
 await importAll('groups', groups, (g) => g.guid);
 await importAll('members', members, (m) => m.memberId);
+if (membersLeftOut.length) console.log(`${membersLeftOut.length} members whose account was deleted were left out`, membersLeftOut);
 ```
+
+Every group is owned by `firebase-system`, a user named "System" that the import creates, so a user whose account is
+deleted never owns a group and a creator who leaves a room doesn't keep it. A room's creator who is still a member
+becomes a group admin. Members whose Firebase account was deleted are left out and listed in `membersLeftOut`. Their
+messages still come in: Step 3 imports each one under a user named "Deleted user" with the deleted user's ID.
 
 From now on, also create users and rooms in CometChat when your backend creates them, and add or remove members when
 a room's members change. Otherwise messages in a new room can't be mirrored, because CometChat refuses a message from a
@@ -290,12 +308,17 @@ as in the import above:
 
 ```js
 await rememberId('user', user.uid);
-await cometchat('POST', '/users', { uid: user.uid, name: user.displayName ?? user.uid });
+await cometchat('POST', '/users', { uid: user.uid, name: fitName(user.displayName || 'User') });
 
 await rememberId('group', room.id);
-await cometchat('POST', '/groups', { guid: room.id, name: room.get('name'), type: 'private', owner: room.get('createdBy'), metadata: { roomId: room.id } });
-const otherMemberIds = room.get('members').filter((uid) => uid !== room.get('createdBy'));
-await cometchat('POST', `/groups/${room.id}/members`, { participants: otherMemberIds });
+await cometchat('POST', '/groups', { guid: room.id, name: fitName(room.get('name') || 'Conversation'), type: 'private', owner: SYSTEM_UID, metadata: { roomId: room.id } });
+const creator = room.get('createdBy');
+const added = {
+  admins: room.get('members').filter((uid) => uid === creator),
+  participants: room.get('members').filter((uid) => uid !== creator),
+};
+for (const scope of Object.keys(added)) if (!added[scope].length) delete added[scope]; // each list needs one ID or more
+if (Object.keys(added).length) await cometchat('POST', `/groups/${room.id}/members`, added);
 ```
 
 Start doing this before you run the import above, so a change made while the import runs isn't missed. Adding a
@@ -637,6 +660,7 @@ async function groupMembers(guid) {
 let leftOut = 0;
 let noTextInAll = 0; // messages without text (images, files): this example imports text only
 const notRemoved = []; // former members whose removal failed: the import stops with an error at the end
+const deletedAuthors = new Set(); // senders whose Firebase account was deleted, imported as "Deleted user"
 for (const room of rooms) {
   const messages = room.ref.collection('messages');
   const start = oldestAccepted();
@@ -667,6 +691,13 @@ for (const room of rooms) {
       const fromHere = docs.filter((doc) => doc.get('mirroredFrom') !== 'cometchat'); // the others are in CometChat
       const withText = fromHere.filter((doc) => typeof doc.get('text') === 'string' && doc.get('text').trim());
       noText += fromHere.length - withText.length;
+      // CometChat refuses a message from a sender it doesn't know. A sender whose account was deleted (not in
+      // `accounts` from Step 1) gets a user named "Deleted user" with their ID first, so the message keeps its sender.
+      const deleted = [...new Set(withText.map((doc) => doc.get('senderId')))]
+        .filter((uid) => !accounts.has(uid) && !deletedAuthors.has(uid));
+      for (const uid of deleted) await rememberId('user', uid);
+      await importAll('users', deleted.map((uid) => ({ uid, name: 'Deleted user' })), (u) => u.uid);
+      for (const uid of deleted) deletedAuthors.add(uid);
       await importAll('messages', withText
         .map((doc) => ({
           muid: doc.id,
@@ -686,8 +717,10 @@ for (const room of rooms) {
     // lowercase.
     await room.ref.update({ membersLocked: true });                     // your join and leave code waits while it's set
     try {
-      const current = new Set((await room.ref.get()).get('members').map((uid) => uid.toLowerCase()));
-      current.add(room.get('createdBy').toLowerCase());                  // the group's owner stays
+      const current = new Set((await room.ref.get()).get('members')
+        .filter((uid) => !deletedAuthors.has(uid))                       // a deleted account doesn't stay
+        .map((uid) => uid.toLowerCase()));
+      current.add(SYSTEM_UID);                                           // the group's owner stays
       for (const member of await groupMembers(room.id)) {
         if (current.has(member.uid)) continue;
         try {
@@ -742,6 +775,9 @@ room's `membersLocked` field.
   again at the end and stops with an error: run it again.
   Removing members needs a plan that lets you kick and ban members: on one that doesn't, each removal fails with
   `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
+- **Deleted accounts keep their messages.** A message whose sender's Firebase account was deleted comes from a user
+  named "Deleted user" with that sender's ID, created just before the message. The clean-up above then takes that user
+  out of the group again, even if the room's `members` still lists them.
 - **The import doesn't fire webhooks**, so older app versions don't receive the history again.
 - **History is ordered by `sentAt`**, so imported and mirrored messages appear in the order they were sent.
 - **Messages older than your app's archival period are rejected.** The period is 6 months unless CometChat changed it
