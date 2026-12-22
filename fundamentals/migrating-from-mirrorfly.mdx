@@ -211,7 +211,9 @@ user. The check can't use the CometChat user's `metadata`, because users can edi
 `claim()` must be atomic: insert the pair only if the uid is new (for example with `INSERT … ON CONFLICT DO NOTHING`),
 then return the MirrorFly user saved for that uid. The import in Step 3 claims every user it imports. If your CometChat
 app already has users that didn't come from MirrorFly, save their uids in the table first with an empty MirrorFly user
-ID (no MirrorFly user has one), so the route refuses them.
+ID (no MirrorFly user has one), so the route refuses them. The import also uses `replace(uid, from, to)`: change the
+saved user for that uid from `from` to `to` only if it is still `from` (for example with `UPDATE … WHERE uid = $1 AND
+user_id = $2`), then return the saved user.
 
 Each part of the MirrorFly login has a counterpart:
 
@@ -936,7 +938,7 @@ import finishes.
 
 Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
-failed, so you can fix them and run the import again safely. Copy `importAll()` from
+failed, so you can fix them and run the import again safely. Copy `importAll()`, with the `ALREADY_IMPORTED` set it reads, from
 [Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members). The
 `cometchat()`, `fitName()`, `serverBytes()`, `fitMetadata()` and `named()` helpers are on this page, in
 [Replace the user registration](#replace-the-user-registration), and the import uses the same `db.chatIds` table.
@@ -1100,8 +1102,13 @@ await assertGroupsAreOurs(expectedGroups, 'mirrorflyGroupId');
 const claims = [[SYSTEM_UID, '(system user)'],
   ...[...users.keys()].map((id) => [toCometChatId(id), id]),
   ...[...missingUsers].map((id) => [toCometChatId(id), `(deleted) ${id}`])];
+const nowListed = []; // uids an earlier run imported as deleted accounts that are in the user list now
 for (const [uid, mirrorflyUserId] of claims) {
-  const owner = await db.chatIds.claim(uid, mirrorflyUserId);
+  let owner = await db.chatIds.claim(uid, mirrorflyUserId);
+  if (owner === `(deleted) ${mirrorflyUserId}` && users.has(mirrorflyUserId)) {
+    owner = await db.chatIds.replace(uid, owner, mirrorflyUserId);
+    nowListed.push(uid);
+  }
   if (owner !== mirrorflyUserId) throw new Error(`${uid} already belongs to MirrorFly user "${owner}"`);
 }
 
@@ -1120,6 +1127,11 @@ for (const id of missingUsers) {
 }
 const existing = await existingUids();
 await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) => u.uid);
+// They already exist in CometChat as deleted accounts: give them their profile. This replaces their metadata, so
+// mirrorflyAccountMissing goes.
+for (const { uid, ...profile } of userEntries.filter((u) => nowListed.includes(u.uid))) {
+  await cometchat('PUT', `/users/${uid}`, profile);
+}
 
 const groupEntries = [];
 for (const g of groups) {
@@ -1255,7 +1267,9 @@ Things to know about the import:
 - **Deleted accounts.** A sender or member who isn't in MirrorFly's user list is treated as a deleted account. The
   import creates a CometChat user for them, named after their MirrorFly ID and marked `mirrorflyAccountMissing`, so their
   messages keep their sender. It never imports them as a member or makes them an owner: if their messages add them to a
-  group, they're removed again like former members. It claims their uid as `(deleted) <ID>`, so the token route refuses it. If one of them is an active account, export again: the user list was incomplete.
+  group, they're removed again like former members. It claims their uid as `(deleted) <ID>`, so the token route refuses it. If one of them is an active account, the user
+  list was incomplete: export again and run the import again. A user who is in the list now gets their claim, name,
+  avatar and metadata back, and is imported into their groups.
 - **Groups are owned by a system user.** MirrorFly's documentation on group management describes group admins and participants,
   not an owner, so every group is owned by `mirrorfly-system`. Group admins get the `admin` scope and everyone else the
   `participant` scope. Give the right people the `moderator` scope afterwards if you need to.
