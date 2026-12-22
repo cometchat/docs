@@ -322,7 +322,10 @@ export const ChatApiTour = () => {
         // is gone too, so start over.
         const changed = savedUid.current !== user.getUid();
         savedUid.current = null;
-        if (changed) setTimeout(() => restart(), 0);
+        if (changed) {
+          wantSocket.current = false; // don't reconnect the old try; the restart starts a new one
+          setTimeout(() => restart(), 0);
+        }
       }
       return user;
     })();
@@ -1178,6 +1181,7 @@ const reasons = await CometChat.getFlagReasons();
     const old = groupRef.current;
     clearTimeout(typingTimer.current);
     wantSocket.current = false; // the new try opens the WebSocket again at step 1
+    savedUid.current = null;
     if (CC) {
       CC.removeMessageListener(LISTENER_ID);
       CC.removeMessageListener(EVENTS_LISTENER_ID);
