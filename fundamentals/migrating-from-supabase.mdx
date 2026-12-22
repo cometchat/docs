@@ -638,10 +638,11 @@ That's why, by default, the import doesn't copy files from private buckets. It l
 you, so you can deliver them through your own app with your own access checks. A message whose only content is a file
 that is left out isn't imported. Profile pictures in a private bucket are handled the same way: left out and listed by
 default, so those users start with none. Files in a public bucket keep their public URLs, which your Supabase project
-serves.
+serves; set `COPY_PUBLIC_FILES` to `true` to copy them too, so they keep working after you shut the project down.
 
 Set `COPY_SUPABASE_FILES` to `true` only if it's acceptable for anyone who has a file's URL to open it. The import then
-downloads each file from a private bucket with the secret key, stores it somewhere you control, and imports that URL.
+downloads each file from a private bucket with the secret key, stores it somewhere you control, and imports that URL
+(`COPY_PUBLIC_FILES` does the same for files in public buckets).
 Choose before your first import: users who are already imported keep the pictures they were imported with.
 `storeFile()` stands for your own storage upload, such as S3 or Google Cloud Storage. It returns the file's permanent
 URL. The URL must not be one that anyone can work out from the file's path, because paths are made from IDs that users
@@ -660,6 +661,10 @@ import { createHmac } from 'node:crypto';
 // false: files in private buckets are left out and listed. true: they're copied to your storage, where anyone who has
 // a copied file's URL can open it.
 const COPY_SUPABASE_FILES = false;
+// false: files in public buckets keep their public URLs, which work while your Supabase project serves them. true:
+// they're copied to your storage too, so they keep working after you shut the project down. Anyone can already open
+// them, so copying them doesn't change who can.
+const COPY_PUBLIC_FILES = false;
 const filesLeftOut = []; // files that weren't imported, and why
 const CHAT_FILE_BUCKETS = new Set(['chat-files']); // the buckets your app stores chat files in
 const MIME_TYPES = new Map([['jpg', 'image/jpeg'], ['jpeg', 'image/jpeg'], ['png', 'image/png'], ['gif', 'image/gif'],
@@ -674,10 +679,11 @@ const inRoomFolder = (m) => CHAT_FILE_BUCKETS.has(m.file_bucket)
 
 // A file the import can link to: { url, mimeType, size? }, or { leftOut: true } if it's listed in filesLeftOut.
 async function keepFile(bucket, path, name, type, owner) {
-  if (await isPublicBucket(bucket)) { // anyone can already open it: keep its public URL
+  const isPublic = await isPublicBucket(bucket);
+  if (isPublic && !COPY_PUBLIC_FILES) { // anyone can already open it: keep its public URL
     return { url: supabase.storage.from(bucket).getPublicUrl(path).data.publicUrl, mimeType: type || mimeTypeOf(name) };
   }
-  if (!COPY_SUPABASE_FILES) {
+  if (!isPublic && !COPY_SUPABASE_FILES) {
     filesLeftOut.push({ ...owner, bucket, path, reason: 'private bucket' });
     return { leftOut: true };
   }
@@ -770,7 +776,7 @@ async function toCometChatMessages(m, target, notImported) {
 
 Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
-failed, so you can fix them and run the import again safely. Copy `importAll()` from
+failed, so you can fix them and run the import again safely. Copy `importAll()`, with the `ALREADY_IMPORTED` set it reads, from
 [Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members), and
 `existingUids()` from [Migrating from TalkJS](/fundamentals/migrating-from-talkjs#convert-messages) and
 `assertGroupsAreOurs()` from [its import step](/fundamentals/migrating-from-talkjs#import-into-cometchat). The Supabase
@@ -1052,7 +1058,8 @@ Things to know about the import:
 - **Files.** Files in public buckets keep their public URLs, which work while your Supabase project serves them.
   `getPublicUrl()` doesn't check that a file exists, so a file deleted from its bucket gives a link that doesn't open.
   Files in private buckets, and files outside a room's folder, are listed in `files-left-out.json` (see
-  [Files](#files)). To keep public files after you shut down your Supabase project, copy them as well.
+  [Files](#files)). To keep public files after you shut down your Supabase project, set `COPY_PUBLIC_FILES` to `true`
+  before your first import.
 - **Former members stay out.** Importing a message from someone who has left a room, or from a deleted user, adds them
   to the group, so the import removes them again afterwards with [Kick member](/rest-api/group-members/kick). A removal
   can leave a "kicked" action message in the group. With **Include Group Actions** on, as it is by default (see
@@ -1110,9 +1117,14 @@ With Supabase:
   HTTP endpoint after an insert, with the new row in the payload's `record`, and you can add HTTP headers to the call:
   add a secret that your endpoint checks. In the endpoint, send the message with
   [Send message](/rest-api/messages/send-message), on behalf of the row's `user_id`, with the row's ID as its `muid`,
-  and save the CometChat message ID in the row. Send message doesn't reject a repeated `muid`, so a message that
-  already has a CometChat ID is never sent again. Don't rely on every
-  Database Webhook call arriving: run a scheduled job that sends the rows that have no CometChat ID yet.
+  and save the CometChat message ID in the row. Send message doesn't reject a repeated `muid`, so a row must never be
+  sent twice, even when the endpoint and the job below reach it at the same time. Claim the row first with one atomic
+  update that succeeds only if it has no CometChat ID and no recent claim (for example
+  `UPDATE messages SET mirroring_at = now() WHERE id = $1 AND cometchat_id IS NULL AND (mirroring_at IS NULL OR mirroring_at < now() - interval '5 minutes') RETURNING id`),
+  send only if that returned the row, and save the CometChat ID as soon as the send succeeds. A row whose claim ran
+  out, or whose send got no answer, may have been sent: check it before sending it again, as the Socket.IO guide
+  describes. Don't rely on every Database Webhook call arriving: run a scheduled job that claims and sends the rows
+  that have no CometChat ID yet.
 - **From CometChat to your tables.** A CometChat webhook for `message_sent` (see [Webhooks](/fundamentals/webhooks))
   calls your server, which inserts the message as a row with a unique `cometchat_id` column set to the CometChat
   message ID, so a repeated delivery isn't stored twice, and a mark such as `mirrored_from = 'cometchat'`. The Database
