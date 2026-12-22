@@ -322,10 +322,7 @@ export const ChatApiTour = () => {
         // is gone too, so start over.
         const changed = savedUid.current !== user.getUid();
         savedUid.current = null;
-        if (changed) {
-          wantSocket.current = false; // don't reconnect the old try; the restart starts a new one
-          setTimeout(() => restart(), 0);
-        }
+        if (changed) restart(); // also stops ensureOnline reconnecting the old try (wantSocket = false)
       }
       return user;
     })();
@@ -899,6 +896,7 @@ const reasons = await CometChat.getFlagReasons();
     const prior = results[s.id];
     if (prior && prior.status === "done") return;
     running.current[s.id] = true;
+    const tryGuid = guidRef.current;
     if (s.id !== "connect") {
       try {
         await ensureOnline();
@@ -906,6 +904,7 @@ const reasons = await CometChat.getFlagReasons();
         /* the step below reports the error */
       }
     }
+    if (guidRef.current !== tryGuid) return; // the tour restarted (its demo user was replaced): drop this run
     setResults((r) => ({ ...r, [s.id]: { status: "running" } }));
     if (s.id === "poll" || s.id === "events" || s.id === "moderate") setThreadOf(null);
     const t0 = performance.now();
