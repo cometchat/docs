@@ -1,6 +1,6 @@
 // Migration prompt: one copyable prompt for moving an app from another chat provider to CometChat, with the
 // provider chosen from a dropdown. Same look and behaviour as HeroPrompt (hero-prompt.jsx).
-// Every provider points the agent at cometchat.com/skill.md, like HeroPrompt. index.mdx, data-import-and-migration.mdx
+// Every provider points the agent at cometchat.com/skill.md, like HeroPrompt. data-import-and-migration.mdx
 // and migrate-with-agent-skills.mdx use it with defaultProvider="stream"; each migrating-from-*.mdx guide passes its
 // own provider. Pages wrap it in <Visibility for="humans"> and give agents the same instruction as text.
 export const MigratePrompt = ({ defaultProvider } = {}) => {
