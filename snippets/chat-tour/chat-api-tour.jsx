@@ -269,6 +269,7 @@ export const ChatApiTour = () => {
   const epochRef = useRef(0); // bumped on every logout, so a login that finishes late is undone
   const wantSocket = useRef(false); // step 1 has run in this try: keep the WebSocket open while visible
   const offlinePending = useRef(false); // the tab was hidden while a step ran: log out once it ends
+  const savedUid = useRef(null); // the demo user saved progress belongs to, until the first login checks it
 
   const ensureLogin = () => {
     if (userRef.current) return Promise.resolve(userRef.current);
@@ -316,6 +317,13 @@ export const ChatApiTour = () => {
       statusRef.current.uid = user.getUid();
       userRef.current = user;
       flushGroupDeletes(CC);
+      if (savedUid.current) {
+        // A new demo user replaced the one the saved progress belongs to (it expired): its group
+        // is gone too, so start over.
+        const changed = savedUid.current !== user.getUid();
+        savedUid.current = null;
+        if (changed) setTimeout(() => restart(), 0);
+      }
       return user;
     })();
     loginRef.current = attempt;
@@ -377,7 +385,7 @@ export const ChatApiTour = () => {
     setConnection("offline");
     if (!CC) return;
     try {
-      CC.disconnect(); // also stops a connect() that is still opening
+      CC.disconnect(); // a socket that is still opening is closed by the logout below
     } catch (e) {
       /* not connected */
     }
@@ -1060,12 +1068,13 @@ const reasons = await CometChat.getFlagReasons();
     }
     setHydrated(true);
     const resume = fresh && configured && saved.results && saved.results.connect;
-    if (resume) wantSocket.current = true;
+    if (resume) {
+      wantSocket.current = true;
+      savedUid.current = (saved.me && saved.me.uid) || null;
+    }
     if (configured && (resume || !useSessions) && !document.hidden) {
       ensureOnline().then(
-        (user) => {
-          // A new demo user replaced the saved one (the old one expired): its group is gone too.
-          if (resume && saved.me && saved.me.uid && user.getUid() !== saved.me.uid) return restart();
+        () => {
           Object.keys(statusRef.current).forEach((id) => statusRef.current[id] === "pending" && checkModerationLater(id));
         },
         () => {
