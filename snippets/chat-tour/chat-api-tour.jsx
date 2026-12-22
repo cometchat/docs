@@ -483,13 +483,13 @@ const created = await CometChat.createGroup(group);`,
   "Hey! Links unfurl on their own: https://www.cometchat.com/",
   CometChat.RECEIVER_TYPE.GROUP,
 );
-message.setMetadata({ customField: "123" });
+message.setMetadata({ customField: "value" });
 
 const sent = await CometChat.sendMessage(message);`,
       exec: async () => {
         const CC = sdk.current;
         const m = new CC.TextMessage(guid, "Hey! Links unfurl on their own: https://www.cometchat.com/", CC.RECEIVER_TYPE.GROUP);
-        m.setMetadata({ customField: "123" });
+        m.setMetadata({ customField: "value" });
         const sent = await CC.sendMessage(m);
         rememberStatus(sent);
         firstMessageId.current = String(sent.getId());
