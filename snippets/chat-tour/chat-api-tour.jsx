@@ -5,20 +5,23 @@
 // inside the component.
 export const ChatApiTour = () => {
   // ─── Configuration ──────────────────────────────────────────────────────────────────────────────
-  // Fill these in with the demo app and the tour session service. Until they are set, the tour
-  // shows a "not configured yet" notice and runs nothing.
+  // Fill these in with the demo app and how visitors sign in. Until they are set, the tour shows a
+  // "not configured yet" notice and runs nothing.
   //   appId       Dashboard → your app → Credentials → App ID
   //   region      "us", "eu" or "in" (the region shown next to the App ID)
-  //   sessionUrl  the tour session endpoint (POST /tour/session on the docs MCP server). It holds
-  //               the app's REST API key, creates a separate demo user for each visitor and returns
-  //               { uid, authToken, expiresAt }. No auth token is written into this page.
+  //   authToken   an auth token for the demo user of a dedicated demo app. Visitors share this user,
+  //               and each try gets its own private group.
+  //   sessionUrl  optional, takes over from authToken when set: the tour session endpoint
+  //               (POST /tour/session on the docs MCP server). It holds the app's REST API key,
+  //               creates a separate demo user for each visitor and returns { uid, authToken, expiresAt }.
   // The demo app needs these turned on for every step to show its full result: Link Preview and
   // Polls extensions, and an AI Moderation rule that blocks profanity (step 8). Without them the
   // steps still run and their notes explain what is missing.
   const TOUR_CONFIG = {
-    appId: "267879a77f4b29cd",
-    region: "in",
-    sessionUrl: "YOUR_SESSION_URL",
+    appId: "27078320d708146d",
+    region: "us",
+    authToken: "cometchat-uid-1_17978802343cd6ec62a93cc50ed6d23e642b416d",
+    sessionUrl: "",
   };
 
   const SDK_VERSION = "4.3.1";
@@ -32,10 +35,11 @@ export const ChatApiTour = () => {
   // This browser's own demo user, from the session service. Kept until shortly before it expires.
   const SESSION_KEY = `cometchat-api-tour:session:${TOUR_CONFIG.appId}`;
   const SAVE_TTL_MS = 24 * 60 * 60 * 1000;
+  const useSessions = !!TOUR_CONFIG.sessionUrl && !/^YOUR_/.test(TOUR_CONFIG.sessionUrl);
   const configured =
     !!TOUR_CONFIG.appId && !/^YOUR_/.test(TOUR_CONFIG.appId) &&
     !!TOUR_CONFIG.region && !/^YOUR_/.test(TOUR_CONFIG.region) &&
-    !!TOUR_CONFIG.sessionUrl && !/^YOUR_/.test(TOUR_CONFIG.sessionUrl);
+    (useSessions || (!!TOUR_CONFIG.authToken && !/^YOUR_/.test(TOUR_CONFIG.authToken)));
 
   const open = true; // the tour is the page itself (API Tour tab), not an overlay
   const [pageHeight, setPageHeight] = useState(null);
@@ -232,9 +236,11 @@ export const ChatApiTour = () => {
     );
   };
 
-  // This visitor's demo user. Each browser gets its own user from the session service, so visitors
-  // never share a user, its groups or its messages. The server removes tour users after a day.
+  // This visitor's demo user. With a session service each browser gets its own user, so visitors
+  // never share a user, its groups or its messages, and the server removes tour users after a day.
+  // Without one, visitors share the demo user from authToken.
   const getSession = async (renew) => {
+    if (!useSessions) return { authToken: cfg.authToken, fromCache: false };
     const saved = readJson(SESSION_KEY, null);
     if (!renew && saved && saved.uid && saved.authToken && saved.expiresAt - Date.now() > 10 * 60 * 1000) return { ...saved, fromCache: true };
     writeJson(SESSION_KEY, null);
@@ -402,7 +408,9 @@ export const ChatApiTour = () => {
 const { authToken } = await fetch("/api/chat-token").then((r) => r.json());
 
 const user = await CometChat.login(authToken);`,
-      note: "This tour gives you your own demo user, created for this browser by a small backend that holds the REST API key. Nobody else sees your groups or messages, and the demo user is deleted after a day.",
+      note: useSessions
+        ? "This tour gives you your own demo user, created for this browser by a small backend that holds the REST API key. Nobody else sees your groups or messages, and the demo user is deleted after a day."
+        : "This tour signs in a demo user on a dedicated demo app. In your app, your backend creates auth tokens with the REST API key, so the key never reaches the client.",
       exec: async () => {
         const user = await connectSdk();
         return { uid: user.getUid(), name: user.getName(), role: user.getRole && user.getRole(), status: "online" };
