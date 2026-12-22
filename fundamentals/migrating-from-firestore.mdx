@@ -691,10 +691,20 @@ for (const room of rooms) {
       const fromHere = docs.filter((doc) => doc.get('mirroredFrom') !== 'cometchat'); // the others are in CometChat
       const withText = fromHere.filter((doc) => typeof doc.get('text') === 'string' && doc.get('text').trim());
       noText += fromHere.length - withText.length;
-      // CometChat refuses a message from a sender it doesn't know. A sender whose account was deleted (not in
-      // `accounts` from Step 1) gets a user named "Deleted user" with their ID first, so the message keeps its sender.
-      const deleted = [...new Set(withText.map((doc) => doc.get('senderId')))]
+      // CometChat refuses a message from a sender it doesn't know. A sender who isn't in `accounts` from Step 1 may
+      // have signed up since, so Firebase Authentication is asked about each one: someone it finds gets their user now
+      // (already there if your sign-up code made it). Only a sender it doesn't find has a deleted account, and gets a
+      // user named "Deleted user" with their ID first, so the message keeps its sender.
+      const unknown = [...new Set(withText.map((doc) => doc.get('senderId')))]
         .filter((uid) => !accounts.has(uid) && !deletedAuthors.has(uid));
+      const signedUpSince = [];
+      for (let i = 0; i < unknown.length; i += 100) {                    // getUsers takes up to 100 IDs a call
+        signedUpSince.push(...(await getAuth().getUsers(unknown.slice(i, i + 100).map((uid) => ({ uid })))).users);
+      }
+      for (const u of signedUpSince) await rememberId('user', u.uid);
+      await importAll('users', signedUpSince.map((u) => ({ uid: u.uid, name: fitName(u.displayName || 'User') })), (u) => u.uid);
+      for (const u of signedUpSince) accounts.add(u.uid);
+      const deleted = unknown.filter((uid) => !accounts.has(uid));
       for (const uid of deleted) await rememberId('user', uid);
       await importAll('users', deleted.map((uid) => ({ uid, name: 'Deleted user' })), (u) => u.uid);
       for (const uid of deleted) deletedAuthors.add(uid);
@@ -777,7 +787,9 @@ room's `membersLocked` field.
   `ERR_PLAN_RESTRICTION`, so check your plan before you import groups that people have left.
 - **Deleted accounts keep their messages.** A message whose sender's Firebase account was deleted comes from a user
   named "Deleted user" with that sender's ID, created just before the message. The clean-up above then takes that user
-  out of the group again, even if the room's `members` still lists them.
+  out of the group again, even if the room's `members` still lists them. A sender is treated as deleted only if
+  Firebase Authentication doesn't find them when the import reaches their message, so someone who signed up after
+  Step 1 read the users keeps their name and stays in their rooms.
 - **The import doesn't fire webhooks**, so older app versions don't receive the history again.
 - **History is ordered by `sentAt`**, so imported and mirrored messages appear in the order they were sent.
 - **Messages older than your app's archival period are rejected.** The period is 6 months unless CometChat changed it
