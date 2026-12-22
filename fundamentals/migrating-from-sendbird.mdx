@@ -491,7 +491,8 @@ out from the key, because users can see the IDs the keys are made from: name the
 made with a secret only your server has, so the name can't be guessed but stays the same when the import runs again.
 Store each file under a fixed key, and when that key is already there, return its URL without uploading again (with a
 conditional write, for example), so running the import again doesn't add another copy. A file message can also link to a
-file stored elsewhere: that link is imported as it is.
+file stored elsewhere: that link is imported as it is, if it's a well-formed `http` or `https` URL. Any other link is
+left out and listed in `filesLeftOut` with the reason.
 
 ```js
 // false: files stored on Sendbird are left out and listed. true: they're copied to your storage, where anyone who
@@ -503,9 +504,19 @@ const filesLeftOut = []; // files stored on Sendbird that weren't copied
 // user's key for a protected file, not a server download, so the import sends your API token in the Api-Token header,
 // to those servers only and only over HTTPS. Check in your rehearsal that a protected file downloads.
 const isSendbirdFile = (url) => {
-  const { protocol, hostname } = new URL(url);
-  return protocol === 'https:' && /^file-[a-z0-9-]+\.sendbird\.com$/.test(hostname);
+  const parsed = webUrl(url);
+  return parsed?.protocol === 'https:' && /^file-[a-z0-9-]+\.sendbird\.com$/.test(parsed.hostname);
 };
+
+// The URL if it's a well-formed http or https URL; otherwise null, and the file or image is left out.
+function webUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 // Copies a file stored on Sendbird to your storage. The API token goes to Sendbird's file address only: if that address
 // redirects, the request to the new address carries no token.
@@ -521,9 +532,7 @@ async function keepFile(url, key, name) {
 // A profile picture or cover image: one stored on Sendbird is handled like a file in a message (left out and listed,
 // or copied). A link to anywhere else is kept as it is, if it's an http or https URL.
 async function imageOf(url, key, owner) {
-  let parsed;
-  try { parsed = new URL(url); } catch { return undefined; }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+  if (!webUrl(url)) return undefined;
   if (!isSendbirdFile(url)) return url;
   if (!COPY_SENDBIRD_FILES) {
     filesLeftOut.push({ ...owner, file: 'image' });
@@ -682,6 +691,10 @@ async function toCometChatMessage(m, channel, direct) {
     const attachments = [];
     for (const [i, f] of files.entries()) {
       const name = f.name || 'file';
+      if (!webUrl(f.url)) {
+        filesLeftOut.push({ channel: channel.channel_url, id: String(m.message_id), file: name, reason: 'not an http or https URL' });
+        continue;
+      }
       if (isSendbirdFile(f.url) && !COPY_SENDBIRD_FILES) {
         filesLeftOut.push({ channel: channel.channel_url, id: String(m.message_id), file: name });
         continue;
@@ -1039,7 +1052,15 @@ const trimmedUsers = userEntries.filter((u) => u.metadata?.sendbirdMetadataOmitt
 if (trimmedUsers.length) {
   console.log(`${trimmedUsers.length} users had metadata fields left out (see metadata.sendbirdMetadataOmitted)`, trimmedUsers);
 }
-writeFileSync('temporary-bans.json', JSON.stringify(temporaryBans, null, 2));
+// A later run keeps the bans the file still holds, and the time each was first imported: the lifting job looks for
+// changes made in CometChat since then.
+const banKey = (b) => `${b.guid} ${b.uid}`;
+const savedBans = new Map((existsSync('temporary-bans.json') ? JSON.parse(readFileSync('temporary-bans.json', 'utf8')) : [])
+  .map((b) => [banKey(b), b]));
+for (const b of temporaryBans) {
+  savedBans.set(banKey(b), { ...b, importedAt: Math.min(b.importedAt, savedBans.get(banKey(b))?.importedAt ?? b.importedAt) });
+}
+writeFileSync('temporary-bans.json', JSON.stringify([...savedBans.values()], null, 2));
 if (notRemoved.length) {
   console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
   throw new Error('Some former members are still in their groups: run the import again to remove them');
@@ -1059,7 +1080,10 @@ Run this once a day (or from your scheduler). It lifts each ban that has ended a
 ban that can't be lifted is tried again next time and doesn't hold up the others. A user whose ban is lifted is no
 longer in the group and can join it again (a private group needs them added back).
 Before it lifts a ban, it reads the group's action messages since the import: if anyone banned or unbanned that user
-in that group since then, the ban in place isn't the import's any more, so it's left as it is and logged.
+in that group since then, the ban in place isn't the import's any more, so it's left as it is and logged. A ban or
+unban sent with `skipActionMessages` leaves no action message, so the job can't see it. Running the import again keeps
+the bans already in `temporary-bans.json` and when they were first imported, but it imports every Sendbird ban that
+hasn't ended again, so it can restore a ban someone lifted in CometChat after the first run.
 
 ```js
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -1083,8 +1107,8 @@ for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
     if (await changedSinceImport(b)) console.log(`${b.uid} in ${b.guid}: the ban was changed in CometChat after the import, so it's left as it is`);
     else await cometchat('DELETE', `/groups/${b.guid}/bannedusers/${b.uid}`);
   } catch (err) {
-    // Already lifted (the user may have joined again since), or deactivated: nothing left to do.
-    if (!['ERR_NOT_A_BANNED_USER', 'ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND'].includes(err.code)) {
+    // Already lifted (the user may have joined again since), deactivated, or the group was deleted: nothing left to do.
+    if (!['ERR_NOT_A_BANNED_USER', 'ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND', 'ERR_GUID_NOT_FOUND'].includes(err.code)) {
       console.error(`Couldn't lift the ban on ${b.uid} in ${b.guid}; trying again next time.`, err.message);
       continue;
     }

@@ -1216,6 +1216,7 @@ for (const c of groupChannels) {
 await importAll('groups', groupEntries, (g) => g.guid);
 
 const temporaryBans = []; // CometChat bans don't expire: lift these yourself when they end
+const permanentBans = new Set(); // `${guid} ${uid}` of bans with no end
 const importedAt = Math.floor(Date.now() / 1000) - 60; // when the bans were imported, a minute early for clock differences
 for (const c of groupChannels) {
   const guid = toCometChatId(c.cid);
@@ -1226,6 +1227,7 @@ for (const c of groupChannels) {
     if (isBanned(m)) {
       entries.push(member(uid, { scope: 'participant', isBanned: true }));
       if (m.ban_expires) temporaryBans.push({ guid, uid, endsAt: nsToMs(m.ban_expires), importedAt });
+      else permanentBans.add(`${guid} ${uid}`);
     } else if (isJoined(m) && !inactive.has(uid)) {
       const moderator = m.channel_role === 'channel_moderator' || m.is_moderator;
       entries.push(member(uid, { scope: moderator ? 'moderator' : 'participant' }));
@@ -1324,7 +1326,16 @@ if (filesLeftOut.length) {
 const trimmed = [...userEntries, ...groupEntries].filter((e) => e.metadata?.streamCustomOmitted || e.metadata?.omittedCustomCount)
   .map((e) => e.uid ?? e.guid);
 console.log(`${trimmed.length} users and groups had custom fields left out (see metadata.streamCustomOmitted)`, trimmed);
-writeFileSync('temporary-bans.json', JSON.stringify(temporaryBans, null, 2));
+// A later run keeps the bans the file still holds, and the time each was first imported: the lifting job looks for
+// changes made in CometChat since then.
+const banKey = (b) => `${b.guid} ${b.uid}`;
+const savedBans = new Map((existsSync('temporary-bans.json') ? JSON.parse(readFileSync('temporary-bans.json', 'utf8')) : [])
+  .map((b) => [banKey(b), b]));
+for (const b of temporaryBans) {
+  savedBans.set(banKey(b), { ...b, importedAt: Math.min(b.importedAt, savedBans.get(banKey(b))?.importedAt ?? b.importedAt) });
+}
+for (const key of permanentBans) savedBans.delete(key); // the ban has no end on Stream now: never lift it
+writeFileSync('temporary-bans.json', JSON.stringify([...savedBans.values()], null, 2));
 if (notRemoved.length) {
   console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
   throw new Error('Some former members are still in their groups: run the import again to remove them');
@@ -1340,7 +1351,10 @@ Stream bans can end on their own; CometChat bans last until someone lifts them. 
 each ban, and a ban it can't lift stays in the file for the next run without holding up the others. A user whose ban is
 lifted is no longer in the group and can join it again (a private group needs them added back).
 Before it lifts a ban, it reads the group's action messages since the import: if anyone banned or unbanned that user
-in that group since then, the ban in place isn't the import's any more, so it's left as it is and logged.
+in that group since then, the ban in place isn't the import's any more, so it's left as it is and logged. A ban or
+unban sent with `skipActionMessages` leaves no action message, so the job can't see it. Running the import again keeps
+the bans already in `temporary-bans.json` and when they were first imported, but it imports every Stream ban that
+hasn't ended again, so it can restore a ban someone lifted in CometChat after the first run.
 
 ```js
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -1358,7 +1372,8 @@ async function changedSinceImport(b) {
   }
 }
 
-const DONE = new Set(['ERR_NOT_A_BANNED_USER', 'ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND']); // already lifted, or deactivated
+// Already lifted, deactivated, or the group was deleted
+const DONE = new Set(['ERR_NOT_A_BANNED_USER', 'ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND', 'ERR_GUID_NOT_FOUND']);
 const bans = JSON.parse(readFileSync('temporary-bans.json', 'utf8'));
 const failed = [];
 for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
