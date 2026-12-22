@@ -274,8 +274,15 @@ export const ChatApiTour = () => {
     if (userRef.current) return Promise.resolve(userRef.current);
     if (loginRef.current) {
       if (loginEpoch.current === epochRef.current) return loginRef.current;
-      // That login started before the visitor left and will undo itself: wait for it, then log in again.
-      return loginRef.current.catch(() => {}).then(() => ensureLogin());
+      // That login started before the visitor left and will undo itself: wait for it, then log in
+      // again, unless the visitor has left again in the meantime.
+      const want = epochRef.current;
+      return loginRef.current
+        .catch(() => {})
+        .then(() => {
+          if (want !== epochRef.current) throw Object.assign(new Error("The tour was paused while signing in."), { code: "TOUR_PAUSED" });
+          return ensureLogin();
+        });
     }
     const epoch = epochRef.current;
     loginEpoch.current = epoch;
@@ -369,10 +376,8 @@ export const ChatApiTour = () => {
     clearTimeout(typingTimer.current);
     setConnection("offline");
     if (!CC) return;
-    // Only close a WebSocket that exists: disconnect() with none open, right before logout(),
-    // makes the SDK throw an uncaught error.
     try {
-      if (CC.getConnectionStatus() !== CC.CONNECTION_STATUS.DISCONNECTED) CC.disconnect();
+      CC.disconnect(); // also stops a connect() that is still opening
     } catch (e) {
       /* not connected */
     }
