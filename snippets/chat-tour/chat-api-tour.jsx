@@ -38,6 +38,7 @@ export const ChatApiTour = () => {
   // token), so an SDK session that is still there can be reused instead of logging in again.
   const LOGIN_KEY = `cometchat-api-tour:login:${TOUR_CONFIG.appId}`;
   const SAVE_TTL_MS = 24 * 60 * 60 * 1000;
+  const HIDDEN_GRACE_MS = 45 * 1000; // how long a hidden tab stays signed in
   const useSessions = !!TOUR_CONFIG.sessionUrl && !/^YOUR_/.test(TOUR_CONFIG.sessionUrl);
   const configured =
     !!TOUR_CONFIG.appId && !/^YOUR_/.test(TOUR_CONFIG.appId) &&
@@ -517,7 +518,7 @@ export const ChatApiTour = () => {
       title: "Connect a user",
       body: (
         <p>
-          Everything starts with the SDK. <code>CometChat.init</code> points it at your app and region, and <code>CometChat.login</code> authenticates a user. With <code>autoEstablishSocketConnection(false)</code> you decide when the WebSocket that delivers real-time events opens: <code>CometChat.connect()</code> opens it and <code>CometChat.disconnect()</code> closes it. This page signs the demo user in {useSessions ? "when you run this step" : "when it opens"} and connects when you run this step. It disconnects and signs out when you leave the page or switch tabs, and picks up again when you come back.
+          Everything starts with the SDK. <code>CometChat.init</code> points it at your app and region, and <code>CometChat.login</code> authenticates a user. With <code>autoEstablishSocketConnection(false)</code> you decide when the WebSocket that delivers real-time events opens: <code>CometChat.connect()</code> opens it and <code>CometChat.disconnect()</code> closes it. This page signs the demo user in {useSessions ? "when you run this step" : "when it opens"} and connects when you run this step. It disconnects and signs out when you leave the page or spend a while on another tab, and picks up again when you come back.
         </p>
       ),
       file: "connect.js",
@@ -562,7 +563,7 @@ CometChat.connect();`,
       title: "Create a group",
       body: (
         <>
-          <p>Groups hold messages and members. Give each one a GUID, a name and a type: public groups are open to anyone, password groups need the password, and private groups are invite-only. The tour uses a private group, so only you can see it.</p>
+          <p>Groups hold messages and members. Give each one a GUID, a name and a type: public groups are open to anyone, password groups need the password, and private groups are invite-only. {useSessions ? "The tour uses a private group, so only you can see it." : "The tour uses a private group, but everyone trying the tour signs in as the same demo user, so don't type anything private."}</p>
           <p>The description is shown by the UI Kits, and anything in <code>metadata</code>, like <code>topic</code> here, is stored with the group as custom data.</p>
         </>
       ),
@@ -851,7 +852,7 @@ await CometChat.sendMessage(
       file: "moderate.js",
       run: "Moderate",
       code: () =>
-        `// This app has a rule that blocks profanity.
+        `// With an AI Moderation rule that blocks profanity, this message is blocked.
 const sent = await CometChat.sendMessage(
   new CometChat.TextMessage(
     "${guid}",
@@ -1125,8 +1126,15 @@ const reasons = await CometChat.getFlagReasons();
   // Leaving the tab disconnects and logs out; coming back logs in again and reconnects.
   useEffect(() => {
     if (!configured) return;
+    // A short look at another tab (the doc links open in one) shouldn't sign the visitor out and in
+    // again, so a hidden tab goes offline only after a grace period.
+    let hideTimer = null;
     const onVisibility = () => {
-      if (document.hidden) return goOffline();
+      clearTimeout(hideTimer);
+      if (document.hidden) {
+        hideTimer = setTimeout(() => document.hidden && goOffline(), HIDDEN_GRACE_MS);
+        return;
+      }
       offlinePending.current = false;
       if (!useSessions || wantSocket.current) {
         ensureOnline().then(
@@ -1147,6 +1155,7 @@ const reasons = await CometChat.getFlagReasons();
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("unhandledrejection", onRejection);
     return () => {
+      clearTimeout(hideTimer);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", onPageHide);
       // The logout on leaving the page settles after this cleanup.
@@ -1310,9 +1319,9 @@ const reasons = await CometChat.getFlagReasons();
             </div>
           ) : (
             <div className={blocked ? "cct-bubble cct-blocked" : "cct-bubble"}>
-              {m.linkPreview && !blocked && (
-                <a className="cct-lp" href={m.linkPreview.url} target="_blank" rel="noreferrer">
-                  {m.linkPreview.image && <img src={m.linkPreview.image} alt="" />}
+              {m.linkPreview && !blocked && webUrl(m.linkPreview.url) && (
+                <a className="cct-lp" href={webUrl(m.linkPreview.url)} target="_blank" rel="noreferrer">
+                  {webUrl(m.linkPreview.image) && <img src={webUrl(m.linkPreview.image)} alt="" />}
                   <span className="cct-lp-title">{m.linkPreview.title}</span>
                   {m.linkPreview.description && <span className="cct-lp-desc">{m.linkPreview.description}</span>}
                 </a>
@@ -1340,6 +1349,9 @@ const reasons = await CometChat.getFlagReasons();
       </div>
     );
   };
+
+  // Link previews come from message metadata: only render plain web links.
+  const webUrl = (u) => (typeof u === "string" && /^https?:\/\//i.test(u) ? u : null);
 
   const Preview = () => {
     let body;
@@ -1431,16 +1443,34 @@ const reasons = await CometChat.getFlagReasons();
 
   const statusLabel = !configured ? "Not configured" : connection === "connected" ? "Connected" : connection === "connecting" ? "Connecting" : "Offline";
 
+  // The summary says only what this run actually showed (Link Preview and AI Moderation depend on
+  // the app's settings).
+  const messageRes = results.message && results.message.response;
+  const sentWithPreview = !!(messageRes && messageRes.linkPreview);
+  const moderateRes = results.moderate && results.moderate.response;
+  const moderatedId = moderateRes && moderateRes.sent && String(moderateRes.sent.id);
+  const moderated =
+    (moderatedId && statusRef.current[moderatedId]) ||
+    (moderateRes && moderateRes.onMessageModerated && moderateRes.onMessageModerated.moderationStatus) ||
+    (moderateRes && moderateRes.sent && moderateRes.sent.moderationStatus) ||
+    null;
   const summary = [
     ["CometChat.login()", "authenticated a user"],
     ["CometChat.connect()", "opened the WebSocket for real-time events"],
     ["CometChat.createGroup()", "created a group and joined it"],
-    ["CometChat.sendMessage()", "sent a message with a link preview"],
+    ["CometChat.sendMessage()", sentWithPreview ? "sent a message with a link preview" : "sent a message with custom metadata"],
     ["CometChat.addReaction()", "reacted to it"],
     ["setParentMessageId()", "replied in a thread"],
     ["callExtension(\"polls\")", "ran a poll"],
     ["CometChat.addMessageListener()", "listened to real-time events"],
-    ["getModerationStatus()", "watched AI Moderation block a message"],
+    [
+      "getModerationStatus()",
+      moderated === "disapproved"
+        ? "watched AI Moderation block a message"
+        : moderated === "approved"
+          ? "saw AI Moderation approve a message"
+          : "checked a message's moderation status and the flag reasons",
+    ],
   ];
   const platforms = [
     ["React", "/ui-kit/react/overview"],
