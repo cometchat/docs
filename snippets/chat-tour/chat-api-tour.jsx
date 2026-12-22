@@ -56,6 +56,8 @@ export const ChatApiTour = () => {
   const [reaction, setReaction] = useState(REACTIONS[0]);
   const [events, setEvents] = useState([]);
   const [listening, setListening] = useState(false);
+  const listeningRef = useRef(false);
+  listeningRef.current = listening;
   const [mobileTab, setMobileTab] = useState("code");
   const [copied, setCopied] = useState("");
   const [draft, setDraft] = useState("");
@@ -257,16 +259,25 @@ export const ChatApiTour = () => {
     return session;
   };
 
-  // Initialize the SDK and log the demo user in. Shared by step 1 and by resuming after a refresh.
-  const connectSdk = () => {
-    if (connectingRef.current) return connectingRef.current;
+  // Connection lifecycle. The page logs the demo user in when it opens (no WebSocket yet), step 1
+  // opens the WebSocket with CometChat.connect(), and leaving the page or switching to another tab
+  // disconnects and logs out. Coming back logs in again and, once step 1 has run, reconnects.
+  // With a session service the login waits for step 1, so page views alone don't create users.
+  const loginRef = useRef(null); // the login in flight
+  const userRef = useRef(null); // the logged-in demo user, null while logged out
+  const epochRef = useRef(0); // bumped on every logout, so a login that finishes late is undone
+  const wantSocket = useRef(false); // step 1 has run in this try: keep the WebSocket open while visible
+  const offlinePending = useRef(false); // the tab was hidden while a step ran: log out once it ends
+
+  const ensureLogin = () => {
+    if (userRef.current) return Promise.resolve(userRef.current);
+    if (loginRef.current) return loginRef.current;
+    const epoch = epochRef.current;
     const attempt = (async () => {
-      setConnection("connecting");
       const CC = await loadSdk();
-      await CC.init(
-        cfg.appId,
-        new CC.AppSettingsBuilder().setRegion(cfg.region).subscribePresenceForAllUsers().autoEstablishSocketConnection(true).build()
-      );
+      // autoEstablishSocketConnection(false): login doesn't open the WebSocket; step 1 does.
+      await CC.init(cfg.appId, new CC.AppSettingsBuilder().setRegion(cfg.region).autoEstablishSocketConnection(false).build());
+      sdk.current = CC;
       attachListeners(CC);
       // Start from a fresh session: a session restored from an earlier visit can miss events.
       if (await CC.getLoggedinUser()) await CC.logout();
@@ -283,22 +294,77 @@ export const ChatApiTour = () => {
         // this browser starts over with a new demo user.
         user = await CC.login((await getSession(true)).authToken);
       }
-      sdk.current = CC;
+      if (epoch !== epochRef.current) {
+        // The visitor left or switched tabs while this login ran.
+        await CC.logout().catch(() => {});
+        throw Object.assign(new Error("The tour was paused while signing in."), { code: "TOUR_PAUSED" });
+      }
       statusRef.current.uid = user.getUid();
-      setMe({ uid: user.getUid(), name: user.getName(), avatar: user.getAvatar && user.getAvatar() });
-      setConnection("connected");
+      userRef.current = user;
       flushGroupDeletes(CC);
       return user;
     })();
-    connectingRef.current = attempt;
+    loginRef.current = attempt;
     attempt.then(
-      () => (connectingRef.current = null),
-      () => {
-        connectingRef.current = null;
-        setConnection("offline");
-      }
+      () => (loginRef.current = null),
+      () => (loginRef.current = null)
     );
     return attempt;
+  };
+
+  // Open the WebSocket and wait until it is connected. Resolves with the time it took.
+  const connectSocket = async () => {
+    await ensureLogin();
+    const CC = sdk.current;
+    attachListeners(CC);
+    if (CC.getConnectionStatus() === CC.CONNECTION_STATUS.CONNECTED) {
+      setConnection("connected");
+      return 0;
+    }
+    setConnection("connecting");
+    const t0 = performance.now();
+    CC.connect();
+    for (let waited = 0; CC.getConnectionStatus() !== CC.CONNECTION_STATUS.CONNECTED; waited += 100) {
+      if (waited >= 15000) throw Object.assign(new Error("The WebSocket did not connect in time."), { code: "TOUR_SOCKET_TIMEOUT" });
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    setConnection("connected");
+    return Math.round(performance.now() - t0);
+  };
+
+  // Log in, plus the WebSocket once step 1 has run. Every step and preview action goes through this,
+  // so a visitor who comes back to the tab carries on where they were.
+  const ensureOnline = async () => {
+    const user = await ensureLogin();
+    if (wantSocket.current) {
+      await connectSocket();
+      if (listeningRef.current) addTourListener(sdk.current);
+    }
+    return user;
+  };
+
+  // Disconnect and log out: the visitor left the page or switched to another tab.
+  const goOffline = (force) => {
+    if (!force && Object.values(running.current).some(Boolean)) {
+      offlinePending.current = true; // finish the running step first
+      return;
+    }
+    offlinePending.current = false;
+    epochRef.current += 1;
+    const CC = sdk.current;
+    const wasIn = !!userRef.current;
+    userRef.current = null;
+    clearTimeout(typingTimer.current);
+    setConnection("offline");
+    if (!CC) return;
+    // Only close a WebSocket that exists: disconnect() with none open, right before logout(),
+    // makes the SDK throw an uncaught error.
+    try {
+      if (CC.getConnectionStatus() !== CC.CONNECTION_STATUS.DISCONNECTED) CC.disconnect();
+    } catch (e) {
+      /* not connected */
+    }
+    if (wasIn) CC.logout().catch(() => {});
   };
 
   const checkModerationLater = (id) => {
@@ -388,7 +454,7 @@ export const ChatApiTour = () => {
       title: "Connect a user",
       body: (
         <p>
-          Everything starts with the SDK. <code>CometChat.init</code> points it at your app and region, and <code>CometChat.login</code> authenticates a user and opens the WebSocket that delivers every event from here on. The preview on the right renders what this same connection receives.
+          Everything starts with the SDK. <code>CometChat.init</code> points it at your app and region, and <code>CometChat.login</code> authenticates a user. With <code>autoEstablishSocketConnection(false)</code> you decide when the WebSocket that delivers real-time events opens: <code>CometChat.connect()</code> opens it and <code>CometChat.disconnect()</code> closes it. This page signs the demo user in when it opens and connects when you run this step. It disconnects and signs out when you leave the page or switch tabs, and picks up again when you come back.
         </p>
       ),
       file: "connect.js",
@@ -398,22 +464,31 @@ export const ChatApiTour = () => {
   "${cfg.appId}",
   new CometChat.AppSettingsBuilder()
     .setRegion("${cfg.region}")
-    .subscribePresenceForAllUsers()
-    .autoEstablishSocketConnection(true)
+    .autoEstablishSocketConnection(false) // you open the WebSocket yourself
     .build(),
 );
 
 // Your backend creates the user's auth token with your REST API key
 // (POST /v3/users/{uid}/auth_tokens), so the key never reaches the client.
 const { authToken } = await fetch("/api/chat-token").then((r) => r.json());
+const user = await CometChat.login(authToken);
 
-const user = await CometChat.login(authToken);`,
+// Open the WebSocket. Call CometChat.disconnect() when the user leaves.
+CometChat.connect();`,
       note: useSessions
         ? "This tour gives you your own demo user, created for this browser by a small backend that holds the REST API key. Nobody else sees your groups or messages, and the demo user is deleted after a day."
         : "This tour signs in a demo user on a dedicated demo app. In your app, your backend creates auth tokens with the REST API key, so the key never reaches the client.",
       exec: async () => {
-        const user = await connectSdk();
-        return { uid: user.getUid(), name: user.getName(), role: user.getRole && user.getRole(), status: "online" };
+        const user = await ensureLogin();
+        wantSocket.current = true;
+        const ms = await connectSocket();
+        setMe({ uid: user.getUid(), name: user.getName(), avatar: user.getAvatar && user.getAvatar() });
+        return {
+          response: { uid: user.getUid(), name: user.getName(), role: user.getRole && user.getRole(), connection: sdk.current.getConnectionStatus() },
+          note: null,
+          ms,
+          msTitle: "Time to open the WebSocket connection.",
+        };
       },
       onError: () => setConnection("offline"),
     },
@@ -790,9 +865,9 @@ const reasons = await CometChat.getFlagReasons();
     const prior = results[s.id];
     if (prior && prior.status === "done") return;
     running.current[s.id] = true;
-    if (s.id !== "connect" && !sdk.current) {
+    if (s.id !== "connect") {
       try {
-        await connectSdk();
+        await ensureOnline();
       } catch (e) {
         /* the step below reports the error */
       }
@@ -805,33 +880,36 @@ const reasons = await CometChat.getFlagReasons();
       const total = Math.round(performance.now() - t0);
       const wrapped = out && Object.prototype.hasOwnProperty.call(out, "response") ? out : { response: out, note: null };
       await new Promise((r) => setTimeout(r, 50)); // let the last request's timing entry arrive
-      const net = networkMs(t0);
-      setResults((r) => ({ ...r, [s.id]: { status: "done", ms: net == null ? total : net, net: net != null, total, response: wrapped.response, note: wrapped.note } }));
+      const net = typeof wrapped.ms === "number" ? null : networkMs(t0);
+      const ms = typeof wrapped.ms === "number" ? wrapped.ms : net == null ? total : net;
+      setResults((r) => ({ ...r, [s.id]: { status: "done", ms, net: net != null, msTitle: wrapped.msTitle, total, response: wrapped.response, note: wrapped.note } }));
     } catch (e) {
       if (s.onError) s.onError(e);
       const error = e && (e.code || e.message) ? { code: e.code, message: e.message || String(e) } : { message: String(e) };
       setResults((r) => ({ ...r, [s.id]: { status: "error", ms: Math.round(performance.now() - t0), error } }));
     } finally {
       running.current[s.id] = false;
+      if (offlinePending.current && document.hidden) goOffline();
     }
   };
 
   const vote = async (poll, key) => {
-    const CC = sdk.current;
-    if (!CC || !poll) return;
+    if (!sdk.current || !poll) return;
     try {
-      await CC.callExtension("polls", "POST", "v2/vote", { vote: key, id: poll.id });
+      await ensureOnline();
+      await sdk.current.callExtension("polls", "POST", "v2/vote", { vote: key, id: poll.id });
     } catch (e) {
       logEvent("vote failed", (e && (e.code || e.message)) || String(e));
     }
   };
 
   const sendFromComposer = async () => {
-    const CC = sdk.current;
     const text = draft.trim();
-    if (!CC || !group || !text) return;
+    if (!sdk.current || !group || !text) return;
     setDraft("");
     try {
+      await ensureOnline();
+      const CC = sdk.current;
       CC.endTyping(new CC.TypingIndicator(guid, CC.RECEIVER_TYPE.GROUP));
       const m = new CC.TextMessage(guid, text, CC.RECEIVER_TYPE.GROUP);
       if (threadOf) m.setParentMessageId(threadOf);
@@ -848,7 +926,7 @@ const reasons = await CometChat.getFlagReasons();
   const onDraft = (v) => {
     setDraft(v);
     const CC = sdk.current;
-    if (!CC || !group) return;
+    if (!CC || !group || !userRef.current) return;
     try {
       CC.startTyping(new CC.TypingIndicator(guid, CC.RECEIVER_TYPE.GROUP));
       clearTimeout(typingTimer.current);
@@ -958,20 +1036,46 @@ const reasons = await CometChat.getFlagReasons();
       setListening(!!saved.listening);
     }
     setHydrated(true);
-    if (fresh && configured && saved.results && saved.results.connect) {
-      connectSdk().then(
+    const resume = fresh && configured && saved.results && saved.results.connect;
+    if (resume) wantSocket.current = true;
+    if (configured && (resume || !useSessions) && !document.hidden) {
+      ensureOnline().then(
         (user) => {
           // A new demo user replaced the saved one (the old one expired): its group is gone too.
-          if (saved.me && saved.me.uid && user.getUid() !== saved.me.uid) return restart();
-          const CC = sdk.current;
-          if (saved.listening) addTourListener(CC);
+          if (resume && saved.me && saved.me.uid && user.getUid() !== saved.me.uid) return restart();
           Object.keys(statusRef.current).forEach((id) => statusRef.current[id] === "pending" && checkModerationLater(id));
         },
         () => {
-          /* offline: the next step run retries the connection */
+          /* offline: the next step run retries */
         }
       );
     }
+  }, []);
+
+  // Leaving the tab disconnects and logs out; coming back logs in again and reconnects.
+  useEffect(() => {
+    if (!configured) return;
+    const onVisibility = () => {
+      if (document.hidden) return goOffline();
+      offlinePending.current = false;
+      if (!useSessions || wantSocket.current) ensureOnline().catch(() => {});
+    };
+    const onPageHide = () => goOffline(true);
+    // SDK 4.3.1: after logout() it still calls the userSessions endpoint, and that call's
+    // rejection (USER_NOT_LOGED_IN) is never handled. Silence exactly that one.
+    const onRejection = (e) => {
+      const err = e && e.reason && (e.reason.error || e.reason);
+      if (err && err.code === "USER_NOT_LOGED_IN" && /userSessions/.test(err.message || "")) e.preventDefault();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("unhandledrejection", onRejection);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      // The logout on leaving the page settles after this cleanup.
+      setTimeout(() => window.removeEventListener("unhandledrejection", onRejection), 10000);
+    };
   }, []);
 
   // Save progress whenever it changes.
@@ -1008,6 +1112,8 @@ const reasons = await CometChat.getFlagReasons();
 
   useEffect(() => {
     return () => {
+      // Leaving the tour page (another docs page): disconnect and log out.
+      goOffline(true);
       const CC = sdk.current;
       if (CC) {
         CC.removeMessageListener(LISTENER_ID);
@@ -1033,10 +1139,16 @@ const reasons = await CometChat.getFlagReasons();
     const CC = sdk.current;
     const old = groupRef.current;
     clearTimeout(typingTimer.current);
+    wantSocket.current = false; // the new try opens the WebSocket again at step 1
     if (CC) {
       CC.removeMessageListener(LISTENER_ID);
       CC.removeMessageListener(EVENTS_LISTENER_ID);
       CC.removeConnectionListener && CC.removeConnectionListener(LISTENER_ID);
+      try {
+        if (CC.getConnectionStatus() !== CC.CONNECTION_STATUS.DISCONNECTED) CC.disconnect();
+      } catch (e) {
+        /* not connected */
+      }
       if (old) {
         Promise.resolve()
           .then(() => CC.deleteGroup(old))
@@ -1629,7 +1741,7 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
                       <>
                         <div className="cct-resp-h">
                           <span>Response</span>
-                          <span title={res.net ? `Network time of the API request. The whole step took ${res.total} ms.` : undefined}>{res.ms} ms</span>
+                          <span title={res.msTitle || (res.net ? `Network time of the API request. The whole step took ${res.total} ms.` : undefined)}>{res.ms} ms</span>
                         </div>
                         <pre className="cct-pre" style={{ paddingTop: 4 }}>
                           <code>{highlight(JSON.stringify(res.response, null, 2))}</code>
