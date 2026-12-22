@@ -316,8 +316,17 @@ export const ChatApiTour = () => {
           const last = readJson(LOGIN_KEY, null);
           if (last && last.token === tokenKey(cfg.authToken)) expected = last.uid;
         }
-        if (expected && existing.getUid() === expected) user = existing;
-        else await CC.logout(); // someone else's session: sign in as the demo user instead
+        if (expected && existing.getUid() === expected) {
+          // The SDK only checks local storage: make one signed-in call to be sure the session still works.
+          try {
+            await CC.getUser(existing.getUid());
+            user = existing;
+          } catch (e) {
+            await CC.logout().catch(() => {}); // revoked token or removed user: log in again below
+          }
+        } else {
+          await CC.logout(); // someone else's session: sign in as the demo user instead
+        }
       }
       let cached = false;
       if (!user) try {
