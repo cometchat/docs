@@ -291,22 +291,26 @@ they were given. Exit codes: 0 clean, 1 violations, 2 error. `node scripts/llms/
 ## Capture and reproduce
 
 ```bash
-node scripts/llms/snippet-baseline.mjs capture --source-ref 5000052358ffba819d425727f193eb52f7efcd1e \
+node scripts/llms/snippet-baseline.mjs capture --source-ref 56c63e69557b18ac5e93a1f77e366072e4c31374 \
   --classifier <classifier> --output - [--meta <file>]
 ```
 
-The committed baseline was captured at `5000052358ffba819d425727f193eb52f7efcd1e` under policy version 1, before
-the listener, link and index checks, the framework types and the `loggedIn` fixture existed (SHA-256
-`e752117e2acc85bf015546725de4f3670a8cf656fada4c2c176e74511d740ac9`). Its metadata uses schema
-`snippet-baseline-meta/v1`, so under this policy `verify` stops with `policy_mismatch` until the baseline is
-captured once under policy version 2. That capture replaces it; from then on the set can only shrink.
+The committed baseline was captured at `56c63e69557b18ac5e93a1f77e366072e4c31374` under policy version 2, with
+the listener, link and index checks, the framework types and the `loggedIn` fixture (SHA-256
+`24b3f59041296ad039029eda6e15dd26f4e8edc84d0fb461cb375f82fc6ae8a5`, metadata schema `snippet-baseline-meta/v2`).
+It replaces the earlier capture taken at `5000052358ffba819d425727f193eb52f7efcd1e` under policy version 1 (SHA-256
+`e752117e2acc85bf015546725de4f3670a8cf656fada4c2c176e74511d740ac9`), which stays in the history but is no longer a
+valid bootstrap. From this capture on, the set can only shrink.
 
-At that revision: 78 pages, 751 JS/TS blocks, 16 passing, 735 failing with 1974 diagnostics, 0 folded fences and
-0 fence errors.
+At that revision: 78 pages, 745 JS/TS blocks, 25 passing, 720 failing with 1938 diagnostics (1934 compiler, 4
+listener), 0 folded fences, 0 fence errors, 0 link failures and 0 index failures. 11 of the 720 records are
+hash-only.
 
 ## Bootstrap
 
-Use the exact bootstrap revision recorded with the baseline digest in the maintainer handoff. Select both from
+The bootstrap revision is the commit that added the capture above, and the digest is its SHA-256
+`24b3f59041296ad039029eda6e15dd26f4e8edc84d0fb461cb375f82fc6ae8a5`; the earlier artifact is rejected. Use the exact
+bootstrap revision recorded with the baseline digest in the maintainer handoff. Select both from
 trusted configuration, never from the branch under review. A check of a branch whose base has no baseline passes
 that revision as `--bootstrap-ref` and the digest as `--bootstrap-digest`. Without a trusted base or that exact
 bootstrap artifact, verification fails. Once initialized, the set can only shrink: no later change adds a record
