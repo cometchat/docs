@@ -29,9 +29,9 @@ const H = (c) => c.repeat(64);
 
 // ------------------------------------------------------------------------------------------------- checker policy
 
-test('the policy file has no excluded diagnostics and no fixtures', () => {
+test('the policy file has no excluded diagnostics and only the loggedIn fixture', () => {
   assert.deepEqual(config.excludedDiagnostics, []);
-  assert.deepEqual(config.fixtures, {});
+  assert.deepEqual(Object.keys(config.fixtures), ['loggedIn']);
   assert.equal(config.compilerOptions.typescript.strict, true);
   assert.equal(config.compilerOptions.javascript.checkJs, true);
 });
@@ -105,7 +105,7 @@ test('a fixture marker needs a defined fixture, and a fixture reaches only its o
     `${T}ts`, '// fixture: unknownOne', 'console.log(1);', T,
   );
   const blocks = blocksOf(text);
-  const none = checkBlocks(blocks, { config });
+  const none = checkBlocks(blocks, { config, fixtures: {} });
   assert.deepEqual(codesOf(none[0]), ['SNIPPET-FIXTURE-UNKNOWN', 'TS2304']);
   const fixtures = { loggedIn: { declarations: `declare const currentUser: import("${SDK}").User;\n` } };
   const r = checkBlocks(blocks, { config, fixtures });
@@ -293,8 +293,8 @@ test('the renderer prints hashes, plus a location only from a trusted ordinary r
 // ------------------------------------------------------------------------------------------------- CLIs
 
 const SENSITIVE = ['SENSITIVE', 'hidden-area', 'SECRET'];
-const LINE = /^(new_failure|new_diagnostic|stale_exception|added_exception|altered_exception|failure) [0-9a-f]{64}( [0-9a-f]{64})?( sdk\/javascript\/public-page\.mdx:\d+)?$/;
-const SUMMARY = /^(snippet-baseline|check-snippets): (ok, \d+ failures match the baseline|\d+ violations|captured [a-z0-9 ,]+|[a-z]+ \d+(, [a-z]+ \d+)*|error [a-z_]+)$/;
+const LINE = /^(new_failure|new_diagnostic|stale_exception|added_exception|altered_exception|failure) [0-9a-f]{64}( [0-9a-f]{64})?( sdk\/javascript\/(public-page\.mdx|llms\.txt):\d+)?$/;
+const SUMMARY = /^(snippet-baseline|check-snippets): (ok, \d+ failures match the baseline|\d+ violations|captured [a-z0-9 ,]+|[a-z]+ \d+(, [a-z]+ \d+)*|index not applicable|error [a-z_]+)$/;
 
 function assertSafe(run) {
   for (const text of [run.stdout, run.stderr]) {
@@ -329,6 +329,7 @@ function makeRepo() {
   write('sdk/javascript/public-page.mdx', page('# Public', `${T}ts`, 'console.log(SENSITIVE_PUBLIC_NAME);', T, `${T}ts`, 'const fine = 1;', T, ''));
   write('sdk/javascript/hidden-area.mdx', page('# Hidden', `${T}ts`, 'SECRET_ONE; SECRET_TWO;', T, ''));
   write('sdk/javascript/3.0/old.mdx', page(`${T}ts`, 'oldVersionOnly;', T, ''));
+  write('docs.json', `${JSON.stringify({ navigation: {}, redirects: [] })}\n`);
   const classifier = path.join(tools, 'classify');
   fs.writeFileSync(classifier, `#!${process.execPath}\nlet s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const {items}=JSON.parse(s);` +
     `process.stdout.write(JSON.stringify({opaque:items.filter(i=>i.path.includes('hidden-area')||i.texts.some(t=>t.includes('SECRET'))).map(i=>i.id)}));});\n`);
@@ -376,7 +377,9 @@ test('CLI: capture is deterministic, covers only immediate pages and classifies 
   assert.equal(meta.sourceCommit, b);
   assert.equal(meta.sdk.version, '4.3.1');
   assert.equal(meta.digests.baseline, sha256(one.jsonl));
-  assert.deepEqual(meta.counts, { pages: 2, blocks: 3, passing: 1, failing: 2, diagnostics: 3, folded: 0, errors: 0, records: 2 });
+  assert.deepEqual(meta.counts, {
+    records: 2, block: 2, folded: 0, error: 0, link: 0, index: 0, hashOnly: 1, diagnostics: 3, compiler: 3, listener: 0, fixture: 0,
+  });
 });
 
 test('CLI: capture fails closed without a working classifier, and quotes nothing', () => {
@@ -500,7 +503,7 @@ for (const form of ['ordinary', 'opaque']) {
     const args = ['verify', '--repo', t.repo, '--base-ref', c];
     const rejected = run(BASELINE_CLI, [...args, '--source-ref', stale]);
     assert.deepEqual([rejected.status, rejected.stdout, rejected.stderr], [2, '', 'snippet-baseline: error proposed_metadata_mismatch\n']);
-    for (const field of ['counts', 'sdk', 'typescript', 'corpus', 'identity', 'sourceCommit', 'digests']) {
+    for (const field of ['counts', 'sdk', 'versions', 'corpus', 'identity', 'sourceCommit', 'digests']) {
       const bad = JSON.parse(reduced.meta);
       if (field === 'counts') bad.counts.diagnostics += 1;
       else if (field === 'digests') bad.digests.config = H('0');
@@ -646,5 +649,407 @@ test('CLI: check-snippets prints counts and failing block hashes only', () => {
   assert.equal(r.status, 1);
   assertSafe(r);
   assert.equal(r.stdout.trim().split('\n').length, 2);
-  assert.equal(r.stderr, 'check-snippets: pages 2, blocks 3, passing 1, failing 2, diagnostics 3, folded 0, errors 0\n');
+  assert.equal(r.stderr, 'check-snippets: index not applicable\n'
+    + 'check-snippets: pages 2, blocks 3, passing 1, failing 2, diagnostics 3, folded 0, errors 0, links 0, index 0\n');
+});
+
+// ------------------------------------------------------------------------------------------------- policy v2
+
+const LOGGED_IN = [
+  'declare const CometChat: typeof import("@cometchat/chat-sdk-javascript").CometChat;',
+  'declare const currentUser: import("@cometchat/chat-sdk-javascript").User;',
+  '',
+].join('\n');
+const codes = (language, code, fixture = null) => checkBlocks([{ language, code, fixture }], { config })[0].diagnostics.map((d) => d.code);
+
+test('the loggedIn fixture is exactly the SDK CometChat class and a User', () => {
+  assert.deepEqual(config.fixtures, { loggedIn: { declarations: LOGGED_IN } });
+});
+
+test('loggedIn: marked examples pass; unmarked, unknown and misused markers fail; blocks stay separate', () => {
+  const examples = [
+    '// fixture: loggedIn\nconst uid = currentUser.getUid();\nCometChat.getLoggedinUser().then((u) => console.log(uid.length, u?.getName()));',
+    '// fixture: loggedIn\nCometChat.addConnectionListener("watcher", new CometChat.ConnectionListener({\n  onConnected: () => console.log(currentUser.getName()),\n}));',
+  ];
+  for (const language of ['ts', 'js']) {
+    for (const code of examples) {
+      assert.deepEqual(codes(language, code, 'loggedIn'), [], code);
+      assert.ok(codes(language, code.replace('// fixture: loggedIn\n', ''), null).includes('TS2304'), 'unmarked');
+      assert.deepEqual(codes(language, code.replace('loggedIn', 'loggedOut'), 'loggedOut').slice(0, 1), ['SNIPPET-FIXTURE-UNKNOWN']);
+    }
+    assert.match(codes(language, '// fixture: loggedIn\ncurrentUser.getUidNope();', 'loggedIn').join(), /^TS(2339|2551)$/);
+    assert.deepEqual(codes(language, '// fixture: loggedIn\nconsole.log(undeclaredHere);', 'loggedIn'), ['TS2304']);
+    assert.deepEqual(codes(language, '// fixture: loggedIn\nconsole.log(currentGroup);', 'loggedIn'), ['TS2304']);
+  }
+  const r = checkBlocks([
+    { language: 'ts', code: '// fixture: loggedIn\nconst sharedName = currentUser;\nconsole.log(sharedName);', fixture: 'loggedIn' },
+    { language: 'ts', code: '// fixture: loggedIn\nconsole.log(sharedName);', fixture: 'loggedIn' },
+  ], { config });
+  assert.deepEqual(r.map((x) => x.diagnostics.map((d) => d.code)), [[], ['TS2304']]);
+});
+
+test('compiler policy: strict TS, JS syntax plus checkJs, JSX in jsx and tsx', () => {
+  const implicitAny = 'export function f(x) { return x; }';
+  assert.deepEqual(codes('ts', implicitAny), ['TS7006']);
+  assert.deepEqual(codes('js', implicitAny), []);
+  assert.ok(codes('js', 'const n: number = 1;').length > 0, 'TS syntax in a JS block fails');
+  assert.deepEqual(codes('js', 'const n = 1;\nn.toFixed(1);\nn.notAMethod();'), ['TS2339']);
+  // JSX parses in both; its element types exist only where the block imports React.
+  assert.deepEqual(codes('jsx', 'export const v = <div className="x">hi</div>;'), []);
+  assert.deepEqual(codes('tsx', 'import React from "react";\nexport const v = <div className="x">hi</div>;'), []);
+  assert.deepEqual(codes('tsx', 'export const v = <div className="x">hi</div>;'), ['TS7026', 'TS7026']);
+  assert.deepEqual(codes('tsx', 'import React from "react";\nexport const v = <div classNameX="x">hi</div>;'), ['TS2322']);
+});
+
+test('compiler policy: React types come from the pinned package and only through the block import', () => {
+  assert.deepEqual(codes('tsx', 'import React from "react";\nexport const v = React.createElement("div", null, "x");'), []);
+  assert.deepEqual(codes('ts', 'import React from "react";\nReact.createElementNope("div");'), ['TS2551']);
+  assert.ok(codes('ts', 'React.createElement("div");').length > 0, 'no React without an import');
+  assert.deepEqual(codes('ts', 'import { x } from "not-installed-anywhere";\nconsole.log(x);'), ['TS2307']);
+  assert.deepEqual(codes('ts', 'import { CometChatCalls } from "@cometchat/calls-sdk-javascript";\nconsole.log(CometChatCalls);'), ['TS2307']);
+});
+
+test('compiler policy: Node declarations are present; the SDK Electron subpaths resolve', () => {
+  assert.deepEqual(codes('ts', 'const t: ReturnType<typeof setTimeout> = setTimeout(() => {}, 1);\nclearTimeout(t);'), []);
+  assert.deepEqual(codes('ts', `import { installCometChatBridge } from "${SDK}/electron/preload";\ninstallCometChatBridge();`), []);
+  assert.deepEqual(codes('ts', `import { registerOfflineIpc } from "${SDK}/electron/main";\nregisterOfflineIpc();`), []);
+  assert.deepEqual(codes('ts', `import { notExported } from "${SDK}/electron/preload";\nnotExported();`), ['TS2305']);
+  assert.deepEqual(codes('ts', `import { x } from "${SDK}/electron/nowhere";\nconsole.log(x);`), ['TS2307']);
+});
+
+test('no module stub, ambient shim or excluded diagnostic anywhere in the tooling', () => {
+  for (const file of fs.readdirSync(HERE).filter((f) => /\.(m?[jt]s|json|d\.ts)$/.test(f) && !f.endsWith('.test.mjs') && f !== 'package-lock.json')) {
+    const text = fs.readFileSync(path.join(HERE, file), 'utf8');
+    assert.doesNotMatch(text, /declare\s+module\s+["']/, file);
+    assert.doesNotMatch(text, /declare\s+global\b/, file);
+  }
+  assert.deepEqual(config.excludedDiagnostics, []);
+  assert.deepEqual(config.typePackages, ['@types/node', '@types/react']);
+  assert.deepEqual(config.compilerOptions.common.types, ['node']);
+  assert.deepEqual(Object.values(config.checks), [true, true, true]);
+});
+
+test('the parse cache parses a declaration file once for two blocks and changes no result', async () => {
+  const { resetParseCache, parseCounts } = await import('./check-snippets.mjs');
+  const blocks = [
+    { language: 'ts', code: `import { CometChat } from "${SDK}";\nCometChat.getLoggedinUser();`, fixture: null },
+    { language: 'ts', code: `import { CometChat } from "${SDK}";\nCometChat.getLoggedinUserNope();`, fixture: null },
+  ];
+  resetParseCache();
+  const cached = checkBlocks(blocks, { config });
+  const sdkFile = [...parseCounts.keys()].find((f) => f.endsWith(`${SDK}/CometChat.d.ts`));
+  assert.equal(parseCounts.get(sdkFile), 1);
+  const uncached = checkBlocks(blocks, { config, parseCache: false });
+  assert.equal(parseCounts.get(sdkFile), 3);
+  assert.deepEqual(uncached.map((r) => r.diagnostics), cached.map((r) => r.diagnostics));
+  const pages = [{ path: 'sdk/javascript/a.mdx', text: page(FAILING, PASSING, `${T}js`, 'CometChat.getLoggedinUser();', T) }];
+  const ids = (parseCache) => identifyFailures(checkPages(pages, { config, parseCache })).map((f) => [f.id, f.diagnostics.map((d) => d.key)]);
+  assert.deepEqual(ids(false), ids(true));
+});
+
+// ------------------------------------------------------------------------------------------------- pins
+
+/** A copy of the tooling (CLIs, policy, manifest, lock, facts) whose node_modules links to the real packages. */
+function toolingCopy() {
+  // The real path: a CLI only runs when its own URL matches the path it was started with.
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'snippet-tooling-'));
+  const dir = path.join(root, 'scripts', 'llms');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const f of fs.readdirSync(HERE)) {
+    if (f === 'node_modules') continue;
+    fs.cpSync(path.join(HERE, f), path.join(dir, f), { recursive: true });
+  }
+  const modules = path.join(dir, 'node_modules');
+  for (const entry of fs.readdirSync(path.join(HERE, 'node_modules'))) {
+    if (entry.startsWith('.')) continue;
+    const from = path.join(HERE, 'node_modules', entry);
+    if (entry.startsWith('@')) {
+      fs.mkdirSync(path.join(modules, entry), { recursive: true });
+      for (const pkg of fs.readdirSync(from)) fs.symlinkSync(path.join(from, pkg), path.join(modules, entry, pkg));
+    } else {
+      fs.mkdirSync(modules, { recursive: true });
+      fs.symlinkSync(from, path.join(modules, entry));
+    }
+  }
+  // Replace one installed package by a copy whose package.json says `version`.
+  const install = (name, version) => {
+    const target = path.join(modules, ...name.split('/'));
+    const real = fs.realpathSync(target);
+    fs.unlinkSync(target);
+    fs.mkdirSync(target);
+    for (const f of fs.readdirSync(real)) if (f !== 'package.json') fs.symlinkSync(path.join(real, f), path.join(target, f));
+    fs.writeFileSync(path.join(target, 'package.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(real, 'package.json'), 'utf8')), version }));
+  };
+  const editJson = (file, edit) => {
+    const p = path.join(dir, file);
+    const value = JSON.parse(fs.readFileSync(p, 'utf8'));
+    edit(value);
+    fs.writeFileSync(p, `${JSON.stringify(value, null, 2)}\n`);
+  };
+  return { dir, install, editJson, cli: (name) => path.join(dir, name) };
+}
+
+test('pins: the copied tooling passes as installed', async () => {
+  const { checkPins } = await import('./snippet-baseline.mjs');
+  const t = toolingCopy();
+  assert.deepEqual(checkPins(config, t.dir).versions, {
+    '@cometchat/chat-sdk-javascript': '4.3.1', '@types/node': '22.10.2', '@types/react': '18.3.12', typescript: '5.6.3',
+  });
+});
+
+test('pins: a manifest, lock or installed mismatch, a range or a non-registry source stops every command', async () => {
+  const { checkPins } = await import('./snippet-baseline.mjs');
+  const mutations = {
+    manifest: (t) => t.editJson('package.json', (p) => { p.devDependencies['@types/node'] = '22.10.3'; }),
+    range: (t) => t.editJson('package.json', (p) => { p.devDependencies['@types/react'] = '^18.3.12'; }),
+    extra: (t) => t.editJson('package.json', (p) => { p.devDependencies['left-pad'] = '1.3.0'; }),
+    lock: (t) => t.editJson('package-lock.json', (l) => { l.packages['node_modules/@types/react'].version = '18.3.13'; }),
+    lockRoot: (t) => t.editJson('package-lock.json', (l) => { l.packages[''].devDependencies.typescript = '5.6.4'; }),
+    transitive: (t) => t.editJson('package-lock.json', (l) => { l.packages['node_modules/csstype'].version = '3.2.5'; }),
+    tarball: (t) => t.editJson('package-lock.json', (l) => { l.packages['node_modules/@types/node'].resolved = 'file:../SENSITIVE.tgz'; }),
+    installedSdk: (t) => t.install(SDK, '4.3.2'),
+    installedTypes: (t) => t.install('@types/node', '22.10.9'),
+    installedTypescript: (t) => t.install('typescript', '5.6.4'),
+    facts: (t) => t.editJson('facts/javascript.json', (f) => { f.version = '4.3.0'; }),
+  };
+  const repo = makeRepo();
+  const b = repo.commit('pages');
+  for (const [name, mutate] of Object.entries(mutations)) {
+    const t = toolingCopy();
+    mutate(t);
+    assert.throws(() => checkPins(config, t.dir), (e) => e.code === 'sdk_version_mismatch', name);
+    if (!['manifest', 'lock', 'installedTypes'].includes(name)) continue;
+    for (const [cli, args, tool] of [
+      ['check-snippets.mjs', ['--repo', repo.repo, '--source-ref', b], 'check-snippets'],
+      ['snippet-baseline.mjs', ['capture', '--repo', repo.repo, '--source-ref', b, '--classifier', repo.classifier, '--output', '-'], 'snippet-baseline'],
+      ['snippet-baseline.mjs', ['verify', '--repo', repo.repo, '--source-ref', b, '--base-ref', b], 'snippet-baseline'],
+    ]) {
+      const r = run(t.cli(cli), args);
+      assert.deepEqual([r.status, r.stdout, r.stderr], [2, '', `${tool}: error sdk_version_mismatch\n`], `${name} ${cli} ${args[0]}`);
+    }
+  }
+});
+
+test('the lock holds only registry packages with integrity hashes', () => {
+  const lock = JSON.parse(fs.readFileSync(path.join(HERE, 'package-lock.json'), 'utf8'));
+  const pkg = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8'));
+  for (const v of Object.values(pkg.devDependencies)) assert.match(v, /^\d+\.\d+\.\d+$/);
+  for (const [key, entry] of Object.entries(lock.packages)) {
+    if (key === '') continue;
+    assert.ok(entry.resolved.startsWith('https://registry.npmjs.org/'), key);
+    assert.match(entry.integrity, /^sha512-/, key);
+  }
+});
+
+// ------------------------------------------------------------------------------------------------- families through verify
+
+const INDEX_PATH = config.index.path;
+const navDocs = (pages, redirects = []) => `${JSON.stringify({
+  navigation: { products: [{ product: 'Chat & Messaging', tabs: [{ tab: 'SDKs', dropdowns: [{ dropdown: 'JavaScript', versions: [
+    { version: 'v4', default: true, groups: [{ group: 'All', pages }] },
+  ] }] }] }] },
+  redirects,
+})}\n`;
+const indexOf = (pages) => `# JS\n\n## Pages\n${pages.map((p) => `- [${p}](${config.index.baseUrl}/${p}.md)`).join('\n')}\n`;
+
+/**
+ * Pages that fail only by a listener key, a link or the index, on a located page and on a hash-only one. Each
+ * `fix` resolves that family's failures; each `more` adds a second failure of that family.
+ */
+const FAMILIES = {
+  listener: {
+    located: { file: 'sdk/javascript/public-page.mdx', fix: () => {}, more: () => {} },
+    write(t, { broken = ['public-page', 'hidden-area'], extra = [] } = {}) {
+      const block = (bad) => page(`${T}ts`, `import { CometChat } from "${SDK}";`,
+        `new CometChat.ConnectionListener({ ${bad ? 'onConnectedX' : 'onConnected'}: () => {} });`, T);
+      for (const name of ['public-page', 'hidden-area']) {
+        t.write(`sdk/javascript/${name}.mdx`, page(`# ${name}`, block(broken.includes(name)), ...extra.filter((e) => e === name).map(() => block(true)), ''));
+      }
+    },
+  },
+  link: {
+    write(t, { broken = ['public-page', 'hidden-area'], extra = [] } = {}) {
+      for (const name of ['public-page', 'hidden-area']) {
+        t.write(`sdk/javascript/${name}.mdx`, page(`# ${name}`, '', `[ok](/sdk/javascript/${name})`,
+          ...(broken.includes(name) ? [`[gone](/sdk/javascript/SENSITIVE-gone-${name})`] : []),
+          ...extra.filter((e) => e === name).map(() => `[also](/sdk/javascript/SENSITIVE-also-${name})`), ''));
+      }
+    },
+  },
+  index: {
+    write(t, { broken = ['public-page', 'hidden-area'], extra = [] } = {}) {
+      const all = ['sdk/javascript/public-page', 'sdk/javascript/SECRET-page', 'sdk/javascript/third-page'];
+      for (const p of all) t.write(`${p}.mdx`, page(`# ${p.split('/').pop()}`, ''));
+      const missing = new Set([...broken, ...extra].map((n) => ({ 'public-page': 'sdk/javascript/public-page', 'hidden-area': 'sdk/javascript/SECRET-page' }[n])));
+      if (extra.length) missing.add('sdk/javascript/third-page');
+      t.write('docs.json', navDocs(all));
+      t.write(INDEX_PATH, indexOf(all.filter((p) => !missing.has(p))));
+    },
+  },
+};
+
+for (const [family, spec] of Object.entries(FAMILIES)) {
+  test(`CLI: ${family} failures, located and hash-only, follow the add, stale and remove rules`, () => {
+    const t = makeRepo();
+    fs.rmSync(path.join(t.repo, 'sdk/javascript/public-page.mdx'));
+    fs.rmSync(path.join(t.repo, 'sdk/javascript/hidden-area.mdx'));
+    spec.write(t);
+    const b = t.commit('failing pages');
+    const captured = captureInto(t, b);
+    const records = [...parseBaseline(captured.jsonl).values()];
+    assert.equal(records.length, 2, 'one located and one hash-only record');
+    assert.equal(records.filter((r) => r.file).length, 1);
+    const meta = JSON.parse(captured.meta);
+    assert.equal(meta.counts[family === 'listener' ? 'block' : family], 2);
+    if (family === 'listener') assert.equal(meta.counts.listener, 2);
+    const c = commitBaseline(t, captured.jsonl, captured.meta, 'baseline');
+    const verifyAt = (source, base = c) => {
+      const r = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', source, '--base-ref', base]);
+      assertSafe(r);
+      return [r.status, r.stdout.trim().split('\n').filter(Boolean).map((l) => l.split(' ')[0])];
+    };
+    // The set itself.
+    assert.deepEqual(verifyAt(c), [0, []]);
+    for (const which of ['public-page', 'hidden-area']) {
+      // A new failure.
+      spec.write(t, { extra: [which] });
+      assert.deepEqual(verifyAt(t.commit(`new ${which}`)), [1, ['new_failure']], `${which} new`);
+      // A new failure with a new record.
+      t.write(BASELINE_PATH, captureInto(t, 'HEAD').jsonl);
+      assert.deepEqual(verifyAt(t.commit(`new ${which} listed`)), [1, ['added_exception']], `${which} added`);
+      t.g('reset', '-q', '--hard', c);
+      // Resolved but still listed.
+      spec.write(t, { broken: ['public-page', 'hidden-area'].filter((n) => n !== which) });
+      const fixed = t.commit(`fixed ${which}`);
+      assert.deepEqual(verifyAt(fixed), [1, ['stale_exception']], `${which} stale`);
+      // Removed after it is resolved, with current metadata.
+      const reduced = captureInto(t, fixed);
+      const accepted = commitBaseline(t, reduced.jsonl, reduced.meta, `removed ${which}`);
+      assert.deepEqual(verifyAt(accepted), [0, []], `${which} removed`);
+      assert.deepEqual(verifyAt(t.commit('next'), accepted), [0, []], `${which} next base`);
+      t.g('reset', '-q', '--hard', c);
+    }
+  });
+}
+
+test('CLI: adding or removing a passing block or page needs no baseline or metadata edit', () => {
+  const t = makeRepo();
+  const b = t.commit('pages');
+  const captured = captureInto(t, b);
+  const c = commitBaseline(t, captured.jsonl, captured.meta, 'baseline');
+  const ok = (source) => {
+    const r = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', source, '--base-ref', c]);
+    assert.equal(r.status, 0, r.stderr);
+    assertSafe(r);
+  };
+  t.write('sdk/javascript/public-page.mdx', page('# Public', `${T}ts`, 'console.log(SENSITIVE_PUBLIC_NAME);', T, `${T}ts`, 'const fine = 1;', T, `${T}ts`, 'const fine2 = 2;', T, ''));
+  ok(t.commit('passing block added'));
+  t.write('sdk/javascript/public-page.mdx', page('# Public', `${T}ts`, 'console.log(SENSITIVE_PUBLIC_NAME);', T, ''));
+  ok(t.commit('passing blocks removed'));
+  t.write('sdk/javascript/new-page.mdx', page('# New', `${T}ts`, 'const alsoFine = 1;', T, '[back](/sdk/javascript/public-page)', ''));
+  ok(t.commit('passing page added'));
+});
+
+test('CLI: metadata records digests and every pinned version, and no time or machine path', () => {
+  const t = makeRepo();
+  const captured = captureInto(t, t.commit('pages'));
+  const meta = JSON.parse(captured.meta);
+  assert.deepEqual(Object.keys(meta), ['schema', 'sourceCommit', 'corpus', 'identity', 'sdk', 'versions', 'digests', 'counts']);
+  assert.equal(meta.schema, 'snippet-baseline-meta/v2');
+  assert.deepEqual(meta.versions, { '@cometchat/chat-sdk-javascript': '4.3.1', '@types/node': '22.10.2', '@types/react': '18.3.12', typescript: '5.6.3' });
+  assert.equal(meta.digests.config, sha256(fs.readFileSync(path.join(HERE, 'snippet-check.config.json'))));
+  assert.equal(meta.digests.lock, sha256(fs.readFileSync(path.join(HERE, 'package-lock.json'))));
+  assert.equal(meta.digests.baseline, sha256(captured.jsonl));
+  assert.doesNotMatch(captured.meta, /\/(tmp|var|Users|home)\/|\d{4}-\d{2}-\d{2}T/);
+});
+
+test('CLI: a lock or installed version change stops verify; so does a baseline captured under the old metadata schema', () => {
+  const t = makeRepo();
+  const captured = captureInto(t, t.commit('pages'));
+  const c = commitBaseline(t, captured.jsonl, captured.meta, 'baseline');
+  const lockChanged = toolingCopy();
+  lockChanged.editJson('package-lock.json', (l) => { l.name = 'changed'; });
+  const r1 = run(lockChanged.cli('snippet-baseline.mjs'), ['verify', '--repo', t.repo, '--source-ref', c, '--base-ref', c]);
+  assert.deepEqual([r1.status, r1.stdout, r1.stderr], [2, '', 'snippet-baseline: error policy_mismatch\n']);
+  const old = JSON.parse(captured.meta);
+  old.schema = 'snippet-baseline-meta/v1';
+  delete old.versions;
+  old.typescript = '5.6.3';
+  const v1 = commitBaseline(t, captured.jsonl, `${JSON.stringify(old, null, 2)}\n`, 'old schema');
+  const r2 = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', v1, '--base-ref', v1]);
+  assert.deepEqual([r2.status, r2.stdout, r2.stderr], [2, '', 'snippet-baseline: error policy_mismatch\n']);
+  const r3 = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', c, '--base-ref', 'HEAD~1', '--bootstrap-ref', v1, '--bootstrap-digest', sha256(captured.jsonl)]);
+  assert.equal(r3.status, 0, r3.stderr);
+});
+
+// ------------------------------------------------------------------------------------------------- safe output, new families
+
+test('CLI: seeded text in listener keys, links, page paths, the index and redirects never reaches the output', () => {
+  const t = makeRepo();
+  const b = t.commit('pages');
+  const captured = captureInto(t, b);
+  const c = commitBaseline(t, captured.jsonl, captured.meta, 'baseline');
+  t.write('sdk/javascript/SENSITIVE-path.mdx', page('# P', `${T}ts`, `import { CometChat } from "${SDK}";`,
+    'new CometChat.ConnectionListener({ SENSITIVEkey: () => {} });', T,
+    '[SECRET link text](/sdk/javascript/SENSITIVE-target)', '[x](/SENSITIVE-redirect)', '![y](/images/SENSITIVE.png)', '[z](/sdk/javascript/public-page#SENSITIVE-anchor)', ''));
+  t.write('docs.json', navDocs(['sdk/javascript/public-page', 'sdk/javascript/SENSITIVE-path'], [{ source: '/SENSITIVE-redirect', destination: '/SECRET-destination' }]));
+  t.write(INDEX_PATH, '# Index\n\n## Pages\nSENSITIVE prose line\n');
+  const seeded = t.commit('seeded failures');
+  const check = run(CHECK_CLI, ['--repo', t.repo, '--source-ref', seeded]);
+  assert.equal(check.status, 1);
+  assertSafe(check);
+  const r = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', seeded, '--base-ref', c]);
+  assert.equal(r.status, 1);
+  assertSafe(r);
+  // A listener key, four links and the index.
+  assert.equal(r.stdout.trim().split('\n').length, 6);
+  // Forged located records for those failures, proposed by the branch: refused, and none of their fields print.
+  const forged = captureInto(t, seeded);
+  const located = [...parseBaseline(forged.jsonl).values()].map((x) => (x.file ? x : {
+    id: x.id, kind: 'link', file: 'sdk/javascript/SENSITIVE-forged.mdx', line: 9, language: '', reason: 'SENSITIVE', owner: 'o', diagnostics: [],
+  }));
+  t.write(BASELINE_PATH, serialize(located));
+  const proposed = t.commit('forged proposal');
+  const r2 = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', proposed, '--base-ref', c]);
+  assert.equal(r2.status, 1);
+  assertSafe(r2);
+  // A changed failure and a stale record.
+  t.g('reset', '-q', '--hard', c);
+  t.write('sdk/javascript/public-page.mdx', page('# Public', `${T}ts`, 'console.log(SENSITIVE_CHANGED_NAME);', T, ''));
+  const changed = t.commit('changed failure');
+  const r3 = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', changed, '--base-ref', c]);
+  assert.equal(r3.status, 1);
+  assertSafe(r3);
+  assert.deepEqual(r3.stdout.trim().split('\n').map((l) => l.split(' ')[0]).sort(), ['new_failure', 'stale_exception']);
+});
+
+test('CLI: a malformed docs.json or index, an unreadable page and a missing index section print one fixed code or hashes', () => {
+  const t = makeRepo();
+  const b = t.commit('pages');
+  const captured = captureInto(t, b);
+  const c = commitBaseline(t, captured.jsonl, captured.meta, 'baseline');
+  t.write('docs.json', '{ SENSITIVE not json');
+  const badDocs = t.commit('malformed docs.json');
+  for (const [cli, args, tool] of [
+    [CHECK_CLI, ['--repo', t.repo, '--source-ref', badDocs], 'check-snippets'],
+    [BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', badDocs, '--base-ref', c], 'snippet-baseline'],
+    [BASELINE_CLI, ['capture', '--repo', t.repo, '--source-ref', badDocs, '--classifier', t.classifier], 'snippet-baseline'],
+  ]) {
+    const r = run(cli, args);
+    assert.deepEqual([r.status, r.stdout, r.stderr], [2, '', `${tool}: error invalid_docs_json\n`]);
+  }
+  t.g('reset', '-q', '--hard', c);
+  t.write(INDEX_PATH, '# x\n## Pages\n- [x](https://www.cometchat.com/docs/sdk/javascript/x.md)\n');
+  const noSection = t.commit('index without its navigation section');
+  const r1 = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', noSection, '--base-ref', c]);
+  assert.deepEqual([r1.status, r1.stdout, r1.stderr], [2, '', 'snippet-baseline: error index_section_missing\n']);
+  t.g('reset', '-q', '--hard', c);
+  fs.writeFileSync(path.join(t.repo, INDEX_PATH), Buffer.from([0x53, 0x45, 0x4e, 0x53, 0x49, 0x54, 0x49, 0x56, 0x45, 0xff, 0x0a]));
+  fs.writeFileSync(path.join(t.repo, 'sdk/javascript/binary.mdx'), Buffer.from([0xff, 0xfe, 0x53, 0x45, 0x43, 0x52, 0x45, 0x54, 0x0a]));
+  t.write('docs.json', navDocs(['sdk/javascript/public-page']));
+  const binary = t.commit('undecodable index and page');
+  const r2 = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', binary, '--base-ref', c]);
+  assert.equal(r2.status, 1);
+  assertSafe(r2);
+  assert.deepEqual(r2.stdout.trim().split('\n').map((l) => l.split(' ')[0]), ['new_failure']);
 });

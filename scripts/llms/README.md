@@ -100,9 +100,11 @@ folded fences.
 # Snippet check and baseline
 
 `check-snippets.mjs` compiles every JS and TS block of the pages directly under `sdk/javascript/` (never `2.0/` or
-`3.0/`) against the published SDK typings. `snippet-baseline.jsonl` lists every block that fails today, so a check
-can refuse new failures while the list shrinks. `snippet-baseline.mjs` captures and verifies that list. Both read
-pages from a Git revision; neither switches or edits the checkout.
+`3.0/`) against the published SDK typings, checks the keys passed to SDK listeners (`check-listener-keys.mjs`), and
+checks the pages' links and the platform index (`check-doc-links.mjs`). `snippet-baseline.jsonl` lists every
+failure that exists today, so a check can refuse new failures while the list shrinks. `snippet-baseline.mjs`
+captures and verifies that list. All of them read pages, `docs.json` and the index from a Git revision; none
+switches or edits the checkout.
 
 ## Install
 
@@ -110,33 +112,102 @@ pages from a Git revision; neither switches or edits the checkout.
 npm ci --prefix scripts/llms
 ```
 
-`package.json` pins TypeScript 5.6.3 and `@cometchat/chat-sdk-javascript` 4.3.1; `package-lock.json` locks them.
-The SDK version must equal `version` in `facts/javascript.json`, the lock and the installed package, or every
-command stops with `sdk_version_mismatch`. The extractor and generator tests need no install.
+`package.json` pins exact versions of TypeScript 5.6.3, `@cometchat/chat-sdk-javascript` 4.3.1, `@types/react`
+18.3.12 and `@types/node` 22.10.2, and nothing else; `package-lock.json` locks them and their dependencies, all from
+the npm registry. The SDK version must equal `version` in `facts/javascript.json`. Every pin must agree across
+`package.json`, the lock and the installed packages, or every command stops with `sdk_version_mismatch`. The
+extractor, generator and link tests need no install.
 
 ## Policy
 
-`snippet-check.config.json` holds the whole policy. Changing it changes `digests.config` in the metadata, and
-`verify` then stops with `policy_mismatch` until a maintainer captures a new baseline.
+`snippet-check.config.json` holds the whole policy (`policyVersion` 2). Changing it changes `digests.config` in
+the metadata, and `verify` then stops with `policy_mismatch` until a maintainer captures a new baseline.
 
 - **Typings.** SDK types come only from the installed package, through its `exports`. Module resolution sees only
-  `scripts/llms/node_modules`; a `node_modules` folder elsewhere on the machine is never read.
+  `scripts/llms/node_modules`, and there only TypeScript, the SDK, the packages in `typePackages` and the packages
+  the lock says they depend on. A `node_modules` folder elsewhere on the machine is never read.
+- **Framework types.** `typePackages` lists `@types/node` and `@types/react`. Node's declarations are in every
+  program (`types: ["node"]`, from `typeRoots`). React's reach a block only through the block's own
+  `import … from "react"`; the `react` package itself is not installed and isn't needed. Other packages a page
+  imports (`@cometchat/calls-sdk-javascript`, `@cometchat/cards-react`) are not installed, so those imports fail.
 - **Compiler.** Both languages: `target` ES2022, `module` ESNext, `moduleResolution` Bundler, `lib` ES2022, DOM and
-  DOM.Iterable, `jsx` preserve, `types` none, `noEmit`. TS blocks add `strict`. JS blocks add `allowJs` and
-  `checkJs`, with `strict` and `noImplicitAny` off.
-- **`skipLibCheck`.** On. It skips errors inside the SDK's and TypeScript's own declaration files. It never hides a
-  diagnostic in a block. Compiler trace and file-output callbacks are silent; only the safe renderer prints output.
+  DOM.Iterable, `jsx` preserve, `noEmit`. TS blocks add `strict`. JS blocks add `allowJs` and `checkJs`, with
+  `strict` and `noImplicitAny` off: JS gets syntax and every `checkJs` diagnostic.
+- **`skipLibCheck`.** On. It skips errors inside the installed packages' and TypeScript's own declaration files.
+  It never hides a diagnostic in a block. Compiler trace and file-output callbacks are silent; only the safe
+  renderer prints output.
 - **One compiler program per block.** `moduleDetection: force` makes each block its own module. Each program
   contains one block and its explicit fixture, so global augmentations and imports cannot affect other blocks.
   A block sees only its own code: no injected import, no `declare module` stub, no global catch-all.
-  A name the block doesn't declare or import fails. So does a module that isn't installed.
+  A name the block doesn't declare or import fails. So does a module that isn't installed. The declaration files
+  of the installed packages and the default library are parsed once per process and shared by the programs; that
+  changes no result.
 - **Diagnostics.** Every syntax and semantic diagnostic of a block counts. `excludedDiagnostics` lists the codes the
   check drops, each with a reason. It is empty: no code is excluded.
 - **Fixtures.** A block marked `// fixture: <name>` (see above) gets that fixture's declarations, a global `.d.ts`
-  script compiled separately with each marked block. `fixtures` maps names to `{ "declarations": "…" }`. It is empty,
-  so every marker fails with `SNIPPET-FIXTURE-UNKNOWN`. A fixture that doesn't parse fails its blocks with
-  `SNIPPET-FIXTURE-INVALID`.
+  script compiled separately with each marked block. `fixtures` maps names to `{ "declarations": "…" }`. There is
+  one, `loggedIn`: the SDK's `CometChat` class and a `currentUser` of the SDK's `User` type, and nothing else. The
+  block's own text is compiled unchanged, so its lines stay page lines. Any other marker fails with
+  `SNIPPET-FIXTURE-UNKNOWN`; a fixture that doesn't parse fails its blocks with `SNIPPET-FIXTURE-INVALID`.
 - **Folded fences and fence errors** are failures. They are never compiled.
+- **`checks`** turns the three families below on; all are on.
+
+### Listener keys
+
+For each `new` expression in a block, the constructed class is resolved by the compiler, through import aliases.
+It is checked only when it is declared in the SDK typings and its name ends in `Listener`; a class the block
+declares or imports from anywhere else is never checked. When the expression's leftmost name has no declaration
+at all, `CometChat.<Name>` is looked up as a static member of the SDK's `CometChat` class, and a bare `<Name>` as an
+SDK export; anything else is not checked.
+
+- A constructor declared `(...args: any[])` takes the class's own and inherited members, at every argument. A typed
+  constructor takes the type of its parameter at that position, when that is an object type with no call
+  signature (not a string, a number or `Function`).
+- The keys are the properties of the argument's type: a literal, quoted or shorthand key, a variable that holds
+  the object and a spread follow one rule. Each must be a member of the handler type. The member lists are read
+  from the typings on every run; none is kept in this repository.
+- A key that isn't a member fails with `SNIPPET-LISTENER-KEY`, at the key (or at the argument when the key isn't
+  written in the block). When the compiler already reports that key (TS2353 or TS2561 on a typed literal), the
+  check adds nothing. An argument whose keys can't be listed (a computed key, an `any` value, a spread argument)
+  fails with `SNIPPET-LISTENER-DYNAMIC`, unless the compiler already reports that argument.
+- These are diagnostics of their block, stored and compared like compiler diagnostics.
+
+### Links
+
+Every Markdown link, reference definition and MDX `href` in the prose of the pages (not in a code fence, inline
+code, a comment or the frontmatter) is checked against the same revision. `/docs/`-prefixed, root-relative and
+relative paths, same-page `#fragment`s and percent-encoded fragments resolve as the site serves them. External
+links (any scheme, or `//`) are not fetched. Content imported from `snippets/` is not link-checked.
+
+| Reason | When |
+|---|---|
+| `redirect_source` | The target is a `source` in `docs.json` `redirects` (exact, `:name` or `:name*`) |
+| `missing_asset` | A target with a file extension other than `.md` or `.mdx` that the revision doesn't have |
+| `missing_page` | No `<path>.mdx`, `<path>.md` or `<path>/index.mdx` |
+| `missing_anchor` | The page has no heading or `id` attribute with that id |
+
+A heading's id is the one the site renders: the text is lower-cased; `,`, `:`, `;`, `?`, `!`, quotes, `*`, `#`,
+brackets, braces and pictographic symbols (Unicode `Extended_Pictographic`, and U+FE0F) are dropped; `(`, `)`, `.` and
+each space become `-`, and in prose the spaces around a `-` go with it; inline code keeps `<`, `>`, `$` and `|`;
+trailing `-` go. A repeated id gets `-2`, `-3`, … in page order. Headings of imported snippets are not seen. A broken
+or missing `docs.json` stops with `invalid_docs_json`.
+
+### Index
+
+The platform index is `index.path` (`sdk/javascript/llms.txt`). While it doesn't exist, the check prints
+`index not applicable` and passes. Once it exists:
+
+- it is UTF-8 text with exactly one heading `Pages` (any level). The section runs to the next heading of the same
+  or a higher level. Every nonblank line in it is a lower-level heading or an entry
+  `- [Title](https://www.cometchat.com/docs/<path>.md)`, optionally followed by `: description`, and no path is
+  listed twice. Anything else is one `index_malformed` failure, and membership is not checked;
+- every eligible page has an entry in that section, or fails with `index_missing_page`. Eligible: the pages of the
+  `index.trail` navigation section (`Chat & Messaging > SDKs > JavaScript`), current version only, that have a page
+  file, minus pages whose frontmatter has `url:`, `noindex: true` or `hidden: true`; none when the section is
+  hidden. The shared `sdk/reference/*` pages are in it. A link elsewhere in the file doesn't count.
+
+Order, titles, descriptions, other entries and other sections are the generator's to check, not this check's. An
+index whose navigation section doesn't exist stops with `index_section_missing`.
 
 ## Identity
 
@@ -147,7 +218,12 @@ Hashes are SHA-256, lower-case hex, of a JSON array that starts with `snippet-id
   its trimmed lines; a fence error's is the message and the trimmed line. No line number, tab or prose is hashed, so
   editing text above a block keeps its identity. Two identical blocks on a page are two identities.
 - **Diagnostic:** block identity, code (`TS2304`, `SNIPPET-…`), line and character within the block, and the message
-  with machine paths replaced. The same block gaining a diagnostic gets a new key.
+  with machine paths replaced. Listener diagnostics use the same recipe; their message is the class and the key.
+  The same block gaining a diagnostic gets a new key.
+- **Link:** page path, kind `link`, the reason and the normalized target (`/<path>[#<fragment>]`), and its
+  occurrence among identical failures on that page. Two identical broken links on a page are two identities.
+- **Index:** the index path, kind `index`, the reason and its subject: the missing page's path, or nothing for a
+  malformed file. One identity per missing page and one per malformed file, whatever the order, titles or lines.
 
 ## Baseline format
 
@@ -158,16 +234,22 @@ One JSON record per line, sorted by `id`, LF, final newline. Two forms:
 {"id":"<block hash>","diagnostics":["<diagnostic hash>"],"reason":"Existing snippet diagnostic","owner":"raj-dubey1"}
 ```
 
-- **Located record.** `line` is the opening fence; each diagnostic's `line` is its page line. Lines are for reading
-  only and may move. No message text is stored. `kind` `folded` uses the reason `Existing folded fence`, `error`
-  uses `Existing fence error`; both have no diagnostics.
-- **Hash-only record.** Only hashes, a fixed reason and the owner: no page, line, code, language or text. The
-  diagnostic keys are sorted and keep repeats. At capture, a classifier decides which failures are stored this way.
-  It reads `{"items":[{"id","path","texts"}]}` on stdin and prints `{"opaque":[<id>…]}`. The maintainers keep it
+- **Located record.** `line` is the opening fence, the link's line, or the index's `Pages` heading (the first
+  offending line of a malformed index); each diagnostic's `line` is its page line. Lines are for reading only and
+  may move. No message, target or link text is stored. `kind` `folded` uses the reason `Existing folded fence`,
+  `error` `Existing fence error`, `link` `Existing link failure` and `index` `Existing index failure`; those have no
+  diagnostics and an empty `language`.
+- **Hash-only record.** Only hashes, a fixed reason and the owner: no kind, page, line, code, language or text. The
+  diagnostic keys are sorted and keep repeats. At capture, a classifier decides which failures are stored this way,
+  for every kind. It reads `{"items":[{"id","path","texts"}]}` on stdin and prints `{"opaque":[<id>…]}`; a link's
+  texts are its reason, target and link text, an index failure's its reason and subject. The maintainers keep it
   outside this repository. Capture has no default: without a working classifier it stops with `classifier_failed`.
 
-`owner` is the code owner of `sdk/javascript/`. `snippet-baseline.meta.json` records the captured revision, SDK
-and TypeScript versions, the config, lock and baseline digests, and the counts. It has no time or machine path.
+`owner` is the code owner of `sdk/javascript/`. `snippet-baseline.meta.json` (schema `snippet-baseline-meta/v2`)
+records the captured revision, the SDK, every pinned version, the config, lock and baseline digests, and counts
+that depend only on the exception set: records by kind, hash-only records, and diagnostics by family. It has no
+time or machine path. Page, block and passing totals go to stderr only, so adding or removing a passing block or
+page needs no baseline or metadata edit.
 
 ## Verify
 
@@ -180,8 +262,8 @@ node scripts/llms/snippet-baseline.mjs verify --source-ref HEAD --base-ref origi
 - the **trusted** baseline: the file at `--base-ref`. When that revision has no baseline and its history never had
   one, the file at `--bootstrap-ref`, accepted only if its SHA-256 equals `--bootstrap-digest`. Neither:
   `trusted_base_unavailable`. A base whose history had the baseline or its metadata but lost them stops with
-  `baseline_removed`. The trusted metadata must match the trusted baseline, the installed versions, the config and
-  the lock;
+  `baseline_removed`. The trusted metadata must match the trusted baseline, the metadata schema, the installed
+  versions, the config and the lock;
 - the **proposed** baseline: the file at `--proposed-ref` (default `--source-ref`). It must exist: with no
   exceptions left it is an empty file. A missing file stops with `baseline_removed`;
 - the **current** failures.
@@ -190,20 +272,21 @@ node scripts/llms/snippet-baseline.mjs verify --source-ref HEAD --base-ref origi
 |---|---|
 | `added_exception <id> [<key>]` | The proposed file lists a record or diagnostic the trusted one lacks |
 | `altered_exception <id>` | A trusted record changed form, kind, file, language, reason or owner |
-| `new_failure <id>` | A failing block the proposed file doesn't list |
+| `new_failure <id>` | A failure the proposed file doesn't list |
 | `new_diagnostic <id> <key>` | A listed block has a diagnostic the proposed file doesn't list |
 | `stale_exception <id> [<key>]` | A proposed record or diagnostic that no longer fails: delete it |
 
-Before accepting a proposal, `verify` checks its metadata schema, source-commit form, corpus, versions, policy
-and lock digests, baseline digest and current counts. A mismatch stops with `proposed_metadata_mismatch`.
-When removing resolved exceptions, update the metadata as well so the revision works as the next trusted base.
+Before accepting a proposal, `verify` checks its metadata: schema, source-commit form, corpus, versions, policy
+and lock digests, baseline digest and the exception-set counts. A mismatch stops with
+`proposed_metadata_mismatch`. When removing resolved exceptions, update the metadata as well so the revision works
+as the next trusted base.
 
-Removing a record or a diagnostic passes only when it no longer fails. Hash-only and located records follow the
-same rules. A line prints hashes and a fixed reason. A location is added only from a located record in the trusted
-baseline, never from the pages, the proposed file or a message. Errors print one fixed code, such as
-`git_error`, `malformed_baseline` or `invalid_arguments`, and nothing they were given. Exit codes: 0 clean, 1
-violations, 2 error. `node scripts/llms/check-snippets.mjs [--source-ref <ref>]` prints the counts and the
-failing block hashes the same way.
+Removing a record or a diagnostic passes only when it no longer fails. Every kind, hash-only or located, follows
+the same rules. A line prints hashes and a fixed reason. A location is added only from a located record in the
+trusted baseline, never from the pages, `docs.json`, the index, the proposed file or a message. Errors print one
+fixed code, such as `git_error`, `malformed_baseline`, `invalid_docs_json` or `invalid_arguments`, and nothing
+they were given. Exit codes: 0 clean, 1 violations, 2 error. `node scripts/llms/check-snippets.mjs [--source-ref
+<ref>]` prints the counts and the failure hashes the same way.
 
 ## Capture and reproduce
 
@@ -212,23 +295,22 @@ node scripts/llms/snippet-baseline.mjs capture --source-ref 5000052358ffba819d42
   --classifier <classifier> --output - [--meta <file>]
 ```
 
-The baseline was captured at `5000052358ffba819d425727f193eb52f7efcd1e`, the commit containing the isolated checker. Run at
-the commit that added the baseline, this prints `snippet-baseline.jsonl` byte for byte (SHA-256
-`e752117e2acc85bf015546725de4f3670a8cf656fada4c2c176e74511d740ac9`). Two runs give the same bytes. Counts go to
-stderr.
+The committed baseline was captured at `5000052358ffba819d425727f193eb52f7efcd1e` under policy version 1, before
+the listener, link and index checks, the framework types and the `loggedIn` fixture existed (SHA-256
+`e752117e2acc85bf015546725de4f3670a8cf656fada4c2c176e74511d740ac9`). Its metadata uses schema
+`snippet-baseline-meta/v1`, so under this policy `verify` stops with `policy_mismatch` until the baseline is
+captured once under policy version 2. That capture replaces it; from then on the set can only shrink.
 
 At that revision: 78 pages, 751 JS/TS blocks, 16 passing, 735 failing with 1974 diagnostics, 0 folded fences and
-0 fence errors. Earlier estimates used a different corpus and checking policy. Each block now needs its own
-imports and declarations; unknown names count, JS uses `checkJs` and TS uses strict checking. Prior page splits
-changed the corpus, and earlier fence repairs removed the folded fences.
+0 fence errors.
 
 ## Bootstrap
 
 Use the exact bootstrap revision recorded with the baseline digest in the maintainer handoff. Select both from
 trusted configuration, never from the branch under review. A check of a branch whose base has no baseline passes
-that revision as `--bootstrap-ref` and the digest above as `--bootstrap-digest`. Without a trusted base or that
-exact bootstrap artifact, verification fails. Once initialized, the set can only shrink: no later change adds a
-record or diagnostic, even while a branch's base predates the bootstrap revision. When the last exception goes,
+that revision as `--bootstrap-ref` and the digest as `--bootstrap-digest`. Without a trusted base or that exact
+bootstrap artifact, verification fails. Once initialized, the set can only shrink: no later change adds a record
+or diagnostic, even while a branch's base predates the bootstrap revision. When the last exception goes,
 `snippet-baseline.jsonl` stays as an empty file with its metadata. Deleting it is rejected, and a base that lost it
 never falls back to the bootstrap set.
 
@@ -236,7 +318,8 @@ never falls back to the bootstrap set.
 
 ```bash
 npm ci --prefix scripts/llms
-node --test scripts/llms/snippet-baseline.test.mjs
+node --test scripts/llms/check-listener-keys.test.mjs scripts/llms/check-doc-links.test.mjs \
+  scripts/llms/snippet-baseline.test.mjs scripts/llms/extract-snippets.test.mjs scripts/llms/generate-llms.test.mjs
 ```
 
-Synthetic pages only. The CLI tests build throwaway Git repositories and run both CLIs as subprocesses.
+Synthetic pages only. The link and CLI tests build throwaway Git repositories and run the CLIs as subprocesses.

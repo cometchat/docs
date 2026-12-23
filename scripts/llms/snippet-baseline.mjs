@@ -2,9 +2,10 @@
 // node scripts/llms/snippet-baseline.mjs verify [--source-ref <ref>] [--proposed-ref <ref>] [--base-ref <ref>]
 //                                             [--bootstrap-ref <commit> --bootstrap-digest <sha256>]
 //
-// The snippet exception baseline: stable identities for failing blocks, folded fences and fence errors, the
-// snippet-baseline.jsonl format, the comparison rules and the only renderer either CLI prints through. Pages and
-// the baseline are read from Git revisions; the checkout is never switched or edited. See README.md.
+// The snippet exception baseline: stable identities for failing blocks, folded fences, fence errors, broken links
+// and index failures, the snippet-baseline.jsonl format, the comparison rules and the only renderer either CLI
+// prints through. Pages, docs.json and the baseline are read from Git revisions; the checkout is never switched or
+// edited. See README.md.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -12,14 +13,18 @@ import { pathToFileURL } from 'node:url';
 import {
   TOOLING_DIR, CONFIG_PATH, SafeError, sha256, normalizeLanguage, loadConfig, checkPages, isCorpusPage,
 } from './check-snippets.mjs';
+import { gitSource, checkLinks, checkIndex } from './check-doc-links.mjs';
 
 export const BASELINE_PATH = 'scripts/llms/snippet-baseline.jsonl';
 export const META_PATH = 'scripts/llms/snippet-baseline.meta.json';
 export const IDENTITY_VERSION = 'snippet-identity/v1';
+export const META_SCHEMA = 'snippet-baseline-meta/v2';
 export const REASONS = {
   block: 'Existing snippet diagnostic',
   folded: 'Existing folded fence',
   error: 'Existing fence error',
+  link: 'Existing link failure',
+  index: 'Existing index failure',
 };
 // An opaque record never says which kind it is.
 export const OPAQUE_REASON = REASONS.block;
@@ -30,9 +35,11 @@ const OPAQUE_KEYS = ['id', 'diagnostics', 'reason', 'owner'];
 const hashOf = (parts) => sha256(JSON.stringify([IDENTITY_VERSION, ...parts]));
 
 /**
- * Failures with stable identities, from a `checkPages` result. A block's id hashes its page, language, kind,
- * fixture, code and its occurrence among identical blocks on that page; never a line number. A diagnostic's key
- * hashes the block id, code, block-relative position and message. Each failure keeps its location and raw text in
+ * Failures with stable identities, from a `checkPages` result plus its `links` and `index` failures. A block's id
+ * hashes its page, language, kind, fixture, code and its occurrence among identical blocks on that page; never a
+ * line number. A diagnostic's key hashes the block id, code, block-relative position and message. A link's id hashes
+ * its page, reason and normalized target with its occurrence; an index failure's, the index path, reason and
+ * subject (the missing page, or nothing for a malformed file). Each failure keeps its location and raw text in
  * memory only: `{ id, kind, file, line, language, diagnostics: [{ key, code, line, message }], texts }`.
  */
 export function identifyFailures(result) {
@@ -69,6 +76,19 @@ export function identifyFailures(result) {
     failures.push({
       id: hashOf([...tuple, occurrence(tuple)]), kind: 'error', file: entry.pagePath, line: entry.line,
       language: '', diagnostics: [], texts: [entry.message, text],
+    });
+  }
+  for (const link of result.links ?? []) {
+    const tuple = [link.file, '', 'link', '', `${link.reason}\n${link.target}`];
+    failures.push({
+      id: hashOf([...tuple, occurrence(tuple)]), kind: 'link', file: link.file, line: link.line,
+      language: '', diagnostics: [], texts: [link.reason, link.target, link.text],
+    });
+  }
+  for (const f of result.index ?? []) {
+    failures.push({
+      id: hashOf([f.file, '', 'index', '', `${f.reason}\n${f.subject}`, 0]), kind: 'index', file: f.file, line: f.line,
+      language: '', diagnostics: [], texts: [f.reason, f.subject],
     });
   }
   return failures;
@@ -223,30 +243,51 @@ export function readAt(repo, commit, path) {
   return listed === path ? git(repo, ['show', `${commit}:${path}`]) : null;
 }
 
-/** The corpus pages at a commit, sorted by path. */
-export function corpusAt(repo, commit, config) {
-  const dir = config.corpus.directory.replace(/\/+$/, '');
-  return git(repo, ['ls-tree', '--name-only', commit, '--', `${dir}/`]).split('\n')
-    .filter((p) => p && isCorpusPage(p, config)).sort()
-    .map((path) => ({ path, text: git(repo, ['show', `${commit}:${path}`]) }));
+/** The corpus pages of a source (see check-doc-links.mjs `gitSource`), sorted by path. */
+export function corpusOf(source, config) {
+  return [...source.files].filter((p) => isCorpusPage(p, config)).sort()
+    .map((path) => ({ path, text: source.read(path) }));
 }
+
+/** The corpus pages at a commit, sorted by path. */
+export const corpusAt = (repo, commit, config) => corpusOf(gitSource(repo, commit), config);
 
 // ---------------------------------------------------------------------------------------------------- Pins
 
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
 
-/** The SDK pin in this checkout's facts file must match package.json, the lock and the installed package. */
-export function checkPins(config) {
+const EXACT = /^\d+\.\d+\.\d+$/;
+const REGISTRY = 'https://registry.npmjs.org/';
+
+/**
+ * Every pin must agree. package.json lists exactly the SDK, TypeScript and the policy's type packages, each at an
+ * exact version, and the SDK's equals the facts file's. The lock's root lists the same, every locked package comes
+ * from the npm registry with an integrity hash, and every installed package has its locked version. Returns the
+ * pinned versions, sorted by package name.
+ */
+export function checkPins(config, toolingDir = TOOLING_DIR) {
   try {
-    const facts = readJson(join(TOOLING_DIR, '..', '..', config.sdk.factsFile));
-    const pkg = readJson(join(TOOLING_DIR, 'package.json'));
-    const lock = readJson(join(TOOLING_DIR, 'package-lock.json'));
-    const installed = readJson(join(TOOLING_DIR, 'node_modules', config.sdk.package, 'package.json'));
-    const typescriptVersion = readJson(join(TOOLING_DIR, 'node_modules', 'typescript', 'package.json')).version;
-    const versions = [pkg.devDependencies?.[config.sdk.package], lock.packages?.[`node_modules/${config.sdk.package}`]?.version, installed.version];
-    if (facts.package !== config.sdk.package || versions.some((v) => v !== facts.version)) throw new Error('pin');
-    if (pkg.devDependencies?.typescript !== typescriptVersion || lock.packages?.['node_modules/typescript']?.version !== typescriptVersion) throw new Error('pin');
-    return { sdk: { package: config.sdk.package, version: facts.version }, typescript: typescriptVersion };
+    const facts = readJson(join(toolingDir, '..', '..', config.sdk.factsFile));
+    const pkg = readJson(join(toolingDir, 'package.json'));
+    const lock = readJson(join(toolingDir, 'package-lock.json'));
+    const pinned = [config.sdk.package, 'typescript', ...config.typePackages].sort();
+    const dev = pkg.devDependencies ?? {};
+    if (facts.package !== config.sdk.package || dev[config.sdk.package] !== facts.version) throw new Error('pin');
+    if (pkg.dependencies || Object.keys(dev).sort().join('\n') !== pinned.join('\n')) throw new Error('pin');
+    if (!pinned.every((name) => EXACT.test(dev[name]))) throw new Error('pin');
+    const root = lock.packages?.[''] ?? {};
+    if (lock.lockfileVersion !== 3 || root.dependencies || JSON.stringify(root.devDependencies ?? {}) !== JSON.stringify(dev)) throw new Error('pin');
+    for (const [key, entry] of Object.entries(lock.packages ?? {})) {
+      if (key === '') continue;
+      if (!key.startsWith('node_modules/') || entry.link || !EXACT.test(entry.version ?? '')
+        || !String(entry.resolved ?? '').startsWith(REGISTRY) || !String(entry.integrity ?? '').startsWith('sha512-')) throw new Error('pin');
+      if (readJson(join(toolingDir, key, 'package.json')).version !== entry.version) throw new Error('pin');
+    }
+    const versions = Object.fromEntries(pinned.map((name) => {
+      if (lock.packages[`node_modules/${name}`]?.version !== dev[name]) throw new Error('pin');
+      return [name, dev[name]];
+    }));
+    return { sdk: { package: config.sdk.package, version: facts.version }, versions };
   } catch {
     throw new SafeError('sdk_version_mismatch');
   }
@@ -284,12 +325,21 @@ export function classify(classifier, failures) {
   return new Set(out.opaque);
 }
 
-/** Check the corpus at a commit; returns the failures with identities and the counts. */
-export function runCheck({ repo, commit, config }) {
-  const pages = corpusAt(repo, commit, config);
+/**
+ * Check the corpus at a commit: compiler and listener diagnostics, folded fences, fence errors, links and the
+ * index, as the policy turns them on. Returns the failures with identities, the counts (printed, never stored) and
+ * whether the index check applied (null when the policy turns it off).
+ */
+export function runCheck({ repo, commit, config, parseCache = true }) {
+  const source = gitSource(repo, commit);
+  const pages = corpusOf(source, config);
   let result;
+  let index = { applicable: null, failures: [] };
   try {
-    result = checkPages(pages, { config });
+    result = checkPages(pages, { config, parseCache });
+    result.links = config.checks.links ? checkLinks(pages, source) : [];
+    if (config.checks.index) index = checkIndex(source, config.index);
+    result.index = index.failures;
   } catch (error) {
     throw error instanceof SafeError ? error : new SafeError('checker_failed');
   }
@@ -297,6 +347,7 @@ export function runCheck({ repo, commit, config }) {
   const failingBlocks = failures.filter((f) => f.kind === 'block').length;
   return {
     failures,
+    indexApplicable: index.applicable,
     counts: {
       pages: result.pages,
       blocks: result.blocks.length,
@@ -305,34 +356,58 @@ export function runCheck({ repo, commit, config }) {
       diagnostics: failures.reduce((n, f) => n + f.diagnostics.length, 0),
       folded: result.folded.length,
       errors: result.errors.length,
+      links: result.links.length,
+      index: result.index.length,
     },
   };
 }
 
-/** Capture the baseline for the corpus at `sourceRef`. Returns `{ jsonl, meta, counts, opaque }`. */
+const KINDS = Object.keys(REASONS);
+
+/**
+ * The stored counts: they depend only on the exception set, so adding or removing a passing block or page changes
+ * none of them. Records by kind, hash-only records, and diagnostics by family.
+ */
+export function exceptionCounts(failures, records) {
+  const counts = { records: failures.length };
+  for (const kind of KINDS) counts[kind] = failures.filter((f) => f.kind === kind).length;
+  counts.hashOnly = [...records].filter(isOpaque).length;
+  const codes = failures.flatMap((f) => f.diagnostics.map((d) => d.code));
+  counts.diagnostics = codes.length;
+  counts.compiler = codes.filter((c) => c.startsWith('TS')).length;
+  counts.listener = codes.filter((c) => c.startsWith('SNIPPET-LISTENER-')).length;
+  counts.fixture = codes.filter((c) => c.startsWith('SNIPPET-FIXTURE-')).length;
+  return counts;
+}
+
+/** The metadata for a baseline: no time, no machine path. */
+const metaOf = ({ commit, config, pins, configPath, jsonl, counts }) => ({
+  schema: META_SCHEMA,
+  sourceCommit: commit,
+  corpus: `${config.corpus.directory}/*.mdx`,
+  identity: IDENTITY_VERSION,
+  sdk: pins.sdk,
+  versions: pins.versions,
+  digests: {
+    config: fileDigest(configPath),
+    lock: fileDigest(join(TOOLING_DIR, 'package-lock.json')),
+    baseline: sha256(jsonl),
+  },
+  counts,
+});
+const META_KEYS = ['schema', 'sourceCommit', 'corpus', 'identity', 'sdk', 'versions', 'digests', 'counts'];
+
+/** Capture the baseline for the corpus at `sourceRef`. Returns `{ jsonl, meta, counts, opaque, indexApplicable }`. */
 export function capture({ repo, sourceRef, classifier, configPath = CONFIG_PATH }) {
   const config = loadConfig(configPath);
   const pins = checkPins(config);
   const commit = resolveCommit(repo, sourceRef);
-  const { failures, counts } = runCheck({ repo, commit, config });
+  const { failures, counts, indexApplicable } = runCheck({ repo, commit, config });
   const opaque = classify(classifier, failures);
   const records = failures.map((f) => toRecord(f, { opaque: opaque.has(f.id), owner: config.owner }));
   const jsonl = serialize(records);
-  const meta = {
-    schema: 'snippet-baseline-meta/v1',
-    sourceCommit: commit,
-    corpus: `${config.corpus.directory}/*.mdx`,
-    sdk: pins.sdk,
-    typescript: pins.typescript,
-    identity: IDENTITY_VERSION,
-    digests: {
-      config: fileDigest(configPath),
-      lock: fileDigest(join(TOOLING_DIR, 'package-lock.json')),
-      baseline: sha256(jsonl),
-    },
-    counts: { ...counts, records: records.length },
-  };
-  return { jsonl, meta: `${JSON.stringify(meta, null, 2)}\n`, counts, opaque: opaque.size };
+  const meta = metaOf({ commit, config, pins, configPath, jsonl, counts: exceptionCounts(failures, records) });
+  return { jsonl, meta: `${JSON.stringify(meta, null, 2)}\n`, counts, opaque: opaque.size, indexApplicable };
 }
 
 // ---------------------------------------------------------------------------------------------------- Verify
@@ -361,7 +436,12 @@ export function loadTrusted({ repo, baseRef, bootstrapRef, bootstrapDigest }) {
   throw new SafeError('trusted_base_unavailable');
 }
 
-/** The trusted metadata must describe the trusted baseline and name the installed SDK, compiler, config and lock. */
+const sameVersions = (a, b) => exactKeys(a, Object.keys(b)) && Object.entries(b).every(([k, v]) => a[k] === v);
+
+/**
+ * The trusted metadata must describe the trusted baseline and name the installed versions, config and lock. A
+ * baseline captured under another metadata schema was captured under another policy.
+ */
 function checkTrustedMeta(trusted, pins, configPath) {
   let meta;
   try {
@@ -370,7 +450,8 @@ function checkTrustedMeta(trusted, pins, configPath) {
     throw new SafeError('trusted_base_unavailable');
   }
   if (meta?.digests?.baseline !== sha256(trusted.text)) throw new SafeError('trusted_base_mismatch');
-  if (meta?.sdk?.package !== pins.sdk.package || meta?.sdk?.version !== pins.sdk.version || meta?.typescript !== pins.typescript) {
+  if (meta?.schema !== META_SCHEMA) throw new SafeError('policy_mismatch');
+  if (meta?.sdk?.package !== pins.sdk.package || meta?.sdk?.version !== pins.sdk.version || !sameVersions(meta?.versions, pins.versions)) {
     throw new SafeError('sdk_version_mismatch');
   }
   if (meta?.digests?.config !== fileDigest(configPath) || meta?.digests?.lock !== fileDigest(join(TOOLING_DIR, 'package-lock.json'))) {
@@ -379,29 +460,32 @@ function checkTrustedMeta(trusted, pins, configPath) {
 }
 
 /** Accepted proposals must remain usable as the next trusted base, including after exception reductions. */
-function checkProposedMeta(text, baseline, pins, config, configPath, counts) {
+function checkProposedMeta(text, baseline, pins, config, configPath, expectedCounts) {
   let meta;
   try {
     meta = JSON.parse(text);
   } catch {
     throw new SafeError('proposed_metadata_mismatch');
   }
-  const expectedCounts = { ...counts, records: baseline.records.size };
-  if (meta?.schema !== 'snippet-baseline-meta/v1' || meta?.identity !== IDENTITY_VERSION
-    || !/^[0-9a-f]{40}$/.test(meta?.sourceCommit ?? '')
-    || meta?.corpus !== `${config.corpus.directory}/*.mdx`
-    || meta?.sdk?.package !== pins.sdk.package || meta?.sdk?.version !== pins.sdk.version
-    || meta?.typescript !== pins.typescript
-    || meta?.digests?.baseline !== sha256(baseline.text)
-    || meta?.digests?.config !== fileDigest(configPath)
-    || meta?.digests?.lock !== fileDigest(join(TOOLING_DIR, 'package-lock.json'))
-    || !exactKeys(meta?.counts, Object.keys(expectedCounts))
-    || Object.entries(expectedCounts).some(([key, value]) => meta.counts[key] !== value)) {
+  if (!exactKeys(meta, META_KEYS) || meta.schema !== META_SCHEMA || meta.identity !== IDENTITY_VERSION
+    || !/^[0-9a-f]{40}$/.test(meta.sourceCommit ?? '')
+    || meta.corpus !== `${config.corpus.directory}/*.mdx`
+    || !exactKeys(meta.sdk, ['package', 'version'])
+    || meta.sdk.package !== pins.sdk.package || meta.sdk.version !== pins.sdk.version
+    || !sameVersions(meta.versions, pins.versions)
+    || !exactKeys(meta.digests, ['config', 'lock', 'baseline'])
+    || meta.digests.baseline !== sha256(baseline.text)
+    || meta.digests.config !== fileDigest(configPath)
+    || meta.digests.lock !== fileDigest(join(TOOLING_DIR, 'package-lock.json'))
+    || !sameVersions(meta.counts, expectedCounts)) {
     throw new SafeError('proposed_metadata_mismatch');
   }
 }
 
-/** Verify the corpus at `sourceRef` against the proposed and trusted baselines. Returns `{ lines, ok, matched }`. */
+/**
+ * Verify the corpus at `sourceRef` against the proposed and trusted baselines. Returns
+ * `{ lines, ok, matched, indexApplicable }`.
+ */
 export function verify({ repo, sourceRef = 'HEAD', proposedRef = sourceRef, baseRef, bootstrapRef, bootstrapDigest, configPath = CONFIG_PATH }) {
   const config = loadConfig(configPath);
   const pins = checkPins(config);
@@ -413,13 +497,15 @@ export function verify({ repo, sourceRef = 'HEAD', proposedRef = sourceRef, base
   const proposedText = readAt(repo, proposedCommit, BASELINE_PATH);
   if (proposedText === null) throw new SafeError('baseline_removed');
   const proposed = parseBaseline(proposedText);
-  const { failures, counts } = runCheck({ repo, commit: resolveCommit(repo, sourceRef), config });
+  const { failures, indexApplicable } = runCheck({ repo, commit: resolveCommit(repo, sourceRef), config });
   const current = new Map(failures.map((f) => [f.id, { id: f.id, diagnostics: f.diagnostics.map((d) => d.key) }]));
   const violations = compareBaselines({ trusted: trusted.records, proposed, current });
   if (!violations.length) {
-    checkProposedMeta(readAt(repo, proposedCommit, META_PATH), { text: proposedText, records: proposed }, pins, config, configPath, counts);
+    // With no violation the current failures are exactly the proposed records, so these are the set's counts.
+    checkProposedMeta(readAt(repo, proposedCommit, META_PATH), { text: proposedText, records: proposed }, pins, config,
+      configPath, exceptionCounts(failures, proposed.values()));
   }
-  return { lines: renderViolations(violations, trusted.records), ok: violations.length === 0, matched: current.size };
+  return { lines: renderViolations(violations, trusted.records), ok: violations.length === 0, matched: current.size, indexApplicable };
 }
 
 // ---------------------------------------------------------------------------------------------------- CLI
@@ -455,8 +541,9 @@ export async function runCheckCli(argv, out = process.stdout, err = process.stde
     const repo = repoOf(options);
     const config = loadConfig(configOf(options));
     checkPins(config);
-    const { failures, counts } = runCheck({ repo, commit: resolveCommit(repo, options['source-ref'] ?? 'HEAD'), config });
+    const { failures, counts, indexApplicable } = runCheck({ repo, commit: resolveCommit(repo, options['source-ref'] ?? 'HEAD'), config });
     for (const f of [...failures].sort((a, b) => (a.id < b.id ? -1 : 1))) out.write(`failure ${f.id}\n`);
+    if (indexApplicable === false) err.write('check-snippets: index not applicable\n');
     err.write(`check-snippets: ${Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(', ')}\n`);
     return failures.length ? 1 : 0;
   } catch (error) {
@@ -482,6 +569,7 @@ export async function runBaselineCli(argv, out = process.stdout, err = process.s
       } catch {
         throw new SafeError('write_failed');
       }
+      if (result.indexApplicable === false) err.write(`${tool}: index not applicable\n`);
       err.write(`${tool}: captured ${Object.entries(result.counts).map(([k, v]) => `${k} ${v}`).join(', ')}, opaque ${result.opaque}\n`);
       return 0;
     }
@@ -491,6 +579,7 @@ export async function runBaselineCli(argv, out = process.stdout, err = process.s
       configPath: configOf(options),
     });
     for (const line of result.lines) out.write(`${line}\n`);
+    if (result.indexApplicable === false) err.write(`${tool}: index not applicable\n`);
     err.write(result.ok ? `${tool}: ok, ${result.matched} failures match the baseline\n` : `${tool}: ${result.lines.length} violations\n`);
     return result.ok ? 0 : 1;
   } catch (error) {
