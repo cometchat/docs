@@ -704,6 +704,17 @@ function filesOf(m) {
   return attachments.map((a) => ({ key: a.fileKey, url: a.url, name: a.name || 'file', mimeType: a.type, size: a.size }));
 }
 
+// The message's Metadata without the attachment list that filesOf() reads, so a file's key or link reaches CometChat
+// only as the file policy below allows. If you change filesOf() for your app's format, change this to match.
+function metadataWithoutFiles(raw) {
+  if (!raw) return undefined;
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { return raw; } // not JSON: filesOf() finds no files in it
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !('attachments' in parsed)) return raw;
+  const { attachments, ...rest } = parsed;
+  return Object.keys(rest).length ? JSON.stringify(rest) : undefined;
+}
+
 // A signed link, such as an Amazon S3 presigned URL, works for anyone until it expires.
 const isSigned = (u) => [...u.searchParams.keys()].some((k) => /^(x-amz-signature|x-amz-credential|signature)$/i.test(k));
 
@@ -740,7 +751,8 @@ Each Amazon Chime SDK message becomes one or more CometChat messages:
   `customData`. The UI Kit plugin from [Step 1](#step-1-replace-the-ui-components) displays it.
 - Each file from `filesOf()` becomes its own media message. Its MIME type decides which kind.
 - The message's `Metadata` and `MessageAttributes` are kept in `metadata.chimeCustom`, beside the Amazon Chime SDK
-  message ID and when it was last edited. If they don't fit in CometChat's 5,120 bytes of metadata, the larger one is left out
+  message ID and when it was last edited. The attachment list that `filesOf()` reads is taken out of `Metadata` first,
+  so a file left out stays out: only the media messages made under the file policy refer to files. If they don't fit in CometChat's 5,120 bytes of metadata, the larger one is left out
   and named.
 - `CONTROL` messages, redacted messages (Amazon Chime SDK returns them empty), messages that a channel flow didn't
   deliver (a status other than `SENT`) and targeted messages (which only the sender and the target could see) are left
@@ -798,14 +810,16 @@ async function toCometChatMessages(m, c, notImported) {
     sentAt: Math.floor(m.CreatedTimestamp.getTime() / 1000), // seconds, not milliseconds
   };
   const custom = {};
-  if (m.Metadata) custom.metadata = m.Metadata;
+  const ownMetadata = metadataWithoutFiles(m.Metadata); // the files themselves follow the file policy, as media messages
+  if (ownMetadata) custom.metadata = ownMetadata;
   if (Object.keys(m.MessageAttributes ?? {}).length) custom.attributes = m.MessageAttributes;
   const metadata = fitMetadata(custom, {
     chimeMessageId: m.MessageId,
     editedAt: m.LastEditedTimestamp?.toISOString(),
   });
   const isText = !m.ContentType || /^text\//i.test(m.ContentType);
-  const text = isText ? (m.Content ?? '').trim() : '';
+  const content = isText ? (m.Content ?? '') : '';
+  const text = content.trim() ? content : ''; // kept as written: leading spaces can be Markdown (an indented code block)
   const messages = [];
   if (text) messages.push({ ...base, muid: muidOf(c.ChannelArn, m.MessageId), type: 'text', data: { text, metadata } });
   if (!isText && m.Content) {
@@ -970,6 +984,17 @@ async function removeAndSave(guid, source, keep, senders) {
   for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
   saveNotRemoved();
 }
+// Saves the senders a batch of messages could add to a group they aren't in, before the batch goes in. If the run
+// stops before its clean-up, even when the process is killed, the next run still removes them, also when their
+// messages are no longer imported then. removeAndSave() clears them once they're removed.
+function savePending(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) return; // removeAndSave() reports saved entries of another source group
+  const pending = [...new Set(senders)].filter((uid) => !keep.has(uid));
+  if (!pending.length) return;
+  toRetry.set(guid, { source, uids: [...new Set([...(saved?.uids ?? []), ...pending])] });
+  saveNotRemoved();
+}
 
 // Elastic channels are left out: their sub-channels are separate conversations (see "Things to know").
 const elasticLeftOut = [...channels.values()].filter((c) => c.details.ElasticChannelConfiguration).map((c) => c.ChannelArn);
@@ -1098,6 +1123,7 @@ for (const c of groupChannels) {
     if (other) throw new Error(`${other} and ${source} both get the MUID ${m.muid}`);
     muids.set(m.muid.toLowerCase(), source);
   }
+  savePending(guid, c.ChannelArn, keepOf.get(guid), messages.map((m) => m.sender));
   try {
     await importAll('messages', messages, (m) => m.muid);
   } finally {
@@ -1194,7 +1220,9 @@ Things to know about the import:
   If that isn't what you want, import those channels as private groups (`type: 'private'`).
 - **Banned users** come in as banned members, so they can't rejoin the group.
 - **Former members stay out.** Importing a message from someone who left a channel adds them to the group, so the import
-  removes them again afterwards. A removal can leave a "kicked" action message in the group. With
+  removes them again afterwards.
+  It saves who it's going to remove in `not-removed.json` before it imports a group's messages, so a run that stops
+  partway, even one whose process is killed, removes them on the next run. A removal can leave a "kicked" action message in the group. With
   **Include Group Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
   a group's latest activity in the conversation list can be the removal of a former member, counted as unread. If a
   removal fails, the import still tries the others, lists the failures and stops with an error at the end. It saves them

@@ -710,10 +710,10 @@ function toCometChatMessage(m, r, direct) {
 
 Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
-failed, so you can fix them and run the import again safely. Copy it from
-[Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members),
-along with the `cometchat()`, `fitName()`, `serverBytes()`, `named()` and `fitMetadata()` helpers. Use the same
-`db.chatIds` table as in [Replace the token endpoint](#replace-the-token-endpoint).
+failed, so you can fix them and run the import again safely. Copy `importAll()`, with the `ALREADY_IMPORTED` set it
+reads, from [Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members).
+The `cometchat()`, `fitName()`, `serverBytes()`, `named()` and `fitMetadata()` helpers are on this page, in
+[Replace the token endpoint](#replace-the-token-endpoint), and the import uses the same `db.chatIds` table.
 
 Use a separate working folder for each source and destination app. Run one importer at a time in that folder.
 
@@ -884,6 +884,17 @@ async function removeAndSave(guid, source, keep, senders) {
   for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
   saveNotRemoved();
 }
+// Saves the senders a batch of messages could add to a group they aren't in, before the batch goes in. If the run
+// stops before its clean-up, even when the process is killed, the next run still removes them, also when their
+// messages are no longer imported then. removeAndSave() clears them once they're removed.
+function savePending(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) return; // removeAndSave() reports saved entries of another source group
+  const pending = [...new Set(senders)].filter((uid) => !keep.has(uid));
+  if (!pending.length) return;
+  toRetry.set(guid, { source, uids: [...new Set([...(saved?.uids ?? []), ...pending])] });
+  saveNotRemoved();
+}
 
 const tooBig = []; // messages CometChat would refuse: left out
 const trimmedMessages = []; // messages imported without some of their metadata fields
@@ -911,15 +922,15 @@ for (const r of rooms) {
     }
     messages.push(row);
   }
+  // Anyone could post in a public room, so there posters stay members.
+  const keep = !isDirect && r.kind !== 'public' ? new Set([SYSTEM_UID, ...r.members.map(toCometChatId)]) : null;
+  if (keep) savePending(toCometChatId(r.name), r.name, keep, messages.map((m) => m.sender));
   try {
     await importAll('messages', messages, (m) => m.muid);
   } finally {
-    // Also when some messages failed, so nobody stays in a group they had left while you fix the import. Anyone could
-    // post in a public room, so there posters stay members.
-    if (!isDirect && r.kind !== 'public') {
-      const keep = new Set([SYSTEM_UID, ...r.members.map(toCometChatId)]);
-      await removeAndSave(toCometChatId(r.name), r.name, keep, messages.map((m) => m.sender));
-    } else if (r.kind === 'public' && toRetry.delete(toCometChatId(r.name))) saveNotRemoved(); // posters stay members of a public room
+    // Also when some messages failed, so nobody stays in a group they had left while you fix the import.
+    if (keep) await removeAndSave(toCometChatId(r.name), r.name, keep, messages.map((m) => m.sender));
+    else if (r.kind === 'public' && toRetry.delete(toCometChatId(r.name))) saveNotRemoved(); // posters stay members of a public room
   }
 }
 
@@ -970,6 +981,8 @@ Things to know about the import:
   `moderator` scope, or change their scope after the import.
 - **Former members stay out.** Importing a message from someone who isn't in `members` adds them to the group, so the
   import removes them again afterwards.
+  It saves who it's going to remove in `not-removed.json` before it imports a group's messages, so a run that stops
+  partway, even one whose process is killed, removes them on the next run.
   - Their messages stay.
   - In public groups, everyone who posted stays a member.
   - When a room becomes direct, its current participants keep access to the earlier group history.

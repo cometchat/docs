@@ -909,17 +909,31 @@ await importAll('groups', groupEntries, (g) => g.guid);
 // bans are imported but their memberships aren't: a repeated run would add those back.
 const inactive = new Set(sendbirdUsers.filter((u) => u.is_active === false).map((u) => toCometChatId(u.user_id)));
 
-const temporaryBans = []; // CometChat bans don't expire: lift each one when it ends on Sendbird
+// CometChat bans don't expire: temporary-bans.json keeps when each imported ban ends on Sendbird, for the job below
+// that lifts it. Each group's bans are saved before they're imported, so a run that stops later, even before the
+// message import, still leaves their end times in the file. A later run keeps the bans the file holds, and the time
+// each was first imported: the lifting job looks for changes made in CometChat since then.
+const banKey = (b) => `${b.guid} ${b.uid}`;
+const savedBans = new Map((existsSync('temporary-bans.json') ? JSON.parse(readFileSync('temporary-bans.json', 'utf8')) : [])
+  .map((b) => [banKey(b), b]));
+function saveBans(bans) {
+  for (const b of bans) {
+    savedBans.set(banKey(b), { ...b, importedAt: Math.min(b.importedAt, savedBans.get(banKey(b))?.importedAt ?? b.importedAt) });
+  }
+  // Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
+  writeFileSync('temporary-bans.json.tmp', JSON.stringify([...savedBans.values()], null, 2));
+  renameSync('temporary-bans.json.tmp', 'temporary-bans.json');
+}
 const importedAt = Math.floor(Date.now() / 1000) - 60; // when the bans were imported, a minute early for clock differences
 for (const c of groupChannels) {
   const guid = toCometChatId(c.channel_url);
   const member = (uid, fields) => ({ memberId: `${guid}_member_${uid}`, guid, uid, ...fields });
   const banned = c.banned.filter((b) => b.end_at > Date.now()); // leave out bans that have already ended
+  saveBans(banned.map((b) => ({ guid, uid: toCometChatId(b.user.user_id), endsAt: b.end_at, importedAt })));
   await importAll('members', [
     ...c.joined.map((m) => member(toCometChatId(m.user_id), { scope: m.role === 'operator' ? 'admin' : 'participant' })),
     ...banned.map((b) => member(toCometChatId(b.user.user_id), { scope: 'participant', isBanned: true })),
   ].filter((m) => m.isBanned || !inactive.has(m.uid)), (m) => m.memberId);
-  for (const b of banned) temporaryBans.push({ guid, uid: toCometChatId(b.user.user_id), endsAt: b.end_at, importedAt });
 }
 
 // Importing a message from someone who isn't in the group adds them to it. This removes them again: every sender
@@ -959,6 +973,17 @@ async function removeAndSave(guid, source, keep, senders) {
   for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
   saveNotRemoved();
 }
+// Saves the senders a batch of messages could add to a group they aren't in, before the batch goes in. If the run
+// stops before its clean-up, even when the process is killed, the next run still removes them, also when their
+// messages are no longer imported then. removeAndSave() clears them once they're removed.
+function savePending(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) return; // removeAndSave() reports saved entries of another source group
+  const pending = [...new Set(senders)].filter((uid) => !keep.has(uid));
+  if (!pending.length) return;
+  toRetry.set(guid, { source, uids: [...new Set([...(saved?.uids ?? []), ...pending])] });
+  saveNotRemoved();
+}
 
 const leftOut = new Map(); // channel URL -> how many of its messages are older than the archival period and its margin
 let nearCutoff = 0; // messages within MARGIN_MS of the limit, left out to be safe (not counted in leftOut)
@@ -971,6 +996,8 @@ for (const c of channels) {
   nearCutoff += near;
   const isDirect = direct.has(c.channel_url);
   if (isDirect) directMembers.set(c.channel_url, new Set(c.joined.map((member) => toCometChatId(member.user_id))));
+  const keep = isDirect ? null
+    : new Set([ownerOf(c), ...[...c.joined, ...c.banned.map((b) => b.user)].map((u) => toCometChatId(u.user_id))]);
   const senders = new Set();
   try {
     for await (const page of messagePages(c.channel_url, since)) {
@@ -1007,14 +1034,12 @@ for (const c of channels) {
         const { sendbirdMetadataOmitted: fields, omittedMetadataCount: count, customTypeOmitted } = m.data.metadata;
         if (fields || count || customTypeOmitted) trimmedMessages.push({ channel: c.channel_url, id: m.muid, fields, count, customTypeOmitted });
       }
+      if (keep) savePending(toCometChatId(c.channel_url), c.channel_url, keep, ready.map((m) => m.sender));
       await importAll('messages', ready, (m) => m.muid);
     }
   } finally {
     // Also when a page failed, so nobody stays in a group they had left while you fix the import.
-    if (!isDirect) {
-      const keep = new Set([ownerOf(c), ...[...c.joined, ...c.banned.map((b) => b.user)].map((u) => toCometChatId(u.user_id))]);
-      await removeAndSave(toCometChatId(c.channel_url), c.channel_url, keep, senders);
-    }
+    if (keep) await removeAndSave(toCometChatId(c.channel_url), c.channel_url, keep, senders);
   }
   if (older) leftOut.set(c.channel_url, older);
 }
@@ -1052,15 +1077,6 @@ const trimmedUsers = userEntries.filter((u) => u.metadata?.sendbirdMetadataOmitt
 if (trimmedUsers.length) {
   console.log(`${trimmedUsers.length} users had metadata fields left out (see metadata.sendbirdMetadataOmitted)`, trimmedUsers);
 }
-// A later run keeps the bans the file still holds, and the time each was first imported: the lifting job looks for
-// changes made in CometChat since then.
-const banKey = (b) => `${b.guid} ${b.uid}`;
-const savedBans = new Map((existsSync('temporary-bans.json') ? JSON.parse(readFileSync('temporary-bans.json', 'utf8')) : [])
-  .map((b) => [banKey(b), b]));
-for (const b of temporaryBans) {
-  savedBans.set(banKey(b), { ...b, importedAt: Math.min(b.importedAt, savedBans.get(banKey(b))?.importedAt ?? b.importedAt) });
-}
-writeFileSync('temporary-bans.json', JSON.stringify([...savedBans.values()], null, 2));
 if (notRemoved.length) {
   console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
   throw new Error('Some former members are still in their groups: run the import again to remove them');
@@ -1071,7 +1087,8 @@ if (inactive.size) await cometchat('DELETE', '/users', { uidsToDeactivate: [...i
 ```
 
 Sendbird bans end on their own; CometChat bans last until someone lifts them. So the import saves every ban, with the
-time it ends on Sendbird, in `temporary-bans.json`. Every Sendbird ban has an end: according to Sendbird's
+time it ends on Sendbird, in `temporary-bans.json`. It saves a group's bans there before it imports them, so a run that stops partway, even
+before the message import, still leaves their end times in the file. Every Sendbird ban has an end: according to Sendbird's
 documentation on bans, a permanent ban is a ten-year ban (as of December 17, 2026), and the ban fields (`start_at`,
 `end_at`, `user` and `description`) have nothing else that marks it as permanent. A "permanent" Sendbird ban therefore ends
 after ten years in CometChat too, as it would have on Sendbird.
@@ -1149,7 +1166,9 @@ Things to know about the import:
   left out first, and `fullNameOmitted` or `customTypeOmitted` is set. The import lists the messages and users that lost
   fields.
 - **Former members stay out.** Importing a message from someone who has left a group adds them to it, so the import
-  removes them again afterwards. The messages already imported stay. Removing members needs a plan that lets you kick
+  removes them again afterwards.
+  It saves who it's going to remove in `not-removed.json` before it imports a group's messages, so a run that stops
+  partway, even one whose process is killed, removes them on the next run. The messages already imported stay. Removing members needs a plan that lets you kick
   and ban members: on one that doesn't, each removal fails with `ERR_PLAN_RESTRICTION`, so check your plan before you
   import groups that people have left.
 - **Removals show in the conversation list.** A removal can leave a "kicked" action message in the group. With

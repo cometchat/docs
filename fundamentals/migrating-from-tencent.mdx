@@ -1150,11 +1150,11 @@ in one snapshot.
 
 Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
-failed, so you can fix them and run the import again safely. Copy it from
-[Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members),
-along with the `cometchat()`, `fitName()`, `serverBytes()` and `fitMetadata()` helpers. Use the same `db.chatIds` table
-as in [Before you start](#replace-the-token-endpoint). `yourUserIds()` stands for a query that returns the Tencent user ID
-of every user in your own database.
+failed, so you can fix them and run the import again safely. Copy `importAll()`, with the `ALREADY_IMPORTED` set it
+reads, from [Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members).
+The `cometchat()`, `fitName()`, `serverBytes()` and `fitMetadata()` helpers are on this page, in
+[Replace the token endpoint](#replace-the-token-endpoint), and the import uses the same `db.chatIds` table.
+`yourUserIds()` stands for a query that returns the Tencent user ID of every user in your own database.
 
 Pause other writers that create, replace or change groups in the destination during import. Run one importer at a time. Use a separate folder for each source app and destination CometChat App ID and region,
 including separate rehearsal and production folders. Keep `not-removed.json` with the app that created it.
@@ -1456,6 +1456,18 @@ async function removeAndSave(guid, source, keep, senders) {
   toRetry.delete(guid);
   saveNotRemoved();
 }
+// Saves the senders a batch of messages could add to a group they aren't in, before the batch goes in. If the run
+// stops before its clean-up, even when the process is killed, the next run still removes them, also when their
+// messages are no longer imported then. removeAndSave() clears them once they're removed.
+function savePending(guid, source, keep, senders) {
+  const rows = toRetry.get(guid) ?? [];
+  if (rows.some((row) => row.source !== source)) return; // removeAndSave() reports saved entries it can't verify
+  const saved = new Set(rows.map((row) => row.uid));
+  const pending = [...new Set(senders)].filter((uid) => !keep.has(uid) && !saved.has(uid));
+  if (!pending.length) return;
+  toRetry.set(guid, [...rows, ...pending.map((uid) => ({ guid, source, uid }))]);
+  saveNotRemoved();
+}
 const oneSided = [];    // one-to-one messages only one of the two users still had
 const tooOld = [];      // messages older than the archival period and its margin, per conversation
 let nearCutoff = 0;     // messages within MARGIN_MS of the limit, left out to be safe (not counted in tooOld)
@@ -1480,11 +1492,12 @@ for (const [key, list] of conversations) {
     if (other) throw new Error(`${other} and ${source} both get the MUID ${x.muid}`);
     muids.set(x.muid.toLowerCase(), source);
   }
+  const group = groups.find((g) => list[0].kind === 'group' && g.GroupId === list[0].to);
+  if (group) savePending(toCometChatId(group.GroupId), group.GroupId, keepMembers(group), messages.map((x) => x.sender));
   try {
     await importAll('messages', messages, (x) => x.muid);
   } finally {
     // A partially successful batch can already have added senders as group members.
-    const group = groups.find((g) => list[0].kind === 'group' && g.GroupId === list[0].to);
     if (group) await removeAndSave(toCometChatId(group.GroupId), group.GroupId, keepMembers(group), messages.map((x) => x.sender));
   }
 }
@@ -1664,7 +1677,9 @@ Things to know about the import:
   public CometChat group. A group that needs approval becomes private: CometChat has no join requests, so add new
   members yourself, or with the [Add members](/rest-api/group-members/add-members) API from your own approval flow.
 - **Former members stay out.** Importing a message from someone who has left a group adds them to the group, so the
-  import removes them again afterwards. A removal can leave a "kicked" action message in the group. With **Include Group
+  import removes them again afterwards.
+  It saves who it's going to remove in `not-removed.json` before it imports a group's messages, so a run that stops
+  partway, even one whose process is killed, removes them on the next run. A removal can leave a "kicked" action message in the group. With **Include Group
   Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
   a group's latest activity in the conversation list can be the removal of a former member, counted as unread. If a removal fails, the import still tries the others, lists the failures at
   the end and stops with an error. Run it again from the same folder. The import saves failures in `not-removed.json`

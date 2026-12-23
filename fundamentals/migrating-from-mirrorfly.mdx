@@ -484,16 +484,19 @@ if (current?.getUid() !== uid) {
 const receiver = otherUserId ? toCometChatId(otherUserId) : toCometChatId(groupId);
 const receiverType = otherUserId ? CometChat.RECEIVER_TYPE.USER : CometChat.RECEIVER_TYPE.GROUP;
 // The listener gets the messages, typing events and receipts of every conversation the user is in:
-// show only this conversation's.
+// show only this conversation's. A read receipt names its group with getReceiver(); messages and typing indicators
+// use getReceiverId().
 const inConversation = (event) => event.getReceiverType() === receiverType
   && (otherUserId ? event.getSender().getUid() === receiver : event.getReceiverId() === receiver);
+const receiptInConversation = (receipt) => receipt.getReceiverType() === receiverType
+  && (otherUserId ? receipt.getSender().getUid() === receiver : receipt.getReceiver() === receiver);
 CometChat.addMessageListener('chat', new CometChat.MessageListener({
   onTextMessageReceived: (message) => { if (inConversation(message)) showMessage(message); },
   onMediaMessageReceived: (message) => { if (inConversation(message)) showMessage(message); },
   onCustomMessageReceived: (message) => { if (inConversation(message)) showMessage(message); },
   onTypingStarted: (typing) => { if (inConversation(typing)) showTyping(typing); },
   onTypingEnded: (typing) => { if (inConversation(typing)) hideTyping(typing); },
-  onMessagesRead: (receipt) => { if (inConversation(receipt)) showReceipt(receipt); },
+  onMessagesRead: (receipt) => { if (receiptInConversation(receipt)) showReceipt(receipt); },
 }));
 CometChat.addUserListener('presence', new CometChat.UserListener({
   onUserOnline: (user) => showPresence(user),
@@ -1077,6 +1080,17 @@ async function removeAndSave(guid, source, keep, senders) {
   for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
   saveNotRemoved();
 }
+// Saves the senders a batch of messages could add to a group they aren't in, before the batch goes in. If the run
+// stops before its clean-up, even when the process is killed, the next run still removes them, also when their
+// messages are no longer imported then. removeAndSave() clears them once they're removed.
+function savePending(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) return; // removeAndSave() reports saved entries of another source group
+  const pending = [...new Set(senders)].filter((uid) => !keep.has(uid));
+  if (!pending.length) return;
+  toRetry.set(guid, { source, uids: [...new Set([...(saved?.uids ?? []), ...pending])] });
+  saveNotRemoved();
+}
 
 const exported = JSON.parse(readFileSync('mirrorfly-export.json', 'utf8'));
 const groups = exported.groups;
@@ -1207,14 +1221,13 @@ for (const c of conversations) {
     if (other) throw new Error(`${other} and ${source} both get the MUID ${m.muid}`);
     muids.set(m.muid.toLowerCase(), source);
   }
+  const keep = c.chatType === 'groupchat' ? new Set([SYSTEM_UID, ...(memberUids.get(c.groupId) ?? [])]) : null;
+  if (keep) savePending(toCometChatId(c.groupId), c.groupId, keep, messages.map((m) => m.sender));
   try {
     await importAll('messages', messages, (m) => m.muid);
   } finally {
     // Also when some messages failed, so nobody stays in a group they had left while you fix the import.
-    if (c.chatType === 'groupchat') {
-      const keep = new Set([SYSTEM_UID, ...(memberUids.get(c.groupId) ?? [])]);
-      await removeAndSave(toCometChatId(c.groupId), c.groupId, keep, messages.map((m) => m.sender));
-    }
+    if (keep) await removeAndSave(toCometChatId(c.groupId), c.groupId, keep, messages.map((m) => m.sender));
   }
 }
 
@@ -1279,7 +1292,9 @@ Things to know about the import:
   Check what that block allows in your rehearsal, then add them back, or ban them in CometChat, as your
   app needs.
 - **Former members stay out.** Importing a message from someone who has left a group adds them to it, so the import
-  removes them again afterwards. A removal can leave a "kicked" action message in the group. With
+  removes them again afterwards.
+  It saves who it's going to remove in `not-removed.json` before it imports a group's messages, so a run that stops
+  partway, even one whose process is killed, removes them on the next run. A removal can leave a "kicked" action message in the group. With
   **Include Group Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
   a group's latest activity in the conversation list can be the removal of a former member, counted as unread. If a
   removal fails, the import still tries the others, lists the failures and stops with an error at the end. It saves them

@@ -993,8 +993,9 @@ async function toCometChatMessages(m, c, direct, notImported) {
     notImported.push({ cid: c.cid, id: m.id, reason: 'metadata over 5,120 bytes: custom fields left out',
       fields: metadata.streamCustomOmitted ?? [], count: metadata.omittedCustomCount ?? metadata.streamCustomOmitted.length });
   }
-  // MUIDs: m-<message ID> for the message and f<n>-<message ID> for each of its files, so no Stream message ID, even one
-  // you chose yourself, can give the MUID of another message or file.
+  // MUIDs: m-<message ID> for the message and f<n>-<message ID> for each of its files, so a message and its files never
+  // share one. Two different Stream message IDs can still give the same MUID once toCometChatId() lowercases and
+  // shortens them (`A` and `a_29y9` both give m-a_29y9): the check before the import stops if they do.
   const messages = [];
   if (m.text?.trim()) {
     messages.push({ ...base, muid: toCometChatId(`m-${m.id}`), type: 'text', data: { text: m.text, metadata } });
@@ -1215,24 +1216,41 @@ for (const c of groupChannels) {
 }
 await importAll('groups', groupEntries, (g) => g.guid);
 
-const temporaryBans = []; // CometChat bans don't expire: lift these yourself when they end
-const permanentBans = new Set(); // `${guid} ${uid}` of bans with no end
+// CometChat bans don't expire: temporary-bans.json keeps when each imported ban ends on Stream, for the job below that
+// lifts it. Each group's bans are saved before they're imported, so a run that stops later, even before the message
+// import, still leaves their end times in the file. A later run keeps the bans the file holds, and the time each was
+// first imported: the lifting job looks for changes made in CometChat since then.
+const banKey = (b) => `${b.guid} ${b.uid}`;
+const savedBans = new Map((existsSync('temporary-bans.json') ? JSON.parse(readFileSync('temporary-bans.json', 'utf8')) : [])
+  .map((b) => [banKey(b), b]));
+function saveBans(temporary, permanent) {
+  for (const b of temporary) {
+    savedBans.set(banKey(b), { ...b, importedAt: Math.min(b.importedAt, savedBans.get(banKey(b))?.importedAt ?? b.importedAt) });
+  }
+  for (const key of permanent) savedBans.delete(key); // the ban has no end on Stream now: never lift it
+  // Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
+  writeFileSync('temporary-bans.json.tmp', JSON.stringify([...savedBans.values()], null, 2));
+  renameSync('temporary-bans.json.tmp', 'temporary-bans.json');
+}
 const importedAt = Math.floor(Date.now() / 1000) - 60; // when the bans were imported, a minute early for clock differences
 for (const c of groupChannels) {
   const guid = toCometChatId(c.cid);
   const member = (uid, fields) => ({ memberId: `${guid}_member_${uid}`, guid, uid, ...fields });
   const entries = [];
+  const temporaryBans = [];
+  const permanentBans = []; // `${guid} ${uid}` of bans with no end
   for (const m of c.members) {
     const uid = toCometChatId(m.user_id);
     if (isBanned(m)) {
       entries.push(member(uid, { scope: 'participant', isBanned: true }));
       if (m.ban_expires) temporaryBans.push({ guid, uid, endsAt: nsToMs(m.ban_expires), importedAt });
-      else permanentBans.add(`${guid} ${uid}`);
+      else permanentBans.push(`${guid} ${uid}`);
     } else if (isJoined(m) && !inactive.has(uid)) {
       const moderator = m.channel_role === 'channel_moderator' || m.is_moderator;
       entries.push(member(uid, { scope: moderator ? 'moderator' : 'participant' }));
     }
   }
+  saveBans(temporaryBans, permanentBans);
   await importAll('members', entries, (e) => e.memberId);
 }
 
@@ -1273,6 +1291,32 @@ async function removeAndSave(guid, source, keep, senders) {
   for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
   saveNotRemoved();
 }
+// Saves the senders a batch of messages could add to a group they aren't in, before the batch goes in. If the run
+// stops before its clean-up, even when the process is killed, the next run still removes them, also when their
+// messages are no longer imported then. removeAndSave() clears them once they're removed.
+function savePending(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) return; // removeAndSave() reports saved entries of another source group
+  const pending = [...new Set(senders)].filter((uid) => !keep.has(uid));
+  if (!pending.length) return;
+  toRetry.set(guid, { source, uids: [...new Set([...(saved?.uids ?? []), ...pending])] });
+  saveNotRemoved();
+}
+
+// Two Stream messages with one MUID would import as one, and the second would be counted as done, even in another
+// channel. Check every MUID the import will use, the same way toCometChatMessages() makes them, before anything is imported.
+const muids = new Map(); // MUID -> the Stream message it is made from
+for (const c of channels) {
+  for (const m of c.messages.filter((m) => !SKIPPED.has(m.type) && !m.deleted_at)) {
+    const files = (m.attachments ?? []).filter(isFile);
+    for (const muid of [`m-${m.id}`, ...files.map((a, i) => `f${i}-${m.id}`)].map(toCometChatId)) {
+      if (muids.has(muid) && muids.get(muid) !== m.id) {
+        throw new Error(`Stream messages ${muids.get(muid)} and ${m.id} would both be imported as ${muid}: give one of them another MUID in toCometChatMessages()`);
+      }
+      muids.set(muid, m.id);
+    }
+  }
+}
 
 const notImported = []; // messages left out on purpose, and why
 for (const c of channels) {
@@ -1287,15 +1331,14 @@ for (const c of channels) {
       else c.older += 1;
     }
   }
+  const keep = isDirect ? null
+    : new Set([ownerOf(c), ...c.members.filter((m) => isJoined(m) || isBanned(m)).map((m) => toCometChatId(m.user_id))]);
+  if (keep) savePending(toCometChatId(c.cid), c.cid, keep, messages.map((m) => m.sender));
   try {
     await importAll('messages', messages, (m) => m.muid);
   } finally {
     // Also when some messages failed, so nobody stays in a group they had left while you fix the import.
-    if (!isDirect) {
-      const guid = toCometChatId(c.cid);
-      const keep = new Set([ownerOf(c), ...c.members.filter((m) => isJoined(m) || isBanned(m)).map((m) => toCometChatId(m.user_id))]);
-      await removeAndSave(guid, c.cid, keep, messages.map((m) => m.sender));
-    }
+    if (keep) await removeAndSave(toCometChatId(c.cid), c.cid, keep, messages.map((m) => m.sender));
   }
 }
 
@@ -1326,16 +1369,6 @@ if (filesLeftOut.length) {
 const trimmed = [...userEntries, ...groupEntries].filter((e) => e.metadata?.streamCustomOmitted || e.metadata?.omittedCustomCount)
   .map((e) => e.uid ?? e.guid);
 console.log(`${trimmed.length} users and groups had custom fields left out (see metadata.streamCustomOmitted)`, trimmed);
-// A later run keeps the bans the file still holds, and the time each was first imported: the lifting job looks for
-// changes made in CometChat since then.
-const banKey = (b) => `${b.guid} ${b.uid}`;
-const savedBans = new Map((existsSync('temporary-bans.json') ? JSON.parse(readFileSync('temporary-bans.json', 'utf8')) : [])
-  .map((b) => [banKey(b), b]));
-for (const b of temporaryBans) {
-  savedBans.set(banKey(b), { ...b, importedAt: Math.min(b.importedAt, savedBans.get(banKey(b))?.importedAt ?? b.importedAt) });
-}
-for (const key of permanentBans) savedBans.delete(key); // the ban has no end on Stream now: never lift it
-writeFileSync('temporary-bans.json', JSON.stringify([...savedBans.values()], null, 2));
 if (notRemoved.length) {
   console.log(`${notRemoved.length} former members could not be removed from their groups (saved in not-removed.json)`, notRemoved);
   throw new Error('Some former members are still in their groups: run the import again to remove them');
@@ -1347,7 +1380,8 @@ if (inactive.size) await cometchat('DELETE', '/users', { uidsToDeactivate: [...i
 ```
 
 Stream bans can end on their own; CometChat bans last until someone lifts them. The import saves the temporary bans in
-`temporary-bans.json`. Run this once a day (or from your scheduler) until the file is empty. It saves the file after
+`temporary-bans.json`. It saves a group's bans there before it imports them, so a run that stops partway, even
+before the message import, still leaves their end times in the file. Run this once a day (or from your scheduler) until the file is empty. It saves the file after
 each ban, and a ban it can't lift stays in the file for the next run without holding up the others. A user whose ban is
 lifted is no longer in the group and can join it again (a private group needs them added back).
 Before it lifts a ban, it reads the group's action messages since the import: if anyone banned or unbanned that user
@@ -1411,7 +1445,9 @@ Things to know about the import:
   `ADVANCED_MODERATION` to `false` if your app doesn't use it). A message whose metadata would be 5,120 bytes or more is
   imported without its largest custom fields, and the list names them.
 - **Former members stay out.** Importing a message from someone who has left a channel adds them to the group, so the
-  import removes them again afterwards. The messages already imported stay. Removing members needs a plan that lets you
+  import removes them again afterwards.
+  It saves who it's going to remove in `not-removed.json` before it imports a group's messages, so a run that stops
+  partway, even one whose process is killed, removes them on the next run. The messages already imported stay. Removing members needs a plan that lets you
   kick and ban members: on one that doesn't, each removal fails with `ERR_PLAN_RESTRICTION`, so check your plan before
   you import groups that people have left.
 - **Removals show in the conversation list.** A removal can leave a "kicked" action message in the group. With

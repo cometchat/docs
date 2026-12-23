@@ -39,7 +39,7 @@ follow it.
 | Publish and subscribe keys (in the app), secret key (on your server) | App ID and Region (in the app), REST API key (on your server) |
 | `new PubNub({ publishKey, subscribeKey, userId })` or `Chat.init()` | `CometChat.init()`, then `CometChat.login(authToken)` |
 | Access Manager token (`grantToken()` on your server, `setToken()` in the app) | [Auth token](/rest-api/auth-tokens/create) (`POST /v3/users/{uid}/auth_tokens`) and group membership |
-| App Context user (`id`, `name`, `profileUrl`, `custom`) | User (`uid`, `name`, `avatar`, `metadata`, with `custom` in `metadata.pubnubCustom`) |
+| App Context user (`id`, `name`, `profileUrl`, `email`, `externalId`, `custom`) | User (`uid`, `name`, `avatar`, `metadata`: the PubNub ID, email and external ID in `metadata["@private"]`, and only the `custom` fields you list in `PUBLIC_USER_CUSTOM_FIELDS` in `metadata.pubnubCustom`) |
 | Chat SDK direct channel (`type: 'direct'`) | A one-to-one conversation between two users (no group) |
 | Chat SDK group channel, or another channel your app uses | Private group |
 | Chat SDK public channel (`type: 'public'`) | Private group, or a public group if anyone may read the channel (see [the import](#import-into-cometchat)) |
@@ -103,9 +103,10 @@ export const serverBytes = (value) => {
 
 // Metadata that CometChat accepts (it refuses 5,120 bytes or more). `own` is what the import adds and is always kept.
 // `copied` comes from PubNub and goes under `pubnubCustom`, so neither can overwrite the other. `name` is a user's or
-// group's full name: a cut name's full name is kept in `fullName`. If the full name, description, email and external
-// ID don't all fit even without the PubNub fields, the largest of them is left out first, and so on until the rest
-// fit, each flagged with `fullNameOmitted`, `descriptionOmitted`, `emailOmitted` or `externalIdOmitted`. If the
+// group's full name: a cut name's full name is kept in `fullName`. A user's email and external ID are in
+// `own['@private']`. If the full name, description, email and external ID don't all fit even without the PubNub
+// fields, the largest of them is left out first, and so on until the rest fit, each flagged with `fullNameOmitted`,
+// `descriptionOmitted`, or `emailOmitted` / `externalIdOmitted` in `@private`. If the
 // metadata is still too big, the largest PubNub fields are left out. Their names are listed in `pubnubCustomOmitted`, as many as fit, and
 // `omittedCustomCount` gives their number when the list is cut.
 export function fitMetadata(own, copied, name = '') {
@@ -124,12 +125,13 @@ export function fitMetadata(own, copied, name = '') {
   if (fitName(name) !== name) extra.fullName = name;
   if (serverBytes(metadata()) < 5120) return metadata(); // it all fits: nothing to work out
   // If these don't all fit, the largest is left out first and flagged, e.g. descriptionOmitted: true.
-  const optional = ['fullName', 'description', 'email', 'externalId'].filter((f) => extra[f] !== undefined)
-    .sort((a, b) => serverBytes(extra[b]) - serverBytes(extra[a]));
+  const holder = (field) => (['email', 'externalId'].includes(field) ? extra['@private'] : extra);
+  const optional = ['fullName', 'description', 'email', 'externalId'].filter((f) => holder(f)?.[f] !== undefined)
+    .sort((a, b) => serverBytes(holder(b)[b]) - serverBytes(holder(a)[a]));
   while (!fitsWithoutCopied() && optional.length) {
     const field = optional.shift();
-    delete extra[field];
-    extra[`${field}Omitted`] = true;
+    delete holder(field)[field];
+    holder(field)[`${field}Omitted`] = true;
   }
   // The size each field adds, measured as [key, value]: {"0": …} alone would be measured as a list
   const size = Object.fromEntries(Object.keys(kept).map((key) => [key, serverBytes([key, kept[key]])]));
@@ -202,7 +204,8 @@ app.post('/chat-token', requireSession, async (req, res) => {
   if (req.query.loggedInAs === uid) return res.json({ uid });
   const name = req.user.name || pubnubUserId;
   try {
-    await cometchat('POST', '/users', { uid, name: fitName(name), metadata: fitMetadata({ pubnubUserId }, {}, name) });
+    await cometchat('POST', '/users',
+      { uid, name: fitName(name), metadata: fitMetadata({ '@private': { pubnubUserId } }, {}, name) });
   } catch (err) {
     if (err.code !== 'ERR_UID_ALREADY_EXISTS') throw err; // the user exists after the first login or the import
   }
@@ -347,6 +350,9 @@ import {
   CometChatMessageList,
   CometChatMessageComposer,
 } from '@cometchat/chat-uikit-react';
+import { PubNubCustomPlugin } from './PubNubCustomPlugin';
+
+const plugins = [PubNubCustomPlugin]; // made once: a new list on every render would rebuild the UI Kit's registry
 
 export function ChatScreen() {
   const [user, setUser] = useState<User>();
@@ -357,7 +363,7 @@ export function ChatScreen() {
     else { setGroup(withWhom as Group); setUser(undefined); }
   };
   return (
-    <CometChatProvider>
+    <CometChatProvider plugins={plugins}>
       <div style={{ display: 'flex', height: '600px' }}>
         <div style={{ width: 360 }}>
           <CometChatConversations onItemClick={open} />
@@ -398,6 +404,35 @@ const joinedGroups = new CometChat.GroupsRequestBuilder().joinedOnly(true).setLi
 export function RoomList({ onOpen }: { onOpen: (group: CometChat.Group) => void }) {
   return <CometChatGroups groupsRequestBuilder={joinedGroups} onItemClick={onOpen} />;
 }
+```
+
+A message object your app defined becomes a CometChat custom message of type `pubnub` (see
+[Convert messages](#convert-messages)). The UI Kit shows only the message types it has a
+[plugin](/ui-kit/react/plugins/custom-plugin) for, so without one these messages are left out of the message list. The
+`ChatScreen` above registers this plugin. It shows the object as text: change `renderBubble` to draw it the way your app
+did, for example by its PubNub type.
+
+```tsx title="src/PubNubCustomPlugin.tsx"
+import type { BaseMessage, CustomMessage } from '@cometchat/chat-sdk-javascript';
+import type { CometChatMessagePlugin } from '@cometchat/chat-uikit-react';
+
+// The object your app published, which the import put in customData
+const objectOf = (message: BaseMessage) => (message as CustomMessage).getCustomData() as Record<string, unknown>;
+// The message's PubNub customMessageType, if it had one
+const pubnubTypeOf = (message: BaseMessage) =>
+  ((message as CustomMessage).getMetadata() as { pubnubCustomMessageType?: string } | undefined)?.pubnubCustomMessageType;
+
+export const PubNubCustomPlugin: CometChatMessagePlugin = {
+  id: 'pubnub-custom',
+  messageTypes: ['pubnub'],
+  messageCategories: ['custom'],
+  renderBubble: (message) => (
+    <pre style={{ margin: 0, padding: 8, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+      {pubnubTypeOf(message) ? `${pubnubTypeOf(message)}\n` : ''}{JSON.stringify(objectOf(message), null, 2)}
+    </pre>
+  ),
+  getLastMessagePreview: () => 'Message',
+};
 ```
 
 On other platforms, use the matching UI Kit: [React Native](/ui-kit/react-native/overview),
@@ -745,8 +780,9 @@ Each PubNub message becomes one or more CometChat messages:
 - Each file becomes its own media message, depending on its MIME type: the file of a `sendFile()` message, and each of
   the `files` of a Chat SDK message. Files stored on PubNub are left out by default, or copied to your storage first if
   you set `COPY_PUBNUB_FILES`. A message with no text whose files are all left out isn't imported.
-- A message object your app defined becomes a [custom message](/sdk/javascript/send-message#custom-message) with the
-  object in `customData`, and its `customMessageType` (or `pubnub`) as the type.
+- A message object your app defined becomes a [custom message](/sdk/javascript/send-message#custom-message) of type
+  `pubnub`, with the object in `customData`. A message's PubNub `customMessageType`, if it has one, is kept in
+  `metadata.pubnubCustomMessageType`.
 - Messages deleted with the Chat SDK's soft delete are left out. Messages deleted from history are already gone. If your
   app gave the Chat SDK its own names for the edit and delete actions (`customPayloads.editMessageActionName` and
   `deleteMessageActionName`), set `EDIT_ACTION` and `DELETE_ACTION` to those names.
@@ -835,6 +871,7 @@ async function toCometChatMessages(m, c, direct, attached) {
     pubnubTimetoken: m.timetoken,
     parentTimetoken: m.parentTimetoken,                   // set on thread replies
     quotedTimetoken: m.meta?.quotedMessage?.timetoken,
+    pubnubCustomMessageType: m.customMessageType || undefined,
   }, content.rest ?? {});
   const text = m.actions.filter((a) => a.type === EDIT_ACTION).sort(byTimetoken('actionTimetoken')).at(-1)?.value
     ?? content.text;
@@ -842,7 +879,8 @@ async function toCometChatMessages(m, c, direct, attached) {
   if (content.custom === undefined && text.trim()) messages.push({ ...base, muid, category: 'message', type: 'text', data: { text, metadata } });
   if (content.custom !== undefined) {
     const isObject = typeof content.custom === 'object' && !Array.isArray(content.custom);
-    messages.push({ ...base, muid, category: 'custom', type: m.customMessageType || 'pubnub',
+    // One type for every object, so the UI Kit plugin below shows them all. The PubNub type is kept in metadata.
+    messages.push({ ...base, muid, category: 'custom', type: 'pubnub',
       data: { customData: isObject ? content.custom : { value: content.custom }, metadata } });
   }
   for (const [i, f] of content.files.entries()) {
@@ -1005,15 +1043,21 @@ for (const [uid, id] of [[SYSTEM_UID, '(system user)'], ...[...users.keys()].map
   if (owner !== id) throw new Error(`${uid} belongs to ${owner || 'an existing CometChat user'}, not ${id}`);
 }
 
+// Other users of your app can read a user's metadata, except what is under `@private`, which CometChat shows only to
+// that user and to your server. The PubNub user ID, email and external ID go there. List here the App Context `custom`
+// fields of users that other users may see: no others are copied.
+const PUBLIC_USER_CUSTOM_FIELDS = [];
 const userEntries = [{ uid: SYSTEM_UID, name: 'System' }];
 for (const u of users.values()) {
   const name = u.name || u.id;
+  const custom = u.custom ?? {};
   userEntries.push({
     uid: toCometChatId(u.id),
     name: fitName(name),
     avatar: u.profileUrl || undefined,
-    metadata: fitMetadata({ pubnubUserId: u.id, email: u.email || undefined, externalId: u.externalId || undefined },
-      u.custom ?? {}, name),
+    metadata: fitMetadata(
+      { '@private': { pubnubUserId: u.id, email: u.email || undefined, externalId: u.externalId || undefined } },
+      Object.fromEntries(PUBLIC_USER_CUSTOM_FIELDS.filter((k) => k in custom).map((k) => [k, custom[k]])), name),
   });
 }
 const existing = await existingUids();
@@ -1034,7 +1078,7 @@ await importAll('groups', groupEntries, (g) => g.guid);
 const omittedFlags = ['pubnubCustomOmitted', 'omittedCustomCount', 'fullNameOmitted', 'descriptionOmitted',
   'emailOmitted', 'externalIdOmitted'];
 const trimmed = [...userEntries, ...groupEntries].filter((e) => omittedFlags
-  .some((k) => e.metadata?.[k]))
+  .some((k) => e.metadata?.[k] || e.metadata?.['@private']?.[k]))
   .map((e) => e.uid ?? e.guid);
 
 for (const c of groupChannels) {
@@ -1086,6 +1130,17 @@ async function removeAndSave(guid, source, keep, senders) {
   for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
   saveNotRemoved();
 }
+// Saves the senders a batch of messages could add to a group they aren't in, before the batch goes in. If the run
+// stops before its clean-up, even when the process is killed, the next run still removes them, also when their
+// messages are no longer imported then. removeAndSave() clears them once they're removed.
+function savePending(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) return; // removeAndSave() reports saved entries of another source group
+  const pending = [...new Set(senders)].filter((uid) => !keep.has(uid));
+  if (!pending.length) return;
+  toRetry.set(guid, { source, uids: [...new Set([...(saved?.uids ?? []), ...pending])] });
+  saveNotRemoved();
+}
 
 const leftOut = []; // messages older than CometChat accepts, per channel, not counting those near the limit
 let nearCutoff = 0; // messages left out because they were within the margin of the limit
@@ -1126,16 +1181,18 @@ for (const c of channels) {
     if (other) throw new Error(`${other} and ${source} both get the MUID ${m.muid}`);
     muids.set(m.muid.toLowerCase(), source);
   }
+  // Anyone could post in an open public channel, so there posters stay members.
+  const keep = !isDirect && !isPublic(c)
+    ? new Set([SYSTEM_UID, ...c.members.filter((m) => isJoined(m, c)).map((m) => toCometChatId(m.uuid.id)),
+      ...c.banned.map(toCometChatId)])
+    : null;
+  if (keep) savePending(toCometChatId(c.id), c.id, keep, messages.map((m) => m.sender));
   try {
     await importAll('messages', messages, (m) => m.muid);
   } finally {
-    // Also when some messages failed, so nobody stays in a group they had left while you fix the import. Anyone could
-    // post in an open public channel, so there posters stay members.
-    if (!isDirect && !isPublic(c)) {
-      const keep = new Set([SYSTEM_UID, ...c.members.filter((m) => isJoined(m, c)).map((m) => toCometChatId(m.uuid.id)),
-        ...c.banned.map(toCometChatId)]);
-      await removeAndSave(toCometChatId(c.id), c.id, keep, messages.map((m) => m.sender));
-    } else if (isPublic(c) && toRetry.delete(toCometChatId(c.id))) saveNotRemoved(); // posters stay members of a public group
+    // Also when some messages failed, so nobody stays in a group they had left while you fix the import.
+    if (keep) await removeAndSave(toCometChatId(c.id), c.id, keep, messages.map((m) => m.sender));
+    else if (isPublic(c) && toRetry.delete(toCometChatId(c.id))) saveNotRemoved(); // posters stay members of a public group
   }
 }
 
@@ -1216,6 +1273,8 @@ Things to know about the import:
   `moderator` scope, or change their scope after the import.
 - **Former members stay out.** Importing a message from someone who isn't a member adds them to the group, so the import
   removes them again afterwards.
+  It saves who it's going to remove in `not-removed.json` before it imports a group's messages, so a run that stops
+  partway, even one whose process is killed, removes them on the next run.
   - The messages they sent stay in the group.
   - A removal can leave a "kicked" action message in the group. With **Include Group Actions** on, as it is by default
     (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
@@ -1254,19 +1313,26 @@ Things to know about the import:
   - To show mentions in CometChat, rewrite them in the text as `<@uid:UID>`. The import's optional
     `mentionedUserDetails` can add details of the mentioned users. See
     [Import messages](/rest-api/data-import-apis/messages/import-messages) for every field.
-- **Custom messages** keep your object, so your app needs to read `customData` to show them. If your app sent its own
+- **Custom messages** keep your object, so your app needs to read `customData` to show them: change `renderBubble` in
+  `PubNubCustomPlugin` (see [Step 1](#step-1-replace-the-ui-components)) to draw each `metadata.pubnubCustomMessageType` the way
+  your app did. If your app sent its own
   objects with text in them, such as `{ body: 'hi' }`, change `contentOf()` to turn them into text messages instead.
 - **Messages too big for CometChat are left out.** CometChat refuses message data of 66,560 bytes or more, as its
   server measures them (see `serverBytes()`). With advanced moderation on, it also refuses text of 5,120 bytes or more,
   measured the same way; set `ADVANCED_MODERATION` to `false` if your app doesn't use it. The import leaves those
   messages out and lists them. A message whose metadata would be 5,120 bytes or more is imported without its largest
   PubNub fields, which are named in `metadata.pubnubCustomOmitted`, and the import lists it.
+- **Other users can see profiles.** A user's name, avatar and metadata are visible to other users of your app. The
+  PubNub user ID, email and external ID are kept in `metadata["@private"]`, which CometChat shows only to that user and
+  to your server. A user's App Context `custom` fields are copied only if you list them in `PUBLIC_USER_CUSTOM_FIELDS`
+  (none by default).
 - **Long names and large metadata.** User and group names are cut to 100 characters. The full name is kept in
-  `metadata.fullName`, and a group's description, a user's email and external ID in `metadata` too. CometChat's
-  metadata must be under 5,120 bytes as its server measures them. If these fields don't all fit even without the PubNub
-  fields, the largest is left out first, until the rest fit, and `metadata.fullNameOmitted`,
-  `metadata.descriptionOmitted`, `metadata.emailOmitted` or `metadata.externalIdOmitted` is `true` for each one left
-  out. PubNub `custom` fields are kept in `metadata.pubnubCustom`. If they're too big, the largest are left out and
+  `metadata.fullName`, a group's description in `metadata.description`, and a user's email and external ID in
+  `metadata["@private"]`. CometChat's metadata must be under 5,120 bytes as its server measures them. If these fields
+  don't all fit even without the PubNub fields, the largest is left out first, until the rest fit, and
+  `metadata.fullNameOmitted`, `metadata.descriptionOmitted`, `metadata["@private"].emailOmitted` or
+  `metadata["@private"].externalIdOmitted` is `true` for each one left out. Copied PubNub `custom` fields are kept in
+  `metadata.pubnubCustom`. If they're too big, the largest are left out and
   named in `metadata.pubnubCustomOmitted`, as many names as fit, with their number in `metadata.omittedCustomCount`
   when the list is cut. The import lists the users and groups that lost a description, email, external ID or PubNub
   field.

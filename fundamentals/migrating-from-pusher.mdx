@@ -982,20 +982,25 @@ for (const r of [...rooms.filter((r) => direct.has(String(r.id))), ...groupRooms
     }
   } finally {
     // Importing a message from someone who isn't in the group adds them to it. Make the group's members match the
-    // room's members again, also when the import stopped in this room.
+    // room's members again, also when the import stopped in this room. The members are read again now, while the room's
+    // lock is held, so nobody who joined while the import ran is removed and nobody who left stays.
     if (!pair) {
       const guid = toCometChatId(r.id);
-      const keep = new Set([SYSTEM_UID, ownerOf(r), ...membersOf.get(r.id).map((m) => toCometChatId(m.user_id))]);
-      for (const member of await groupMembers(guid)) {
-        if (keep.has(member.uid)) continue;
-        try {
-          await cometchat('DELETE', `/groups/${guid}/members/${member.uid}`);
-        } catch (err) {
-          if (err.code === 'ERR_NOT_A_MEMBER' || err.code === 'ERR_UID_NOT_FOUND') continue; // already gone
-          console.log(`${guid}: ${member.uid} could not be removed`, err.message);
-          notRemoved.push({ guid, uid: member.uid, error: err.message });
+      await db.withRoomMembersLock(r.id, async () => {                 // the lock your join and leave code takes
+        const current = await db.query(`SELECT m.user_id FROM room_members m JOIN users u ON u.id = m.user_id
+          WHERE m.room_id = $1 AND u.deleted_at IS NULL`, [r.id]);
+        const keep = new Set([SYSTEM_UID, ownerOf(r), ...current.map((m) => toCometChatId(m.user_id))]);
+        for (const member of await groupMembers(guid)) {
+          if (keep.has(member.uid)) continue;
+          try {
+            await cometchat('DELETE', `/groups/${guid}/members/${member.uid}`);
+          } catch (err) {
+            if (err.code === 'ERR_NOT_A_MEMBER' || err.code === 'ERR_UID_NOT_FOUND') continue; // already gone
+            console.log(`${guid}: ${member.uid} could not be removed`, err.message);
+            notRemoved.push({ guid, uid: member.uid, error: err.message });
+          }
         }
-      }
+      });
     }
   }
 }
@@ -1043,9 +1048,13 @@ Things to know about the import:
   messages keep a sender, and is deactivated at the end of a run that has nothing left to retry. They're never a
   room's owner or a member: a room whose owner was deleted or has left is owned by `chat-system`.
 - **Former members stay out.** Importing a message from someone who has left a room adds them to the group, so after
-  each room the import removes everyone who isn't a member in your database, the owner or `chat-system`. A removal can
-  leave a "kicked" action message in the group. With **Include Group Actions** on, as it is by default (see
-  [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
+  each room the import reads the room's members again and removes everyone who isn't a member in your database, the
+  owner or `chat-system`. `db.withRoomMembersLock()` stands for the lock your server's join and leave code takes for a
+  room, for example a PostgreSQL advisory lock (`pg_advisory_xact_lock`) taken in the same transaction as the change.
+  Holding it while the members are read and removed means a user who joins or leaves meanwhile, while a mirror runs
+  (Step 4), is neither removed by mistake nor kept. In a maintenance window nobody joins or leaves, so the lock can do
+  nothing. A removal can leave a "kicked" action message in the group. With **Include Group Actions** on, as it is by
+  default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
   activity in the conversation list can be the removal of a former member, counted as unread. If a removal fails, the
   import logs it, still tries the others, and stops with an error at the end: run it again. Removing members needs a
   plan that lets you kick and ban members: on one that doesn't, each removal fails with `ERR_PLAN_RESTRICTION`.
@@ -1088,12 +1097,14 @@ three ways:
   `receiver`. Have the webhook take `receiverType: 'user'` messages too, and find their room in `direct-rooms.json` by
   the sender and receiver uids.
 - **Decide those rooms before the mirror starts.** The import writes `direct-rooms.json` only when it finishes, but the
-  mirror needs the list first. Set `IMPORT_BEFORE` to the time the mirror goes live. Once that time has passed, run the
-  import's reading part and save the rooms, without importing anything:
+  mirror needs the list from its first message. Just before the mirror goes live, pause room changes on your server
+  (new rooms, joins and leaves), run the import's reading part with `IMPORT_BEFORE` still `null`, and save the rooms
+  without importing anything:
   `writeFileSync('direct-rooms-mirror.json', JSON.stringify(Object.fromEntries(findDirectRooms())))`. Give the mirror
-  the same rooms with their two CometChat uids (`toCometChatId`), as in `direct-rooms.json`. With `IMPORT_BEFORE` set,
-  the import reads `direct-rooms-mirror.json` instead of working the rooms out again, because members and senders can
-  change while the mirror runs.
+  the same rooms with their two CometChat uids (`toCometChatId`), as in `direct-rooms.json`. Then start the mirror,
+  resume room changes, and set `IMPORT_BEFORE` to the time the mirror went live. Every message from then on goes where
+  the import puts that room's history. With `IMPORT_BEFORE` set, the import reads `direct-rooms-mirror.json` instead of
+  working the rooms out again, because members and senders can change while the mirror runs.
 - **No message twice.** Use this guide's `muidOf()` as the `muid` in the mirror. With `IMPORT_BEFORE` set to the time
   the mirror went live, no message is both mirrored and imported.
 

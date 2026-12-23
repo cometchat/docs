@@ -1059,10 +1059,10 @@ async function toCometChatMessages(m, groupIds, notImported) {
 
 Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
-failed, so you can fix them and run the import again safely. Copy it from
-[Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members),
-along with the `cometchat()`, `fitName()`, `serverBytes()` and `fitMetadata()` helpers. Use the same `db.chatIds` table
-as in [Before you start](#replace-the-token-endpoint).
+failed, so you can fix them and run the import again safely. Copy `importAll()`, with the `ALREADY_IMPORTED` set it
+reads, from [Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members).
+The `cometchat()`, `fitName()`, `serverBytes()` and `fitMetadata()` helpers are on this page, in
+[Replace the token endpoint](#replace-the-token-endpoint), and the import uses the same `db.chatIds` table.
 
 Save the Step 3 code as `migrate.mjs`: the export, the message conversion and this import, in the order they appear on
 this page. Step 4 runs it with `--archive-freeze` and `--final`.
@@ -1182,8 +1182,6 @@ if (process.argv.includes('--archive-freeze')) {
   process.exit(0); // snapshot only; no destination writes
 }
 const frozenHistory = process.argv.includes('--final') ? await listMessages() : null;
-const agoraUsers = await listUsers();
-for (const u of agoraUsers) u.blocked = await listBlocked(u.username);
 const groups = await listGroups();
 for (const g of groups) Object.assign(g, await listMembers(g.id));
 const groupIds = new Set(groups.map((g) => g.id));
@@ -1192,6 +1190,10 @@ for (const m of frozenHistory ?? await listMessages()) {
   if (!conversations.has(conversationOf(m))) conversations.set(conversationOf(m), []);
   conversations.get(conversationOf(m)).push(m);
 }
+// Users are read last: someone who signs up and joins a group or sends a message while the groups and messages are read
+// is then in the user list too, and isn't taken for a deleted user and deactivated.
+const agoraUsers = await listUsers();
+for (const u of agoraUsers) u.blocked = await listBlocked(u.username);
 
 // Every member and sender needs a user, including users deleted from Agora, who are no longer in the user list.
 const users = new Map(agoraUsers.map((u) => [u.username, u]));
@@ -1292,6 +1294,18 @@ async function removeAndSave(guid, source, keep, senders) {
   toRetry.delete(guid);
   saveNotRemoved();
 }
+// Saves the senders a batch of messages could add to a group they aren't in, before the batch goes in. If the run
+// stops before its clean-up, even when the process is killed, the next run still removes them, also when their
+// messages are no longer imported then. removeAndSave() clears them once they're removed.
+function savePending(guid, source, keep, senders) {
+  const rows = toRetry.get(guid) ?? [];
+  if (rows.some((row) => row.source !== source)) return; // removeAndSave() reports saved entries it can't verify
+  const saved = new Set(rows.map((row) => row.uid));
+  const pending = [...new Set(senders)].filter((uid) => !keep.has(uid) && !saved.has(uid));
+  if (!pending.length) return;
+  toRetry.set(guid, [...rows, ...pending.map((uid) => ({ guid, source, uid }))]);
+  saveNotRemoved();
+}
 const tooOld = [];      // messages older than the archival period and its margin, per conversation
 let nearCutoff = 0;     // messages within MARGIN_MS of the limit, left out to be safe (not counted in tooOld)
 const muids = new Map(); // MUID -> the Agora message it was made from
@@ -1310,11 +1324,12 @@ for (const [key, list] of conversations) {
     if (other) throw new Error(`${other} and ${source} both get the MUID ${x.muid}`);
     muids.set(x.muid.toLowerCase(), source);
   }
+  const group = groups.find((g) => list[0].chat_type === 'groupchat' && g.id === list[0].to);
+  if (group) savePending(toCometChatId(group.id), group.id, keepMembers(group), messages.map((x) => x.sender));
   try {
     await importAll('messages', messages, (x) => x.muid);
   } finally {
     // A partially successful batch can already have added senders as group members.
-    const group = groups.find((g) => list[0].chat_type === 'groupchat' && g.id === list[0].to);
     if (group) await removeAndSave(toCometChatId(group.id), group.id, keepMembers(group), messages.map((x) => x.sender));
   }
 }
@@ -1410,7 +1425,9 @@ Things to know about the import:
   A public group that needs approval to join becomes private: CometChat has no join requests, so add new members
   yourself, or with the [Add members](/rest-api/group-members/add-members) API from your own approval flow.
 - **Former members stay out.** Importing a message from someone who has left a group adds them to the group, so the
-  import removes them again afterwards. A removal can leave a "kicked" action message in the group. With **Include Group
+  import removes them again afterwards.
+  It saves who it's going to remove in `not-removed.json` before it imports a group's messages, so a run that stops
+  partway, even one whose process is killed, removes them on the next run. A removal can leave a "kicked" action message in the group. With **Include Group
   Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)),
   a group's latest activity in the conversation list can be the removal of a former member, counted as unread. If a
   removal fails, the import still tries the others, lists the failures at

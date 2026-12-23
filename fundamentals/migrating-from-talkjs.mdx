@@ -848,10 +848,10 @@ and pause other changes to destination groups and memberships until the import f
 
 Import users, then groups, then members, then messages. The `importAll` helper sends 50 entries per request, keeps under
 60 requests per minute, treats entries that already exist as done, and stops with an error that lists the entries that
-failed, so you can fix them and run the import again safely. Copy it from
-[Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members),
-along with the `cometchat()`, `fitName()`, `serverBytes()`, `fitMetadata()` and `named()` helpers. Use the same
-`db.chatIds` table as in [Before you start](#replace-the-token-endpoint).
+failed, so you can fix them and run the import again safely. Copy `importAll()`, with the `ALREADY_IMPORTED` set it
+reads, from [Migrating from Socket.IO](/fundamentals/migrating-from-socketio#step-1-import-users-rooms-and-members).
+The `cometchat()`, `fitName()`, `serverBytes()`, `fitMetadata()` and `named()` helpers are on this page, in
+[Replace the token endpoint](#replace-the-token-endpoint), and the import uses the same `db.chatIds` table.
 
 ```js
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -970,6 +970,17 @@ async function removeAndSave(guid, source, keep, senders) {
   for (const f of failed) notRemoved.push({ ...f, source }); // one at a time: spreading a long list into push() throws
   saveNotRemoved();
 }
+// Saves the senders a batch of messages could add to a group they aren't in, before the batch goes in. If the run
+// stops before its clean-up, even when the process is killed, the next run still removes them, also when their
+// messages are no longer imported then. removeAndSave() clears them once they're removed.
+function savePending(guid, source, keep, senders) {
+  const saved = toRetry.get(guid);
+  if (saved && saved.source !== source) return; // removeAndSave() reports saved entries of another source group
+  const pending = [...new Set(senders)].filter((uid) => !keep.has(uid));
+  if (!pending.length) return;
+  toRetry.set(guid, { source, uids: [...new Set([...(saved?.uids ?? []), ...pending])] });
+  saveNotRemoved();
+}
 
 const talkjsUsers = await listAll('/users', 100);
 const conversations = await listAll('/conversations?orderBy=createdAt&orderDirection=ASC', 30);
@@ -1081,15 +1092,14 @@ for (const c of [...conversations.filter((c) => direct.has(c.id)), ...groupConve
     if (other) throw new Error(`${other} and ${source} both get the MUID ${m.muid}`);
     muids.set(m.muid.toLowerCase(), source);
   }
+  const keep = isDirect ? null : new Set([SYSTEM_UID,
+    ...Object.entries(c.participants ?? {}).filter(([, p]) => isMember(p)).map(([id]) => toCometChatId(id))]);
+  if (keep) savePending(toCometChatId(c.id), c.id, keep, messages.map((m) => m.sender));
   try {
     await importAll('messages', messages, (m) => m.muid);
   } finally {
     // Also when some messages failed, so nobody stays in a group they had left while you fix the import.
-    if (!isDirect) {
-      const keep = new Set([SYSTEM_UID,
-        ...Object.entries(c.participants ?? {}).filter(([, p]) => isMember(p)).map(([id]) => toCometChatId(id))]);
-      await removeAndSave(toCometChatId(c.id), c.id, keep, messages.map((m) => m.sender));
-    }
+    if (keep) await removeAndSave(toCometChatId(c.id), c.id, keep, messages.map((m) => m.sender));
   }
 }
 
@@ -1168,6 +1178,8 @@ Things to know about the import:
   conversation a guest wrote in stays a group.
 - **Former participants stay out.** Importing a message from someone who has left a conversation adds them to the
   group, so the import removes them again afterwards.
+  It saves who it's going to remove in `not-removed.json` before it imports a group's messages, so a run that stops
+  partway, even one whose process is killed, removes them on the next run.
   - Their messages stay.
   - A removal can leave a "kicked" action message in the group. With **Include Group Actions** on, as it is by default
     (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
