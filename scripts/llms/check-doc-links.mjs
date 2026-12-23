@@ -47,8 +47,23 @@ export function gitSource(repo, commit) {
 const blank = (s) => s.replace(/[^\n]/g, ' ');
 
 // A static template string that is a JSX attribute's whole value (`href={`/page`}`) is rendered, not inline code.
-const isAttributeTemplate = (line, span, ticks, at) => ticks.length === 1 && !span.includes('${')
-  && /\b[\w-]+\s*=\s*\{\s*$/.test(line.slice(0, at)) && /^\s*\}/.test(line.slice(at + span.length));
+// `text` is the whole page and `at` the span's offset in it, so the attribute's expression may run over several lines.
+function isAttributeTemplate(text, span, ticks, at) {
+  if (ticks.length !== 1 || span.includes('${')) return false;
+  let i = at - 1;
+  const skipSpace = () => { while (i >= 0 && /\s/.test(text[i])) i--; };
+  skipSpace();
+  if (text[i] !== '{') return false;
+  i--;
+  skipSpace();
+  if (text[i] !== '=') return false;
+  i--;
+  skipSpace();
+  if (i < 0 || !/[\w-]/.test(text[i])) return false;
+  const after = /\s*\}/y;
+  after.lastIndex = at + span.length;
+  return after.test(text);
+}
 
 /**
  * The page with everything that is not rendered prose blanked to spaces, so offsets and lines stay: the
@@ -68,8 +83,13 @@ export function proseOf(text) {
   const joined = masked.join('\n')
     .replace(/\{\/\*[\s\S]*?\*\/\}/g, blank)
     .replace(/<!--[\s\S]*?-->/g, blank);
-  return joined.split('\n').map((l) => l.replace(/(`+)(?:(?!\1)[\s\S])*?\1/g, (span, ticks, at) => (
-    isAttributeTemplate(l, span, ticks, at) ? span : blank(span)))).join('\n');
+  let start = 0;
+  return joined.split('\n').map((l) => {
+    const offset = start;
+    start += l.length + 1;
+    return l.replace(/(`+)(?:(?!\1)[\s\S])*?\1/g, (span, ticks, at) => (
+      isAttributeTemplate(joined, span, ticks, offset + at) ? span : blank(span)));
+  }).join('\n');
 }
 
 const lineAt = (text, offset) => {

@@ -130,6 +130,36 @@ test('a static template-string target gives the same result as the same target q
   assert.deepEqual(linksOf(ignored), []);
 });
 
+test('a static template-string attribute whose expression runs over several lines is read like the quoted form', () => {
+  // The round 2 example: the expression's braces and the template are on separate lines.
+  const example = page('# P', '<Card href={', '  `/missing`', '}>x</Card>');
+  assert.deepEqual(reasons(linkCheck(example)), ['missing_page /missing']);
+  assert.deepEqual(reasons(linkCheck(page('# P', '<Card href={', '  "/missing"', '}>x</Card>'))), ['missing_page /missing']);
+  assert.deepEqual(linksOf(example).map((l) => [l.target, l.line]), [['/missing', 2]]);
+
+  const targets = ['/sdk/javascript/b', '/sdk/javascript/a#repeat-2', '/sdk/javascript/a#explicit-two', '/sdk/javascript/a#explicit-three',
+    '/sdk/javascript/nope', '/sdk/javascript/a#nope', '/sdk/javascript/moved', '/images/missing.png'];
+  const ids = (q) => `<div id={${q}explicit-two${q}}></div>\n<div\n  id={\n    ${q}explicit-three${q}\n  }\n></div>\n`;
+  const expected = ['missing_page /sdk/javascript/nope', 'missing_anchor /sdk/javascript/a#nope',
+    'redirect_source /sdk/javascript/moved', 'missing_asset /images/missing.png'];
+  for (const q of ['"', '`']) {
+    const extra = { 'sdk/javascript/a.mdx': `${PAGES['sdk/javascript/a.mdx']}${ids(q)}` };
+    const forms = [
+      (t) => `<Card href={\n  ${q}${t}${q}\n}>x</Card>`,
+      (t) => `<Card\n  href={${q}${t}${q}}\n>x</Card>`,
+      (t) => `<Card\n  href =\n  {\n\t${q}${t}${q}\n  }\n>x</Card>`,
+    ];
+    for (const form of forms) assert.deepEqual(reasons(linkCheck(page('# P', ...targets.map(form)), extra)), expected, `${q} ${form('/t')}`);
+  }
+
+  // Over several lines, a substitution, a fence, a comment or a non-attribute context still keeps a template out.
+  const ignored = page('# P', '<Card href={', '  `/sdk/javascript/${name}`', '}>x</Card>',
+    `${T}jsx`, '<Card href={', '  `/nowhere-fence`', '}>x</Card>', T,
+    '{/* <Card href={', '  `/nowhere-comment`', '}>x</Card> */}',
+    'Write it as {', '`/nowhere-inline`', '} in prose.', 'A sum a +', '`/nowhere-sum`', '} here.');
+  assert.deepEqual(linksOf(ignored), []);
+});
+
 test('a missing or broken docs.json fails closed', () => {
   for (const docs of [null, '{ not json']) {
     const files = { ...PAGES };
