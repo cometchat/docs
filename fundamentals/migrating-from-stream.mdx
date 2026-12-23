@@ -942,15 +942,32 @@ function findDirectChannels(channels) {
 const isFile = (a) => FILE_TYPES.has(a.type) && !a.og_scrape_url && Boolean(a.asset_url || a.image_url);
 
 // `notImported` collects the messages, or parts of them, that are left out on purpose, and why.
+// Why a whole message is left out: null when it's imported, '' when it's left out without being listed.
+function leftOutReason(m, direct) {
+  if (SKIPPED.has(m.type) || m.deleted_at || (m.type === 'system' && direct)) return '';
+  if (m.restricted_visibility?.length) return 'only some members could see it';
+  if (m.shadowed) return 'shadowed'; // from a shadow-banned user: other members didn't see it
+  return null;
+}
+
+// The MUIDs toCometChatMessages() can give a message, for the check before the import. Keep it in step with that
+// function: it may list a MUID that isn't sent in the end (a file without a usable URL, a message over the size limits),
+// never miss one.
+function possibleMuids(m, direct) {
+  if (leftOutReason(m, direct) !== null) return [];
+  const attachments = m.attachments ?? [];
+  const files = attachments.filter(isFile);
+  const kept = files.map((a, i) => [a, i]).filter(([a]) => !leaveOut(a.asset_url || a.image_url));
+  const muids = kept.map(([, i]) => `f${i}-${m.id}`);
+  // a text message, or a custom message for giphy, link-preview or custom attachments when no file is kept
+  if (m.text?.trim() || (!kept.length && attachments.some((a) => !isFile(a)))) muids.unshift(`m-${m.id}`);
+  return muids.map(toCometChatId);
+}
+
 async function toCometChatMessages(m, c, direct, notImported) {
-  if (SKIPPED.has(m.type) || m.deleted_at) return [];
-  if (m.type === 'system' && direct) return [];
-  if (m.restricted_visibility?.length) {
-    notImported.push({ cid: c.cid, id: m.id, reason: 'only some members could see it' });
-    return [];
-  }
-  if (m.shadowed) { // from a shadow-banned user: other members didn't see it
-    notImported.push({ cid: c.cid, id: m.id, reason: 'shadowed' });
+  const reason = leftOutReason(m, direct);
+  if (reason !== null) {
+    if (reason) notImported.push({ cid: c.cid, id: m.id, reason });
     return [];
   }
   const sender = m.type === 'system' ? SYSTEM_UID : toCometChatId(m.user.id);
@@ -995,7 +1012,7 @@ async function toCometChatMessages(m, c, direct, notImported) {
   }
   // MUIDs: m-<message ID> for the message and f<n>-<message ID> for each of its files, so a message and its files never
   // share one. Two different Stream message IDs can still give the same MUID once toCometChatId() lowercases and
-  // shortens them (`A` and `a_29y9` both give m-a_29y9): claimMuids() stops the import if they do.
+  // shortens them (`A` and `a_29y9` both give m-a_29y9): the check before the import stops if they do.
   const messages = [];
   if (m.text?.trim()) {
     messages.push({ ...base, muid: toCometChatId(`m-${m.id}`), type: 'text', data: { text: m.text, metadata } });
@@ -1181,6 +1198,21 @@ assertNoClashes([...users.keys()], [SYSTEM_UID]);
 assertNoClashes(groupChannels.map((c) => c.cid));
 await assertGroupsAreOurs(groupChannels.map((c) => [toCometChatId(c.cid), c.cid]), 'streamCid');
 
+// Two Stream messages with one MUID would import as one, and the second would be counted as done, even in another
+// channel or in a later run. Every MUID the import can send is checked before anything is imported, also for messages
+// now older than the archival period: an earlier run may have imported them, and their MUIDs are still taken.
+const muids = new Map(); // MUID -> the Stream message it is made from
+for (const c of channels) {
+  for (const m of c.messages) {
+    for (const muid of possibleMuids(m, direct.has(c.cid))) {
+      if (muids.has(muid) && muids.get(muid) !== m.id) {
+        throw new Error(`Stream messages ${muids.get(muid)} and ${m.id} would both be imported as ${muid}: give one of them another MUID in toCometChatMessages()`);
+      }
+      muids.set(muid, m.id);
+    }
+  }
+}
+
 // Claim every uid in your table (see Before you start), so the token route never hands it to someone else. The system user is
 // saved as '(system user)', so the route refuses it. An empty Stream user ID is an account that didn't come from Stream.
 for (const [uid, streamUserId] of [[SYSTEM_UID, '(system user)'], ...[...users.keys()].map((id) => [toCometChatId(id), id])]) {
@@ -1221,9 +1253,11 @@ await importAll('groups', groupEntries, (g) => g.guid);
 // import, still leaves their end times in the file. A later run keeps the bans the file holds, and the time each was
 // first imported: the lifting job looks for changes made in CometChat since then.
 // The job that lifts bans rewrites temporary-bans.json, and it must not lift a ban this run has saved but not imported
-// yet, so the two never run at once: import-running stays until this import finishes, lifting-bans while the job runs.
+// yet, so the two never run at once: import-running stays until an import finishes, lifting-bans while the job runs.
+const earlierImport = existsSync('import-running'); // left by an import that stopped before it finished
 writeFileSync('import-running', '');
 if (existsSync('lifting-bans')) {
+  if (!earlierImport) rmSync('import-running', { force: true }); // this run saved no bans: the job can still run
   throw new Error('The job that lifts bans is running: run the import again when it ends (if it is not running, delete lifting-bans)');
 }
 const banKey = (b) => `${b.guid} ${b.uid}`;
@@ -1309,20 +1343,6 @@ function savePending(guid, source, keep, senders) {
   saveNotRemoved();
 }
 
-// Two Stream messages with one MUID would import as one, and the second would be counted as done, even in another
-// channel. Each message's rows are checked against every MUID already made in this run, before its channel is imported,
-// so only messages that are really sent count. The import stops before the second one goes in: give it another MUID in
-// toCometChatMessages() and run the import again (messages already imported are skipped).
-const muids = new Map(); // MUID -> the Stream message it was made from
-function claimMuids(rows, id) {
-  for (const { muid } of rows) {
-    if (muids.has(muid) && muids.get(muid) !== id) {
-      throw new Error(`Stream messages ${muids.get(muid)} and ${id} would both be imported as ${muid}: give one of them another MUID in toCometChatMessages()`);
-    }
-    muids.set(muid, id);
-  }
-}
-
 const notImported = []; // messages left out on purpose, and why
 for (const c of channels) {
   const isDirect = direct.has(c.cid);
@@ -1330,11 +1350,8 @@ for (const c of channels) {
   const since = oldestAccepted(); // again: messages near the cutoff may have become too old since the export
   const messages = [];
   for (const m of c.messages) {
-    if (nsToMs(m.created_at) >= since) {
-      const rows = await toCometChatMessages(m, c, isDirect, notImported);
-      claimMuids(rows, m.id);
-      messages.push(...rows);
-    } else if (m.type !== 'deleted') {
+    if (nsToMs(m.created_at) >= since) messages.push(...await toCometChatMessages(m, c, isDirect, notImported));
+    else if (m.type !== 'deleted') {
       if (nsToMs(m.created_at) >= since - MARGIN_MS) c.nearCutoff += 1;
       else c.older += 1;
     }
@@ -1401,8 +1418,9 @@ the bans already in `temporary-bans.json` and when they were first imported, but
 hasn't ended again, so it can restore a ban someone lifted in CometChat after the first run.
 The job doesn't run while an import is running, or after an import that stopped before it finished: the import keeps a
 file named `import-running` until it ends, so the job can't lift a ban the import is still adding or overwrite bans
-the import has just saved. Run that import again to the end first. The job keeps `lifting-bans` while it runs, and an
-import waits for it; if the job was stopped partway, delete that file.
+the import has just saved. Run that import again to the end first. While the job runs it keeps `lifting-bans`, and
+neither an import nor a second run of the job starts until it's gone. If the job was stopped partway, delete that
+file.
 
 ```js
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -1422,8 +1440,14 @@ async function changedSinceImport(b) {
 
 // Already lifted, deactivated, or the group was deleted
 const DONE = new Set(['ERR_NOT_A_BANNED_USER', 'ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND', 'ERR_GUID_NOT_FOUND']);
-// Never at the same time as an import: it may still be importing a ban that has ended, and it saves bans to this file.
-writeFileSync('lifting-bans', '');
+// Never at the same time as an import, or as another run of this job: an import may still be importing a ban that has
+// ended, and both save bans to this file. Only the run that made lifting-bans removes it.
+try {
+  writeFileSync('lifting-bans', '', { flag: 'wx' }); // fails if the file is already there
+} catch (err) {
+  if (err.code === 'EEXIST') throw new Error('The job that lifts bans is already running (if it is not, delete lifting-bans)');
+  throw err;
+}
 try {
   if (existsSync('import-running')) {
     throw new Error('An import is running, or stopped before it finished: run the import to the end, then run this again');
