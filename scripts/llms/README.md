@@ -318,12 +318,93 @@ or diagnostic, even while a branch's base predates the bootstrap revision. When 
 `snippet-baseline.jsonl` stays as an empty file with its metadata. Deleting it is rejected, and a base that lost it
 never falls back to the bootstrap set.
 
+## The docs-snippets job
+
+`.github/workflows/docs-snippets.yml` runs one job, `docs-snippets`, on every pull request. It has no path
+filter, so a required check of that name always gets a result. It uses a read-only token, no secret and no
+repository variable, and fork pull requests run it the same way.
+
+```bash
+node scripts/llms/run-docs-snippets.mjs [--route] --base <sha> --head <sha> --pr-head <sha> \
+  --repository <owner/name> --pull-request <number> [--repo <dir>]
+```
+
+The job checks out GitHub's test merge of the pull request with its two parents. `--head` is that merge, `--base`
+its first parent (the current tip of the base branch) and `--pr-head` the event's head SHA, which must be its
+second parent. Anything else stops with `checkout_mismatch`, and malformed values with `invalid_arguments`. The
+pull request's recorded base SHA is never used: it can lag the base branch.
+
+**Routing.** The job reads the diff between `--base` and `--head`; a rename counts as both paths. It is relevant
+when it touches `sdk/javascript/` (any depth), `scripts/llms/`, `docs.json`, one of the four shared reference
+pages (`sdk/reference/messages.mdx`, `entities.mdx`, `auxiliary.mdx`, `calls.mdx`), the workflow, or a
+`snippets/` file that a corpus page imports. A pull request that changes nothing relevant passes with `nothing
+relevant changed`, without installing or reading any trust data. `--route` prints `relevant=` and `tests=` for
+the workflow. The four tooling test files (this file's Tests list, without the extractor and generator tests,
+which `llms-check.yml` runs) run only when `scripts/llms/` or the workflow changed. A relevant pull request then
+installs the lock and runs `verify` for the corpus at the test merge. The log prints counts, never path lists.
+
+**The anchor.** `snippet-bootstrap.json` names the trusted digest of each exception set:
+
+```json
+{
+  "version": 1,
+  "sets": {
+    "snippets": {
+      "artifact": "scripts/llms/snippet-baseline.jsonl",
+      "sha256": "<SHA-256 of the artifact in this same tree>",
+      "bootstrap": { "commit": "<capture commit>", "sha256": "<SHA-256 of the artifact at that commit>" }
+    }
+  }
+}
+```
+
+`sha256` is the current digest: in every commit it equals the SHA-256 of the artifact's Git blob in that tree.
+`bootstrap` records the one capture the set started from and never changes. The digest is the authority; the
+commit only says where the bytes are. The job prints `trust_path=base` or `trust_path=bootstrap`.
+
+- **Base path**, when the base commit has the anchor. The trusted set is the base's artifact, and its SHA-256 must
+  equal the base anchor's `sha256`. A missing entry or artifact stops with `trusted_anchor_missing`, a different
+  digest with `trusted_anchor_mismatch`, and an unreadable anchor with `malformed_anchor`. The branch's copy is
+  checked and never trusted. Every base entry must stay with the same `artifact` and `bootstrap`
+  (`anchor_changed`). Its `sha256` must equal the artifact in the checked tree: `anchor_digest_mismatch <set>
+  <digest>` prints the digest it needs. An entry the branch adds grants nothing until it is on the base.
+- **Bootstrap path**, when the base has no anchor. It is allowed only for pull request 717 of `cometchat/docs` (a
+  constant in the CLI, not a field of the anchor), with a base that has neither the anchor's artifacts nor the
+  baseline files. Anything else stops with `trusted_anchor_missing`. The branch's anchor is trusted here, so its
+  reviewer checks it. While `sha256` equals `bootstrap.sha256`, the checked artifact is the bootstrap set and
+  nothing is fetched. Otherwise the job fetches exactly `bootstrap.commit`, which must hash to `bootstrap.sha256`.
+  If the commit can't be fetched, the job stops with `trusted_base_unavailable`; if the digest differs, with
+  `trusted_anchor_mismatch`.
+
+Once pull request 717 is merged, by merge commit, squash or rebase, the base branch holds the anchor and the
+artifact and they agree by digest. Every later pull request takes the base path, and the bootstrap commit is
+never read again.
+
+**Removing a resolved exception** changes three files in one pull request: the record leaves
+`snippet-baseline.jsonl`, the metadata gets the new baseline digest and counts, and the anchor's `sha256` gets the
+new digest (the job prints it). Two such pull requests open together conflict; the second updates after the first
+merges. Adding a record or a diagnostic always fails, even with a matching new failure.
+
+**Recovery.** If the base branch ever holds an anchor and an artifact that disagree (a merge over a failing check,
+or a direct push), every relevant pull request fails, including the one that repairs it. The repair restores the
+agreeing pair in a reviewed pull request merged over the failing check. Once the check is required, that needs a
+repository admin's bypass.
+
+**Making it required.** Requiring `docs-snippets` before merge is a branch-protection setting, which only a
+repository admin can change. Confirm one live result from an unrelated pull request and one from a fork pull
+request after pull request 717 merges, then ask an admin to require the check named exactly `docs-snippets`.
+Nothing in the trust model depends on that setting.
+
 ## Tests
 
 ```bash
 npm ci --prefix scripts/llms
-node --test scripts/llms/check-listener-keys.test.mjs scripts/llms/check-doc-links.test.mjs \
-  scripts/llms/snippet-baseline.test.mjs scripts/llms/extract-snippets.test.mjs scripts/llms/generate-llms.test.mjs
+node --test scripts/llms/docs-snippets.test.mjs scripts/llms/check-listener-keys.test.mjs \
+  scripts/llms/check-doc-links.test.mjs scripts/llms/snippet-baseline.test.mjs \
+  scripts/llms/extract-snippets.test.mjs scripts/llms/generate-llms.test.mjs
 ```
 
 Synthetic pages only. The link and CLI tests build throwaway Git repositories and run the CLIs as subprocesses.
+`docs-snippets.test.mjs` stands in for `main`, the pull request and GitHub's test merge with throwaway repositories
+and runs the job's CLI. It covers routing, both trust paths, the three merge methods, the ratchet for any set,
+the checker policy and the output rules.
