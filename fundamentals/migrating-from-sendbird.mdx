@@ -865,6 +865,20 @@ assertNoClashes(sendbirdUsers.map((u) => u.user_id), [SYSTEM_UID]);
 assertNoClashes(groupChannels.map((c) => c.channel_url));
 await assertGroupsAreOurs(groupChannels.map((c) => [toCometChatId(c.channel_url), c.channel_url]), 'sendbirdChannelUrl');
 
+// The job below that lifts bans rewrites temporary-bans.json, and it must not lift a ban an import has saved but not
+// imported yet. bans.lock lets one import or one run of the job work at a time, and goes when the process ends (if the
+// process was killed, delete it). import-running stays from here until an import finishes, so the job also waits after
+// an import that stopped partway.
+try {
+  writeFileSync('bans.lock', '', { flag: 'wx' }); // fails if the file is already there
+} catch (err) {
+  if (err.code === 'EEXIST') throw new Error('An import or the job that lifts bans is running (if neither is, delete bans.lock)');
+  throw err;
+}
+process.on('exit', () => rmSync('bans.lock', { force: true }));
+for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => process.exit(1));
+writeFileSync('import-running', '');
+
 // Claim each uid for its Sendbird user in your table (see Before you start), so the token route never hands it to anyone else.
 // The system user is claimed too, so no one can log in as it. Stops if a uid already belongs to someone else.
 const claims = [[SYSTEM_UID, '(system user)'], ...sendbirdUsers.map((u) => [toCometChatId(u.user_id), u.user_id])];
@@ -913,14 +927,6 @@ const inactive = new Set(sendbirdUsers.filter((u) => u.is_active === false).map(
 // that lifts it. Each group's bans are saved before they're imported, so a run that stops later, even before the
 // message import, still leaves their end times in the file. A later run keeps the bans the file holds, and the time
 // each was first imported: the lifting job looks for changes made in CometChat since then.
-// The job that lifts bans rewrites temporary-bans.json, and it must not lift a ban this run has saved but not imported
-// yet, so the two never run at once: import-running stays until an import finishes, lifting-bans while the job runs.
-const earlierImport = existsSync('import-running'); // left by an import that stopped before it finished
-writeFileSync('import-running', '');
-if (existsSync('lifting-bans')) {
-  if (!earlierImport) rmSync('import-running', { force: true }); // this run saved no bans: the job can still run
-  throw new Error('The job that lifts bans is running: run the import again when it ends (if it is not running, delete lifting-bans)');
-}
 const banKey = (b) => `${b.guid} ${b.uid}`;
 const savedBans = new Map((existsSync('temporary-bans.json') ? JSON.parse(readFileSync('temporary-bans.json', 'utf8')) : [])
   .map((b) => [banKey(b), b]));
@@ -1113,9 +1119,9 @@ the bans already in `temporary-bans.json` and when they were first imported, but
 hasn't ended again, so it can restore a ban someone lifted in CometChat after the first run.
 The job doesn't run while an import is running, or after an import that stopped before it finished: the import keeps a
 file named `import-running` until it ends, so the job can't lift a ban the import is still adding or overwrite bans
-the import has just saved. Run that import again to the end first. While the job runs it keeps `lifting-bans`, and
-neither an import nor a second run of the job starts until it's gone. If the job was stopped partway, delete that
-file.
+the import has just saved. Run that import again to the end first. An import and the job each keep a file named
+`bans.lock` while they run, so only one import or one run of the job works at a time. It goes when the process ends;
+if the process was killed, delete it.
 
 ```js
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -1134,34 +1140,32 @@ async function changedSinceImport(b) {
 }
 
 // Never at the same time as an import, or as another run of this job: an import may still be importing a ban that has
-// ended, and both save bans to this file. Only the run that made lifting-bans removes it.
+// ended, and both save bans to this file. bans.lock goes when the process ends (if it was killed, delete it).
 try {
-  writeFileSync('lifting-bans', '', { flag: 'wx' }); // fails if the file is already there
+  writeFileSync('bans.lock', '', { flag: 'wx' }); // fails if the file is already there
 } catch (err) {
-  if (err.code === 'EEXIST') throw new Error('The job that lifts bans is already running (if it is not, delete lifting-bans)');
+  if (err.code === 'EEXIST') throw new Error('An import or the job that lifts bans is running (if neither is, delete bans.lock)');
   throw err;
 }
-try {
-  if (existsSync('import-running')) {
-    throw new Error('An import is running, or stopped before it finished: run the import to the end, then run this again');
-  }
-  let bans = JSON.parse(readFileSync('temporary-bans.json', 'utf8'));
-  for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
-    try {
-      if (await changedSinceImport(b)) console.log(`${b.uid} in ${b.guid}: the ban was changed in CometChat after the import, so it's left as it is`);
-      else await cometchat('DELETE', `/groups/${b.guid}/bannedusers/${b.uid}`);
-    } catch (err) {
-      // Already lifted (the user may have joined again since), deactivated, or the group was deleted: nothing left to do.
-      if (!['ERR_NOT_A_BANNED_USER', 'ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND', 'ERR_GUID_NOT_FOUND'].includes(err.code)) {
-        console.error(`Couldn't lift the ban on ${b.uid} in ${b.guid}; trying again next time.`, err.message);
-        continue;
-      }
+process.on('exit', () => rmSync('bans.lock', { force: true }));
+for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => process.exit(1));
+if (existsSync('import-running')) {
+  throw new Error('An import stopped before it finished: run the import to the end, then run this again');
+}
+let bans = JSON.parse(readFileSync('temporary-bans.json', 'utf8'));
+for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
+  try {
+    if (await changedSinceImport(b)) console.log(`${b.uid} in ${b.guid}: the ban was changed in CometChat after the import, so it's left as it is`);
+    else await cometchat('DELETE', `/groups/${b.guid}/bannedusers/${b.uid}`);
+  } catch (err) {
+    // Already lifted (the user may have joined again since), deactivated, or the group was deleted: nothing left to do.
+    if (!['ERR_NOT_A_BANNED_USER', 'ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND', 'ERR_GUID_NOT_FOUND'].includes(err.code)) {
+      console.error(`Couldn't lift the ban on ${b.uid} in ${b.guid}; trying again next time.`, err.message);
+      continue;
     }
-    bans = bans.filter((other) => other !== b);
-    writeFileSync('temporary-bans.json', JSON.stringify(bans, null, 2)); // saved after each ban
   }
-} finally {
-  rmSync('lifting-bans', { force: true });
+  bans = bans.filter((other) => other !== b);
+  writeFileSync('temporary-bans.json', JSON.stringify(bans, null, 2)); // saved after each ban
 }
 ```
 
