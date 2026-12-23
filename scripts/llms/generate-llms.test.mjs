@@ -105,6 +105,31 @@ test('build writes an llms.txt with an H1, start-here, indexes and every current
   assert.doesNotMatch(llms, /kit\/v1\//, 'llms.txt links current versions only');
 });
 
+test('keeps legacy maintenance links out of the current product sections', () => {
+  const { root, page, config } = fixture();
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  docs.navigation.products[1].tabs.push({ tab: 'Dashboard', pages: [
+    'dashboard/webhooks-legacy', 'dashboard/webhooks', 'dashboard/widgets-legacy',
+  ] });
+  fs.writeFileSync(path.join(root, 'docs.json'), JSON.stringify(docs));
+  page('dashboard/webhooks-legacy.mdx', 'title: Legacy webhooks');
+  page('dashboard/webhooks.mdx', 'title: Current webhooks');
+  page('dashboard/widgets-legacy.mdx', 'title: Legacy widgets');
+  const maintenancePages = ['dashboard/webhooks-legacy', 'dashboard/widgets-legacy'];
+  const { llms, full, errors } = build(root, { ...config, maintenancePages });
+  assert.deepEqual(errors, []);
+  const [current, maintenance] = full.split('## Legacy maintenance');
+  assert.match(current, /Current webhooks/);
+  assert.match(llms, /dashboard\/webhooks\.md/);
+  for (const p of maintenancePages) {
+    assert.ok(!llms.includes(p), p);
+    assert.ok(!current.includes(p), p);
+    assert.ok(maintenance.includes(p + '.md'), p);
+  }
+  assert.ok(build(root, { ...config, maintenancePages: ['dashboard/missing'] })
+    .errors.some((error) => error.includes('maintenancePages: /dashboard/missing')));
+});
+
 test('build reports stale wiring and dead links', () => {
   const { root, page, config } = fixture();
   page('kit/llms-react-v2.mdx', 'title: idx', '- [gone](/kit/nope)\n- [moved](https://x.test/docs/old.md)\n- [shadowed](/kit/v1/a)');
