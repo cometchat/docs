@@ -115,6 +115,21 @@ test('a missing page, missing anchor, redirect source and missing asset each fai
   ]);
 });
 
+test('a static template-string target gives the same result as the same target quoted', () => {
+  const targets = ['/sdk/javascript/b', '/sdk/javascript/a#repeat-2', '/sdk/javascript/a#explicit-two', '/sdk/javascript/nope',
+    '/sdk/javascript/a#nope', '/sdk/javascript/moved', '/images/missing.png'];
+  const extra = { 'sdk/javascript/a.mdx': `${PAGES['sdk/javascript/a.mdx']}<div id={\`explicit-two\`}></div>\n` };
+  const quoted = reasons(linkCheck(page('# P', ...targets.map((t) => `<Card href="${t}">x</Card>`)), extra));
+  assert.deepEqual(quoted, ['missing_page /sdk/javascript/nope', 'missing_anchor /sdk/javascript/a#nope',
+    'redirect_source /sdk/javascript/moved', 'missing_asset /images/missing.png']);
+  assert.deepEqual(reasons(linkCheck(page('# P', ...targets.map((t) => `<Card href={\`${t}\`}>x</Card>`)), extra)), quoted);
+  assert.deepEqual(reasons(linkCheck(page('# P', ...targets.map((t) => `<Card href={ \`${t}\` }>x</Card>`)), extra)), quoted);
+  // A template with a substitution is not static; a template in inline code, a fence or a comment is not rendered.
+  const ignored = page('# P', '<Card href={`/sdk/javascript/${name}`}>x</Card>', 'Inline `<Card href={`/nowhere-inline`}>` code.',
+    `${T}jsx`, '<Card href={`/nowhere-fence`}>x</Card>', T, '{/* <Card href={`/nowhere-comment`}>x</Card> */}');
+  assert.deepEqual(linksOf(ignored), []);
+});
+
 test('a missing or broken docs.json fails closed', () => {
   for (const docs of [null, '{ not json']) {
     const files = { ...PAGES };

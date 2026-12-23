@@ -91,6 +91,36 @@ test('untyped constructor: a misspelled key fails in every form, in TS and JS', 
   }
 });
 
+test('a handler that can hold several objects has every one checked, in TS and JS', () => {
+  const other = CONNECTION[1];
+  const forms = {
+    conditional: `const h = Math.random() > 0.5 ? { ${VALID}: () => {} } : { ${TYPO}: () => {} };\nnew CometChat.ConnectionListener(h);`,
+    inline: `new CometChat.ConnectionListener(Math.random() > 0.5 ? { ${VALID}: () => {} } : { ${TYPO}: () => {} });`,
+    logical: `const base = Math.random() > 0.5 ? undefined : { ${TYPO}: () => {} };\nnew CometChat.ConnectionListener(base || { ${VALID}: () => {} });`,
+    intersection: `const a = { ${VALID}: () => {} };\nconst b = { ${TYPO}: () => {} };\nnew CometChat.ConnectionListener(Object.assign({}, a, b));`,
+  };
+  const valid = `const h = Math.random() > 0.5 ? { ${VALID}: () => {} } : { ${other}: () => {} };\nnew CometChat.ConnectionListener(h);`;
+  for (const language of ['ts', 'js']) {
+    for (const [form, body] of Object.entries(forms)) {
+      const expected = [`${LISTENER_KEY} ConnectionListener ${TYPO}`];
+      assert.deepEqual(keys(check(language, `${IMPORT}${body}`)), expected, `${language} ${form} import`);
+      assert.deepEqual(keys(check(language, `// fixture: loggedIn\n${body}`, 'loggedIn')), expected, `${language} ${form} fixture`);
+      assert.deepEqual(keys(check(language, body)), expected, `${language} ${form} fallback`);
+    }
+    assert.deepEqual(keys(check(language, `${IMPORT}${valid}`)), [], `${language} valid import`);
+    assert.deepEqual(check(language, `// fixture: loggedIn\n${valid}`, 'loggedIn'), [], `${language} valid fixture`);
+  }
+  // The misspelled key is reported where it is written, once per place.
+  const two = check('ts', `${IMPORT}const h = Math.random() > 0.5\n  ? { ${TYPO}: () => {} }\n  : { ${VALID}: () => {}, ${TYPO}: () => {} };\nnew CometChat.ConnectionListener(h);`);
+  assert.deepEqual(listener(two).map((d) => [d.code, d.line]), [[LISTENER_KEY, 2], [LISTENER_KEY, 3]]);
+  // A typed position: the compiler sees no excess key in a variable, so the validator reports it.
+  const typed = check('ts', `import { WSConnectionListener } from "${SDK}";\nconst h = Math.random() > 0.5 ? { ${VALID}: () => {} } : { ${TYPO}: () => {} };\nnew WSConnectionListener("x", h);`);
+  assert.deepEqual(keys(typed), [`${LISTENER_KEY} WSConnectionListener ${TYPO}`]);
+  // A member that may be any value cannot be listed.
+  const maybeAny = `${IMPORT}const h: { ${VALID}: () => void } | any = {};\nnew CometChat.ConnectionListener(h);`;
+  assert.deepEqual(keys(check('ts', maybeAny)), [`${LISTENER_DYNAMIC} ConnectionListener`]);
+});
+
 test('the diagnostic sits on the key, block-relative, with the class and key as its message', () => {
   const [d] = listener(check('ts', `${IMPORT}new CometChat.ConnectionListener({\n  ${TYPO}: () => {},\n});`));
   assert.deepEqual(d, { code: LISTENER_KEY, line: 2, character: 2, message: `ConnectionListener ${TYPO}` });

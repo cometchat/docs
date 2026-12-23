@@ -149,20 +149,32 @@ export function listenerDiagnostics(ts, { program, sourceFile, compilerDiagnosti
           return;
         }
         if (!names) return;
+        // Every type the argument can hold: each member of a union, an intersection as one object.
         const type = checker.getTypeAtLocation(arg);
-        if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || checker.getIndexInfosOfType(type).length) {
+        const parts = type.isUnion() ? type.types : [type];
+        if (parts.some((t) => t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || checker.getIndexInfosOfType(t).length)) {
           if (!reportedIn(arg)) add(LISTENER_DYNAMIC, arg, rule.name);
           return;
         }
-        if (!(type.flags & ts.TypeFlags.Object) || checker.getSignaturesOfType(type, ts.SignatureKind.Call).length
-          || checker.isArrayType(type)) return;
-        for (const property of checker.getPropertiesOfType(type)) {
-          if (names.has(property.name)) continue;
-          const decl = (property.declarations ?? []).find((d) => d.getSourceFile() === sourceFile);
-          const at = decl ? (decl.name ?? decl) : arg;
-          if (decl && keyReported(at)) continue;
-          add(LISTENER_KEY, at, `${rule.name} ${property.name}`);
+        // An unknown key once per place it is written in the block; a key with no such place (one the compiler adds
+        // to a union member) once, on the argument.
+        const unknown = new Map();
+        for (const part of parts) {
+          if (!(part.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection))
+            || checker.getSignaturesOfType(part, ts.SignatureKind.Call).length || checker.isArrayType(part)) continue;
+          for (const property of checker.getPropertiesOfType(part)) {
+            if (names.has(property.name)) continue;
+            if (!unknown.has(property.name)) unknown.set(property.name, new Set());
+            for (const d of property.declarations ?? []) if (d.getSourceFile() === sourceFile) unknown.get(property.name).add(d.name ?? d);
+          }
         }
+        const found = [];
+        for (const [name, places] of unknown) {
+          if (places.size === 0) found.push({ at: arg, name });
+          for (const at of places) if (!keyReported(at)) found.push({ at, name });
+        }
+        found.sort((a, b) => a.at.getStart(sourceFile) - b.at.getStart(sourceFile) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        for (const { at, name } of found) add(LISTENER_KEY, at, `${rule.name} ${name}`);
       });
     }
     ts.forEachChild(node, visit);

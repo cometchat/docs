@@ -46,10 +46,14 @@ export function gitSource(repo, commit) {
 
 const blank = (s) => s.replace(/[^\n]/g, ' ');
 
+// A static template string that is a JSX attribute's whole value (`href={`/page`}`) is rendered, not inline code.
+const isAttributeTemplate = (line, span, ticks, at) => ticks.length === 1 && !span.includes('${')
+  && /\b[\w-]+\s*=\s*\{\s*$/.test(line.slice(0, at)) && /^\s*\}/.test(line.slice(at + span.length));
+
 /**
  * The page with everything that is not rendered prose blanked to spaces, so offsets and lines stay: the
  * frontmatter, fenced and folded code (as extract-snippets.mjs finds it), `{/* … *\/}` and `<!-- … -->` comments,
- * and inline code spans.
+ * and inline code spans. A static template string that is a JSX attribute's whole value stays.
  */
 export function proseOf(text) {
   const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
@@ -64,7 +68,8 @@ export function proseOf(text) {
   const joined = masked.join('\n')
     .replace(/\{\/\*[\s\S]*?\*\/\}/g, blank)
     .replace(/<!--[\s\S]*?-->/g, blank);
-  return joined.split('\n').map((l) => l.replace(/(`+)(?:(?!\1)[\s\S])*?\1/g, blank)).join('\n');
+  return joined.split('\n').map((l) => l.replace(/(`+)(?:(?!\1)[\s\S])*?\1/g, (span, ticks, at) => (
+    isAttributeTemplate(l, span, ticks, at) ? span : blank(span)))).join('\n');
 }
 
 const lineAt = (text, offset) => {
@@ -156,7 +161,7 @@ export function headingsOf(text) {
   return out;
 }
 
-const ID_ATTRIBUTE = /\bid\s*=\s*(?:"([^"]*)"|'([^']*)'|\{\s*"([^"]*)"\s*\}|\{\s*'([^']*)'\s*\})/g;
+const ID_ATTRIBUTE = /\bid\s*=\s*(?:"([^"]*)"|'([^']*)'|\{\s*"([^"]*)"\s*\}|\{\s*'([^']*)'\s*\}|\{\s*`([^`$]*)`\s*\})/g;
 
 /** Every anchor a page renders from its own text: heading ids and explicit `id` attributes in its prose. */
 export function anchorsOf(text) {
