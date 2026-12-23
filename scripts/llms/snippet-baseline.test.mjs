@@ -519,6 +519,60 @@ for (const form of ['ordinary', 'opaque']) {
   });
 }
 
+test('CLI: the resolved set stays an empty tracked file; deleting it never reopens the bootstrap set', () => {
+  const t = makeRepo();
+  const b = t.commit('pages');
+  const captured = captureInto(t, b);
+  const c0 = commitBaseline(t, captured.jsonl, captured.meta, 'baseline');
+  const digest = sha256(captured.jsonl);
+  const boot = ['--bootstrap-ref', c0, '--bootstrap-digest', digest];
+  t.write('sdk/javascript/public-page.mdx', PASSING);
+  t.write('sdk/javascript/hidden-area.mdx', PASSING);
+  const fixed = t.commit('every example fixed');
+  const resolved = captureInto(t, fixed);
+  assert.equal(resolved.jsonl, '');
+
+  // Deleting the file, with or without its metadata, is rejected even when every example passes.
+  fs.rmSync(path.join(t.repo, BASELINE_PATH));
+  t.write(META_PATH, resolved.meta);
+  const deleted = t.commit('baseline file deleted');
+  fs.rmSync(path.join(t.repo, META_PATH));
+  const bothDeleted = t.commit('baseline and metadata deleted');
+  for (const source of [deleted, bothDeleted]) {
+    const r = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', source, '--base-ref', c0, ...boot]);
+    assert.deepEqual([r.status, r.stdout, r.stderr], [2, '', 'snippet-baseline: error baseline_removed\n']);
+  }
+
+  // An empty file with current metadata is the resolved set, and works as the next trusted base.
+  const empty = commitBaseline(t, '', resolved.meta, 'empty baseline');
+  const accepted = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', empty, '--base-ref', c0]);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  const next = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', t.commit('next revision'), '--base-ref', empty, ...boot]);
+  assert.equal(next.status, 0, next.stderr);
+
+  // Restoring the old failures and exceptions on top of the empty set is an addition, bootstrap or not.
+  const restore = () => {
+    t.write('sdk/javascript/public-page.mdx', page('# Public', `${T}ts`, 'console.log(SENSITIVE_PUBLIC_NAME);', T, `${T}ts`, 'const fine = 1;', T, ''));
+    t.write('sdk/javascript/hidden-area.mdx', page('# Hidden', `${T}ts`, 'SECRET_ONE; SECRET_TWO;', T, ''));
+    return commitBaseline(t, captured.jsonl, captured.meta, 'old failures and exceptions restored');
+  };
+  const regrown = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', restore(), '--base-ref', empty, ...boot]);
+  assert.equal(regrown.status, 1);
+  assertSafe(regrown);
+  assert.deepEqual(regrown.stdout.trim().split('\n').map((l) => l.split(' ')[0]), ['added_exception', 'added_exception']);
+
+  // A base that once held the baseline and lost it fails closed; the bootstrap is only for a base that predates it.
+  fs.rmSync(path.join(t.repo, BASELINE_PATH));
+  fs.rmSync(path.join(t.repo, META_PATH));
+  t.write('sdk/javascript/public-page.mdx', PASSING);
+  t.write('sdk/javascript/hidden-area.mdx', PASSING);
+  const lost = t.commit('base lost the baseline');
+  const reopened = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', restore(), '--base-ref', lost, ...boot]);
+  assert.deepEqual([reopened.status, reopened.stdout, reopened.stderr], [2, '', 'snippet-baseline: error baseline_removed\n']);
+  const predates = run(BASELINE_CLI, ['verify', '--repo', t.repo, '--source-ref', c0, '--base-ref', b, ...boot]);
+  assert.equal(predates.status, 0, predates.stderr);
+});
+
 test('CLI: compiler tracing stays silent in both tools, including before failed classification', () => {
   const t = makeRepo();
   const b = t.commit('pages');

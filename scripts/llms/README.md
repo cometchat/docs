@@ -177,10 +177,13 @@ node scripts/llms/snippet-baseline.mjs verify --source-ref HEAD --base-ref origi
 
 `verify` needs no classifier. It checks the pages at `--source-ref` and compares three sets:
 
-- the **trusted** baseline: the file at `--base-ref`. When that revision has no baseline, the file at
-  `--bootstrap-ref`, accepted only if its SHA-256 equals `--bootstrap-digest`. Neither: `trusted_base_unavailable`.
-  The trusted metadata must match the trusted baseline, the installed versions, the config and the lock;
-- the **proposed** baseline: the file at `--proposed-ref` (default `--source-ref`); none means empty;
+- the **trusted** baseline: the file at `--base-ref`. When that revision has no baseline and its history never had
+  one, the file at `--bootstrap-ref`, accepted only if its SHA-256 equals `--bootstrap-digest`. Neither:
+  `trusted_base_unavailable`. A base whose history had the baseline or its metadata but lost them stops with
+  `baseline_removed`. The trusted metadata must match the trusted baseline, the installed versions, the config and
+  the lock;
+- the **proposed** baseline: the file at `--proposed-ref` (default `--source-ref`). It must exist: with no
+  exceptions left it is an empty file. A missing file stops with `baseline_removed`;
 - the **current** failures.
 
 | Output | When |
@@ -225,7 +228,9 @@ Use the exact bootstrap revision recorded with the baseline digest in the mainta
 trusted configuration, never from the branch under review. A check of a branch whose base has no baseline passes
 that revision as `--bootstrap-ref` and the digest above as `--bootstrap-digest`. Without a trusted base or that
 exact bootstrap artifact, verification fails. Once initialized, the set can only shrink: no later change adds a
-record or diagnostic, even while a branch's base predates the bootstrap revision.
+record or diagnostic, even while a branch's base predates the bootstrap revision. When the last exception goes,
+`snippet-baseline.jsonl` stays as an empty file with its metadata. Deleting it is rejected, and a base that lost it
+never falls back to the bootstrap set.
 
 ## Tests
 

@@ -337,12 +337,20 @@ export function capture({ repo, sourceRef, classifier, configPath = CONFIG_PATH 
 
 // ---------------------------------------------------------------------------------------------------- Verify
 
-/** The trusted baseline and metadata: the base revision's files, else the bootstrap commit's, checked by digest. */
+/** True when any commit reachable from `commit` added, changed or deleted `path`. */
+const hadFile = (repo, commit, path) => git(repo, ['rev-list', '-1', commit, '--', path]).trim() !== '';
+
+/**
+ * The trusted baseline and metadata: the base revision's files, else the bootstrap commit's, checked by digest.
+ * The bootstrap is only for a base that predates the baseline: a base whose history ever held either file has been
+ * initialized, so a missing file there fails closed instead of restoring the bootstrap set.
+ */
 export function loadTrusted({ repo, baseRef, bootstrapRef, bootstrapDigest }) {
   if (baseRef) {
     const commit = resolveCommit(repo, baseRef);
     const text = readAt(repo, commit, BASELINE_PATH);
     if (text !== null) return { text, records: parseBaseline(text), meta: readAt(repo, commit, META_PATH) };
+    if (hadFile(repo, commit, BASELINE_PATH) || hadFile(repo, commit, META_PATH)) throw new SafeError('baseline_removed');
   }
   if (bootstrapRef && bootstrapDigest) {
     const commit = resolveCommit(repo, bootstrapRef);
@@ -401,13 +409,15 @@ export function verify({ repo, sourceRef = 'HEAD', proposedRef = sourceRef, base
   if (trusted.meta === null) throw new SafeError('trusted_base_unavailable');
   checkTrustedMeta(trusted, pins, configPath);
   const proposedCommit = resolveCommit(repo, proposedRef);
+  // The file stays tracked once the last exception goes: an empty file is the initialized empty set.
   const proposedText = readAt(repo, proposedCommit, BASELINE_PATH);
-  const proposed = proposedText === null ? new Map() : parseBaseline(proposedText);
+  if (proposedText === null) throw new SafeError('baseline_removed');
+  const proposed = parseBaseline(proposedText);
   const { failures, counts } = runCheck({ repo, commit: resolveCommit(repo, sourceRef), config });
   const current = new Map(failures.map((f) => [f.id, { id: f.id, diagnostics: f.diagnostics.map((d) => d.key) }]));
   const violations = compareBaselines({ trusted: trusted.records, proposed, current });
   if (!violations.length) {
-    checkProposedMeta(readAt(repo, proposedCommit, META_PATH), { text: proposedText ?? '', records: proposed }, pins, config, configPath, counts);
+    checkProposedMeta(readAt(repo, proposedCommit, META_PATH), { text: proposedText, records: proposed }, pins, config, configPath, counts);
   }
   return { lines: renderViolations(violations, trusted.records), ok: violations.length === 0, matched: current.size };
 }
