@@ -148,16 +148,19 @@ export function parseAnchor(text) {
 
 const entryOf = (anchor, set) => (Object.hasOwn(anchor.sets, set) ? anchor.sets[set] : null);
 
-/** The trust path is decided by the base commit alone: `base` when it has the anchor, else `bootstrap`. */
-export const trustPath = (repo, base) => (has(repo, base, ANCHOR_PATH) ? 'base' : 'bootstrap');
+/**
+ * The trust path is decided by the base commit alone: `base` when it has the anchor, else `bootstrap`. `anchorPath`
+ * names the anchor file; by default this job's, snippet-bootstrap.json. Each anchor file decides its own path.
+ */
+export const trustPath = (repo, base, anchorPath = ANCHOR_PATH) => (has(repo, base, anchorPath) ? 'base' : 'bootstrap');
 
 /**
  * The branch's copy of the anchor, on the base path: never trusted, only checked against the base's copy. Every base
  * entry stays, with the same artifact and bootstrap record; its `sha256` must equal the artifact in the checked tree.
  * An entry the branch adds is ignored: it grants nothing until it is on the base.
  */
-function checkBranchAnchor(repo, head, trusted) {
-  const text = textAt(repo, head, ANCHOR_PATH);
+function checkBranchAnchor(repo, head, trusted, anchorPath) {
+  const text = textAt(repo, head, anchorPath);
   if (text === null) throw new SafeError('anchor_changed');
   let proposed;
   try {
@@ -191,21 +194,23 @@ function ensureCommit(repo, commit) {
  * Bootstrap path, only for BOOTSTRAP_PR with a base that has no anchor and none of the artifacts: the checked
  * tree's anchor, whose digests are the authority; the bootstrap commit is only where the bytes are, fetched only when
  * the artifact no longer equals the bootstrap artifact. `trustFiles` are further files the base must not have on
- * the bootstrap path. Returns `{ path, artifact, baseRef }` or `{ path, artifact, bootstrapRef, bootstrapDigest }`.
+ * the bootstrap path. `anchorPath` names the anchor file, by default snippet-bootstrap.json; it is always a
+ * constant of the calling check, never an input. Returns `{ path, artifact, baseRef }` or
+ * `{ path, artifact, bootstrapRef, bootstrapDigest }`.
  */
-export function trustFor({ repo, base, head, repository, pullRequest, set, trustFiles = [] }) {
-  if (trustPath(repo, base) === 'base') {
-    const trusted = parseAnchor(textAt(repo, base, ANCHOR_PATH));
+export function trustFor({ repo, base, head, repository, pullRequest, set, trustFiles = [], anchorPath = ANCHOR_PATH }) {
+  if (trustPath(repo, base, anchorPath) === 'base') {
+    const trusted = parseAnchor(textAt(repo, base, anchorPath));
     const entry = entryOf(trusted, set);
     if (!entry) throw new SafeError('trusted_anchor_missing');
     const digest = digestAt(repo, base, entry.artifact);
     if (digest === null) throw new SafeError('trusted_anchor_missing');
     if (digest !== entry.sha256) throw new SafeError('trusted_anchor_mismatch');
-    checkBranchAnchor(repo, head, trusted);
+    checkBranchAnchor(repo, head, trusted, anchorPath);
     return { path: 'base', artifact: entry.artifact, baseRef: base };
   }
   if (repository !== BOOTSTRAP_PR.repository || pullRequest !== BOOTSTRAP_PR.number) throw new SafeError('trusted_anchor_missing');
-  const text = textAt(repo, head, ANCHOR_PATH);
+  const text = textAt(repo, head, anchorPath);
   if (text === null) throw new SafeError('trusted_anchor_missing');
   const anchor = parseAnchor(text);
   const artifacts = [...Object.values(anchor.sets).map((e) => e.artifact), ...trustFiles];

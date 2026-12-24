@@ -339,9 +339,10 @@ when it touches `sdk/javascript/` (any depth), `scripts/llms/`, `docs.json`, one
 pages (`sdk/reference/messages.mdx`, `entities.mdx`, `auxiliary.mdx`, `calls.mdx`), the workflow, or a
 `snippets/` file that a corpus page imports. A pull request that changes nothing relevant passes with `nothing
 relevant changed`, without installing or reading any trust data. `--route` prints `relevant=` and `tests=` for
-the workflow. The four tooling test files (this file's Tests list, without the extractor and generator tests,
+the workflow. The five tooling test files (this file's Tests list, without the extractor and generator tests,
 which `llms-check.yml` runs) run only when `scripts/llms/` or the workflow changed. A relevant pull request then
-installs the lock and runs `verify` for the corpus at the test merge. The log prints counts, never path lists.
+installs the lock and runs `verify` for the corpus at the test merge, then the Quick Reference check (below).
+The log prints counts, never path lists.
 
 **The anchor.** `snippet-bootstrap.json` names the trusted digest of each exception set:
 
@@ -395,16 +396,126 @@ repository admin can change. Confirm one live result from an unrelated pull requ
 request after pull request 717 merges, then ask an admin to require the check named exactly `docs-snippets`.
 Nothing in the trust model depends on that setting.
 
+## Quick Reference check
+
+`check-quick-reference.mjs` is the job's second step. It reads every Quick Reference block of the immediate
+`sdk/javascript/*.mdx` pages (old-version folders are not read): an `<Accordion>` titled "AI Integration Quick
+Reference" or "Quick reference", or a heading with either title, which runs to the next heading of the same or a
+higher level. A title inside a fence or an MDX comment is not a block. An unclosed accordion, a block inside a
+block, or a fence or comment that never closes inside one is `malformed_block`.
+
+```bash
+node scripts/llms/check-quick-reference.mjs --base <sha> --head <sha> --pr-head <sha> \
+  --repository <owner/name> --pull-request <number> [--repo <dir>]
+```
+
+The arguments, the test-merge check (`checkout_mismatch`) and the routing are the first step's: a pull request
+that changes nothing relevant passes with `nothing relevant changed` before any trust data, compiler or typings is
+read. Exit 0 clean, 1 anything else.
+
+**What it checks.** Table cells, prose lines, inline code and fences in each block, against the SDK the facts file
+selects (`scripts/llms/facts/javascript.json`, through the pin check: a package, lock or install that disagrees
+stops with `sdk_version_mismatch`). Typings come from `read-typings.mjs`.
+
+- **Names.** `CometChat.x`, class aliases (`CometChat.ConversationsRequestBuilder`), constructors, builder chains
+  through `build()`'s declared return type, instances named after their class (`conversationsRequest`), and
+  `Owner.method()` shorthand for an instance method. A name with no receiver (`.setLimit()`, `fetchNext()`)
+  resolves through the class the same cell names last, then the cell, then the block, then the `CometChat`
+  facade; a `.x()` span continues the previous span's chain (`.build()` → `.fetchNext()`). Failures:
+  `unknown_name` (declared nowhere), `wrong_owner` (only on another class), `ambiguous_owner` (two classes in
+  context declare it differently), `unresolved_owner` (no class in context has it). Names the page declares in its
+  own JS/TS fences, standard JavaScript names, label spans of plain words and key paths with no call
+  (`file.size.max`) are not SDK names. Prose that says a name is absent doesn't exempt it.
+- **Limits and defaults.** A claim (`maximum 50`, `up to fifty`, `default 100 MB`, `is required`, `no default`)
+  binds to the facts row of its subject: the owner and method it names, or a setting the row names
+  (`value.setting`). `BINDINGS` in the script holds keys and property names only, never values. A value that
+  differs is `fact_mismatch`; a property the row doesn't have is `wrong_property`; a non-numeric default with no
+  row is `unmapped_default`. Units are converted (`MB` against `defaultBytes`). Every other number, including
+  example arguments, arithmetic and comments, needs an allowlist record.
+- **Server label.** A claim bound to a `serverSide: true` row needs `(enforced by the server)` after it in the same
+  clause: `server_label_missing`. Another cell's label doesn't count.
+- **Versions.** A version literal (`1.2.3`, `v1.2`) in text, a table, code or a comment is `sdk_version`. Link
+  targets aren't read, so a versioned link target that prints no version passes. A version is never a number, so
+  no allowlist record can cover it.
+
+**Exceptions.** Two sets, each removal-only, compared on its own by `compareBaselines` and printed by
+`renderViolations` (snippet-baseline.mjs):
+
+- `quick-reference-baseline.jsonl`, one record per failure: `{ id, kind, file, line, reason, owner, diagnostics }`,
+  or `{ id, diagnostics, reason, owner }` when the capture's classifier makes it hash-only. The id hashes the
+  rule, the page, the subject (owner and name, or fact property and value) and its occurrence among identical
+  failures on that page, never a line: a line shift keeps it, a changed value is a new one.
+- `quick-reference-allowlist.json`, one record per number with no fact row: `{ id, page, context, literal,
+  occurrence, reason, owner, diagnostics }` or the hash-only form. The id is recomputed from `page`, `context`,
+  `literal` and `occurrence` when the file is read; a stored id that disagrees stops with
+  `allowlist_identity_mismatch`. Allowlist records have no `file`, so their content never reaches the output.
+
+An added identity fails (`added_exception`), with or without a matching new failure; a record whose failure is
+gone fails (`stale_exception`) until it is deleted; a new failure fails (`new_failure`). Output lines start with
+the set: `baseline new_failure <id>`. A location is printed only from a trusted record.
+
+**The anchor.** `quick-reference-bootstrap.json` has the first step's schema and exactly three entries:
+`quick-reference-baseline`, `quick-reference-allowlist` and `quick-reference-metadata`, for the two sets and
+`quick-reference-baseline.meta.json`, all with one `bootstrap.commit`. The script calls the shared `trustFor` of
+run-docs-snippets.mjs once per entry with this file's path (a constant; no flag, variable or input selects an
+anchor), then requires: the same trust path for all three; exactly these entries and artifacts in the trusted copy
+and, on the base path, in the branch's copy (`malformed_anchor`, `anchor_changed`); one capture commit; the
+manifest's `sha256` equal to its `bootstrap.sha256`, and the manifest's recorded baseline and allowlist digests
+equal to those entries' `bootstrap.sha256` (`trusted_anchor_mismatch`); and, when any set needed the capture
+commit, all three artifacts there hashing to their `bootstrap.sha256`. It prints
+`quick_reference_trust_path=base` or `quick_reference_trust_path=bootstrap`. The two anchors are independent:
+each file decides its own check's path, and neither is ever read for the other.
+
+`bootstrap` is the one-time record of the capture and is never edited: not on either path, not before pull
+request 717 merges and not after. On the bootstrap path the job can't tell a repointed `bootstrap.commit` that
+holds the same bytes from the recorded one, so review keeps it fixed: the reviewer recomputes the three digests at
+the recorded commit and checks that the anchor's commit changes no other file, and the owner repeats that on pull
+request 717's final head before marking it ready. If the capture commit is unavailable before the merge, the check
+fails with `trusted_base_unavailable`: stop, and return the ticket for a reviewed recovery revision. Never point
+`bootstrap.commit` somewhere else.
+
+**Removing a resolved exception** changes two files in one pull request: the record leaves its set, and that
+set's anchor entry gets the new `sha256` (the job prints `anchor_digest_mismatch <set> <digest>`). The manifest and
+its entry never change. Recovery when `main`'s trust data disagrees is the first step's.
+
+**Capture** (once, by a maintainer, at a recorded commit):
+
+```bash
+node scripts/llms/check-quick-reference.mjs capture --source-ref <commit> --classifier <executable> --out-dir <dir>
+```
+
+The classifier is the first step's contract (`{"items":[{id, path, texts}]}` in, `{"opaque":[ids]}` out) and
+stays private; without a valid one the capture stops. The manifest records the source commit, the identity
+version, the corpus, the digests of the checker, the reader, the facts file and both sets, and counts. It holds no
+time and no SDK version, and selects nothing.
+
+## Signature rows
+
+```bash
+node scripts/llms/print-signatures.mjs --method CometChat.login --method ConversationsRequestBuilder.setLimit \
+  --method MessagesRequestBuilder.setUpdatedAfter --out <file.md>
+```
+
+One Markdown table row per declared overload, from the typings the facts file selects: the method as a code
+span, then its declared signature as a code span. Requests are sorted and deduplicated, overloads keep declaration order, `|` is escaped as `\|`, and
+the file ends with one newline, so a second run changes no bytes. A missing member is `method_not_found` and a
+member declared both static and on instances `method_ambiguous` (exit 1). A signature is printed as declared: a
+broad declaration (`static login(...args: any): Promise<User>`) is never replaced by inferred overloads, and a
+runtime caveat never changes a declared type (`setUpdatedAfter(updatedAt: string): this`); a page states caveats
+in its own words, beside the row.
+
 ## Tests
 
 ```bash
 npm ci --prefix scripts/llms
 node --test scripts/llms/docs-snippets.test.mjs scripts/llms/check-listener-keys.test.mjs \
   scripts/llms/check-doc-links.test.mjs scripts/llms/snippet-baseline.test.mjs \
-  scripts/llms/extract-snippets.test.mjs scripts/llms/generate-llms.test.mjs
+  scripts/llms/quick-reference.test.mjs scripts/llms/extract-snippets.test.mjs scripts/llms/generate-llms.test.mjs
 ```
 
 Synthetic pages only. The link and CLI tests build throwaway Git repositories and run the CLIs as subprocesses.
 `docs-snippets.test.mjs` stands in for `main`, the pull request and GitHub's test merge with throwaway repositories
 and runs the job's CLI. It covers routing, both trust paths, the three merge methods, the ratchet for any set,
-the checker policy and the output rules.
+the checker policy and the output rules. `quick-reference.test.mjs` does the same for the Quick Reference check:
+discovery, names, facts, the server label, versions, signature rows, both trust paths, the three merge methods,
+the two anchors side by side, and the output rules.
