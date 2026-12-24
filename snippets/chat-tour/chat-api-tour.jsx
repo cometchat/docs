@@ -39,6 +39,10 @@ export const ChatApiTour = () => {
   const LOGIN_KEY = `cometchat-api-tour:login:${TOUR_CONFIG.appId}`;
   const SAVE_TTL_MS = 24 * 60 * 60 * 1000;
   const HIDDEN_GRACE_MS = 45 * 1000; // how long a hidden tab stays signed in
+  // Usage limits for the shared demo: free-text messages per try, and restarts per minute.
+  const MAX_COMPOSER_MESSAGES = 20;
+  const MAX_RESTARTS_PER_MINUTE = 3;
+  const SHARED_NOTE = "Shared demo: everyone trying the tour signs in as the same demo user on a dedicated demo app, so don't type anything private.";
   const useSessions = !!TOUR_CONFIG.sessionUrl && !/^YOUR_/.test(TOUR_CONFIG.sessionUrl);
   const configured =
     !!TOUR_CONFIG.appId && !/^YOUR_/.test(TOUR_CONFIG.appId) &&
@@ -65,6 +69,9 @@ export const ChatApiTour = () => {
   const [mobileTab, setMobileTab] = useState("code");
   const [copied, setCopied] = useState("");
   const [draft, setDraft] = useState("");
+  const [composerSent, setComposerSent] = useState(0); // free-text messages sent in this try
+  const [restartWait, setRestartWait] = useState(false); // restarted too often: wait a moment
+  const restartTimes = useRef([]);
 
   const sdk = useRef(null);
   const guidRef = useRef("tour-" + Math.random().toString(36).slice(2, 10));
@@ -517,9 +524,12 @@ export const ChatApiTour = () => {
       ],
       title: "Connect a user",
       body: (
+        <>
+        {!useSessions && <p className="cct-shared-note" role="note">{SHARED_NOTE}</p>}
         <p>
           Everything starts with the SDK. <code>CometChat.init</code> points it at your app and region, and <code>CometChat.login</code> authenticates a user. With <code>autoEstablishSocketConnection(false)</code> you decide when the WebSocket that delivers real-time events opens: <code>CometChat.connect()</code> opens it and <code>CometChat.disconnect()</code> closes it. This page signs the demo user in {useSessions ? "when you run this step" : "when it opens"} and connects when you run this step. It disconnects and signs out when you leave the page or spend a while on another tab, and picks up again when you come back.
         </p>
+        </>
       ),
       file: "connect.js",
       run: "Connect",
@@ -975,8 +985,9 @@ const reasons = await CometChat.getFlagReasons();
 
   const sendFromComposer = async () => {
     const text = draft.trim();
-    if (!sdk.current || !group || !text) return;
+    if (!sdk.current || !group || !text || composerSent >= MAX_COMPOSER_MESSAGES) return;
     setDraft("");
+    setComposerSent((n) => n + 1);
     try {
       await ensureOnline();
       const CC = sdk.current;
@@ -1104,6 +1115,7 @@ const reasons = await CometChat.getFlagReasons();
       setReaction(saved.reaction || REACTIONS[0]);
       setEvents(saved.events || []);
       setListening(!!saved.listening);
+      setComposerSent(saved.composerSent || 0);
     }
     setHydrated(true);
     const resume = fresh && configured && saved.results && saved.results.connect;
@@ -1190,10 +1202,11 @@ const reasons = await CometChat.getFlagReasons();
       reaction,
       events,
       listening,
+      composerSent,
       firstMessageId: firstMessageId.current,
       statuses,
     });
-  }, [hydrated, results, step, open, me, group, messages, threadOf, reaction, events, listening]);
+  }, [hydrated, results, step, open, me, group, messages, threadOf, reaction, events, listening, composerSent]);
 
   useEffect(() => {
     return () => {
@@ -1220,6 +1233,19 @@ const reasons = await CometChat.getFlagReasons();
 
   // Start over with a clean slate: a brand-new group, an empty preview and step 1. The previous
   // try's group is deleted (best effort) so nothing from it can show up again.
+  // The restart buttons: at most MAX_RESTARTS_PER_MINUTE a minute, so the shared demo app isn't flooded.
+  const userRestart = () => {
+    const now = Date.now();
+    restartTimes.current = restartTimes.current.filter((t) => now - t < 60000);
+    if (restartTimes.current.length >= MAX_RESTARTS_PER_MINUTE) {
+      setRestartWait(true);
+      setTimeout(() => setRestartWait(false), 60000 - (now - restartTimes.current[0]));
+      return;
+    }
+    restartTimes.current.push(now);
+    restart();
+  };
+
   const restart = () => {
     const CC = sdk.current;
     const old = groupRef.current;
@@ -1262,6 +1288,7 @@ const reasons = await CometChat.getFlagReasons();
     setEvents([]);
     setListening(false);
     setDraft("");
+    setComposerSent(0);
     setMobileTab("code");
     setStep(0);
   };
@@ -1416,6 +1443,8 @@ const reasons = await CometChat.getFlagReasons();
             )}
             {list.map((m) => bubble(m, !!threadOf))}
           </div>
+          {!useSessions && <div className="cct-shared-inline">Shared demo: don't type anything private.</div>}
+          {composerSent >= MAX_COMPOSER_MESSAGES && <div className="cct-shared-inline">Message limit for this try reached. Restart the tour to keep chatting.</div>}
           <form
             className="cct-composer"
             onSubmit={(e) => {
@@ -1423,8 +1452,15 @@ const reasons = await CometChat.getFlagReasons();
               sendFromComposer();
             }}
           >
-            <input value={draft} onChange={(e) => onDraft(e.target.value)} placeholder={threadOf ? "Reply in thread" : "Type a message"} aria-label="Message" />
-            <button type="submit" disabled={!draft.trim()} aria-label="Send">➤</button>
+            <input
+              value={draft}
+              onChange={(e) => onDraft(e.target.value)}
+              placeholder={composerSent >= MAX_COMPOSER_MESSAGES ? "Message limit reached" : useSessions ? (threadOf ? "Reply in thread" : "Type a message") : "Shared demo: nothing private"}
+              aria-label="Message"
+              maxLength={500}
+              disabled={composerSent >= MAX_COMPOSER_MESSAGES}
+            />
+            <button type="submit" disabled={!draft.trim() || composerSent >= MAX_COMPOSER_MESSAGES} aria-label="Send">➤</button>
           </form>
         </div>
       );
@@ -1498,6 +1534,12 @@ html.dark .cct-page{background:#08090c;color:#e5e7eb}
 html.dark .cct-panel{background:#0f1117;border-color:rgba(255,255,255,.08)}
 .cct-side{padding:16px}
 .cct-eyebrow{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#6b7280;font-weight:600}
+.cct-shared-badge{display:inline-block;margin-left:8px;padding:1px 7px;border-radius:999px;background:#fff4e5;color:#92400e;font-size:10px;letter-spacing:.06em;vertical-align:1px}
+html.dark .cct-shared-badge{background:rgba(251,191,36,.15);color:#fcd34d}
+.cct-shared-note{margin:0 0 12px;padding:8px 12px;border-radius:8px;background:#fff8eb;border:1px solid #fde3b0;color:#7c4a03;font-size:13px;line-height:1.45}
+html.dark .cct-shared-note{background:rgba(251,191,36,.08);border-color:rgba(251,191,36,.25);color:#fcd34d}
+.cct-shared-inline{padding:4px 12px 0;font-size:11.5px;color:#92400e;text-align:center}
+html.dark .cct-shared-inline{color:#fcd34d}
 .cct-progress{display:flex;justify-content:space-between;font-size:13px;color:#4b5563;margin:10px 0 6px}
 .cct-bar{height:3px;background:#eceef2;border-radius:3px;margin-bottom:12px;overflow:hidden}
 .cct-bar span{display:block;height:100%;background:#6852D6;transition:width .3s}
@@ -1684,8 +1726,8 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
           {/* Steps */}
           <aside className="cct-panel cct-side">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span className="cct-eyebrow">Chat API tour</span>
-              <button type="button" className="cct-reset" onClick={restart} disabled={done === 0 || anyRunning} aria-label="Restart the tour" title="Restart the tour">
+              <span className="cct-eyebrow">Chat API tour{!useSessions && <span className="cct-shared-badge">Shared demo</span>}</span>
+              <button type="button" className="cct-reset" onClick={userRestart} disabled={done === 0 || anyRunning || restartWait} aria-label="Restart the tour" title={restartWait ? "Restarted several times in a row: try again in a minute" : "Restart the tour"}>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M3 12a9 9 0 1 0 3-6.7" />
                   <path d="M3 4v5h5" />
@@ -1770,7 +1812,7 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
                     <a className="cct-btn cct-ghost" href="https://www.cometchat.com/contact-sales" target="_blank" rel="noreferrer">
                       Talk to an expert
                     </a>
-                    <button type="button" className="cct-btn cct-ghost" onClick={restart}>
+                    <button type="button" className="cct-btn cct-ghost" onClick={userRestart} disabled={restartWait} title={restartWait ? "Restarted several times in a row: try again in a minute" : undefined}>
                       ↺ Restart the tour
                     </button>
                   </div>
