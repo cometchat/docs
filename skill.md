@@ -1,6 +1,6 @@
 ---
 name: cometchat
-description: Add CometChat chat, voice and video calling to a web or mobile app. Use when the user asks to add chat, messaging, calling or push notifications with CometChat; to build a chat app or a clone of one; to migrate from Sendbird, Stream or Twilio Conversations; to upgrade a CometChat UI Kit; or to work with CometChat credentials, users, groups, webhooks or the REST API.
+description: Add CometChat chat, voice and video calling to a web or mobile app. Use when the user asks to add chat, messaging, calling or push notifications with CometChat; to build a chat app or a clone of one; to migrate from another chat provider (Sendbird, Stream Chat, Twilio Conversations, Ably Chat, Agora Chat, Amazon Chime SDK Messaging, Firebase/Firestore, MirrorFly, PubNub, Pusher, Socket.IO, Supabase, TalkJS or Tencent Cloud Chat); to upgrade a CometChat UI Kit; or to work with CometChat credentials, users, groups, webhooks or the REST API.
 compatibility: Installing the skills needs a shell with Node.js 18+ (npx) in the user's project. The UI Kit skills cover React, Angular, React Native, iOS, Android and Flutter apps. The CometChat MCP server works in any agent that supports remote MCP servers.
 metadata:
   author: CometChat
@@ -82,8 +82,17 @@ iOS v5, Android v6 and Flutter v6.
 - **The app uses an older UI Kit**: ask `upgrade my CometChat <platform> UI Kit from vX to vY`.
   The migration skill upgrades it. Adding chat on an older UI Kit stops with a version
   conflict until it's upgraded.
-- **The app uses Sendbird, Stream Chat or Twilio Conversations**: ask
-  `migrate my app to CometChat`.
+- **The app uses another chat provider**: CometChat has a migration guide for 14 of them.
+  - Sendbird, Stream Chat or Twilio Conversations: ask `migrate my app to CometChat`; the
+    skills migrate these themselves.
+  - Ably Chat, Agora Chat, Amazon Chime SDK Messaging, Firebase/Firestore, MirrorFly, PubNub,
+    Pusher, Socket.IO, Supabase, TalkJS or Tencent Cloud Chat: read that provider's guide and
+    follow it, at `https://www.cometchat.com/docs/fundamentals/migrating-from-<provider>.md`
+    with `<provider>` one of `ably`, `agora`, `amazon-chime`, `firestore`, `mirrorfly`,
+    `pubnub`, `pusher`, `socketio`, `supabase`, `talkjs` or `tencent`. Read it from the
+    website each time rather than from memory, so you follow the current version.
+  - All the guides, and how the import works:
+    https://www.cometchat.com/docs/fundamentals/data-import-and-migration.md
 - **A whole app or a clone**: ask `build a <app name> clone` or describe the app.
 - **Check the setup**: `npx @cometchat/skills doctor` checks Node.js, the platform, the
   MCP server in each agent's config, and whether its docs and account tools answer.
