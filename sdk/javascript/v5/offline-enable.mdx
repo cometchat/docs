@@ -29,11 +29,7 @@ Offline support is **off by default**. You turn it on once, at initialization, b
 <Steps>
 
 <Step title="Requirements">
-Offline support requires CometChat JavaScript SDK **4.3.1** or later.
-
-```bash
-npm install @cometchat/chat-sdk-javascript@4.3.1
-```
+Every release of v5 has offline support, so there is nothing more to install in a browser app. In an Electron app you also need a SQLite driver and Electron 43 or later: see [Use Offline Support in Electron](/sdk/javascript/v5/offline-electron).
 
 If you are new to the SDK, complete the [standard setup](/sdk/javascript/v5/setup-sdk) first; the steps below only add offline configuration to your existing `init`.
 </Step>
@@ -132,9 +128,72 @@ console.log("Offline support active:", active);
 
 Where IndexedDB is missing or blocked (for example some private-browsing modes), offline stays off for the session and the SDK works online as before.
 
+### When the browser deletes the cache
+
+A browser can delete what a site stored, including the offline cache:
+
+- **Low disk space.** Browsers may delete a site's storage when the device runs short of space, least recently used sites first.
+- **Safari's 7-day limit.** See [Limits in Safari](#limits-in-safari).
+- **The user.** Clearing site data in the browser settings or developer tools deletes the cache.
+
+To make the first case less likely, set `persistentStorage: true` in your offline config (new in 5.0.0). Once the cache opens, the SDK asks the browser to keep it (`navigator.storage.persist()`), at most once per page. Chrome and Edge decide silently, based on how the user engages with the site. Firefox asks the user, which is why the option is off by default. It doesn't change Safari's 7-day limit.
+
+If the cache is deleted anyway, the SDK opens a new empty one and refills it from the server on the next sync. When the device had used the cache before and is still signed in, the SDK reports it through `onOfflineCacheReset` with reason `EVICTED` and `pendingMessagesLost` of `-1`: messages that were waiting to send were inside the deleted cache, so they are gone and their number is unknown. When the whole site's data was cleared, the user is signed out as well, and nothing is reported.
+
+### Limits in Safari
+
+These apply to Safari on the Mac, iPhone and iPad:
+
+- **The cache is deleted after 7 days without a visit.** Safari deletes everything a script stored for a site after 7 days of browser use in which the user didn't interact with the site. The session goes with it, so the user logs in again. Web apps added to the Home Screen are not subject to it, and `persistentStorage` doesn't change it.
+- **Media is cached from Safari 26 on.** Earlier versions can't write the files that [media caching](/sdk/javascript/v5/offline-media-caching) keeps. Messages and attachment details are still cached, and images and videos load from the network.
+- **Private windows keep no media,** and what they do keep is gone when the window closes.
+
+So don't count on the cache as the only copy of something in Safari, least of all of a message that waits to be sent. Tell the user when messages are still waiting: see [Send While Offline](/sdk/javascript/v5/offline-send).
+
+### In an iframe
+
+Browsers keep an embedded site's storage separate for each site that embeds it. An app embedded in an iframe on another site gets a separate offline cache for each embedding site, and a browser that blocks third-party storage may block it entirely, in which case offline stays off for the session.
+
 <Note>
-**Electron setup.** Install the optional peer dependencies `electron` and `better-sqlite3-multiple-ciphers`, call `registerOfflineIpc()` from `@cometchat/chat-sdk-javascript/electron/main` in the main process, and `installCometChatBridge()` from `@cometchat/chat-sdk-javascript/electron/preload` in your preload script (with `contextIsolation: true`). Browser apps need nothing extra.
+**Electron setup.** Electron apps also install the SQLite driver, call `registerOfflineIpc()` in the main process and install the SDK's bridge from a preload. See [Use Offline Support in Electron](/sdk/javascript/v5/offline-electron). Browser apps need nothing extra.
 </Note>
+
+## The offline engine is a file of its own
+
+When your code imports the SDK through a bundler, the offline engine is a separate file, which the SDK loads only if offline is on. An app that never turns it on downloads about 138 kB (gzipped) of SDK code, and the engine adds about 63 kB. You don't change your code for it:
+
+| How your app loads the SDK | What happens to the engine |
+| --- | --- |
+| A bundler that splits code: webpack 5, Vite, the Angular CLI, Next.js, Rollup with `output.dir`, esbuild with `--splitting` | It becomes a lazy chunk of your build, loaded only when offline is on |
+| A Rollup build into one file (`output.file`, or the `iife` or `umd` format) | The build fails until you set `inlineDynamicImports: true` in `output`. See [Builds that must be one file](#builds-that-must-be-one-file) |
+| `CometChat.js` (a script tag or `require()`), React Native and Node.js | The engine is inside the SDK's file |
+
+With offline on, the SDK starts loading the engine during `init()`. `login()`, and an `init()` that restores a session, wait for it for up to 8 seconds. After that chat goes on online, and offline starts once the file is there.
+
+### Apps that start with no network
+
+An app that has to start with no network precaches its build's lazy chunks, as for any code-split build. A precache list generated by Workbox includes them. If you write the list yourself, add the engine's chunk.
+
+### Builds that must be one file
+
+Some code can't load a second file with `import()`, such as the service worker of a Manifest V3 browser extension. Bundle it into one file, with the engine inside:
+
+| Bundler | Setting |
+| --- | --- |
+| esbuild | Build without `--splitting`, its default |
+| Rollup | `inlineDynamicImports: true` in `output` |
+| webpack | `new webpack.optimize.LimitChunkCountPlugin({ maxChunks: 1 })` in `plugins` |
+
+A library that bundles the SDK, such as a chat widget, either ships and hosts the engine's chunk with its other files, or bundles one file in the same way.
+
+### If the engine can't load
+
+If the file can't be loaded, for example because the network is down or it is missing from your deployment, offline stays off until it loads:
+
+- The console shows one notice, at every log level.
+- `CometChat.isOfflineEnabled()` returns `false`, and sends and reads go to the server.
+- `init()`, login and logout don't reject because of it, and logout still deletes the user's offline data.
+- The SDK tries again at each new connection and at the next login. In a Vite or Rollup build the browser can remember the failure, and then it takes a page reload.
 
 ## Next steps
 
