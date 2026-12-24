@@ -34,6 +34,7 @@ export const ChatApiTour = () => {
   const CLEANUP_KEY = `cometchat-api-tour:cleanup:${TOUR_CONFIG.appId}`;
   // This browser's own demo user, from the session service. Kept until shortly before it expires.
   const SESSION_KEY = `cometchat-api-tour:session:${TOUR_CONFIG.appId}`;
+  const RESTARTS_KEY = `cometchat-api-tour:restarts:${TOUR_CONFIG.appId}`;
   // Which demo user the configured auth token signed in last time (a hash of the token, never the
   // token), so an SDK session that is still there can be reused instead of logging in again.
   const LOGIN_KEY = `cometchat-api-tour:login:${TOUR_CONFIG.appId}`;
@@ -1236,13 +1237,16 @@ const reasons = await CometChat.getFlagReasons();
   // The restart buttons: at most MAX_RESTARTS_PER_MINUTE a minute, so the shared demo app isn't flooded.
   const userRestart = () => {
     const now = Date.now();
-    restartTimes.current = restartTimes.current.filter((t) => now - t < 60000);
+    // Kept in the browser too, so a refresh doesn't reset the limit.
+    const recent = (readJson(RESTARTS_KEY, []) || []).concat(restartTimes.current).filter((t) => typeof t === "number" && now - t < 60000);
+    restartTimes.current = Array.from(new Set(recent)).sort((a, b) => a - b);
     if (restartTimes.current.length >= MAX_RESTARTS_PER_MINUTE) {
       setRestartWait(true);
       setTimeout(() => setRestartWait(false), 60000 - (now - restartTimes.current[0]));
       return;
     }
     restartTimes.current.push(now);
+    writeJson(RESTARTS_KEY, restartTimes.current);
     restart();
   };
 
@@ -1455,7 +1459,7 @@ const reasons = await CometChat.getFlagReasons();
             <input
               value={draft}
               onChange={(e) => onDraft(e.target.value)}
-              placeholder={composerSent >= MAX_COMPOSER_MESSAGES ? "Message limit reached" : useSessions ? (threadOf ? "Reply in thread" : "Type a message") : "Shared demo: nothing private"}
+              placeholder={composerSent >= MAX_COMPOSER_MESSAGES ? "Message limit reached" : useSessions ? (threadOf ? "Reply in thread" : "Type a message") : threadOf ? "Reply in thread (nothing private)" : "Shared demo: nothing private"}
               aria-label="Message"
               maxLength={500}
               disabled={composerSent >= MAX_COMPOSER_MESSAGES}
@@ -1538,6 +1542,8 @@ html.dark .cct-panel{background:#0f1117;border-color:rgba(255,255,255,.08)}
 html.dark .cct-shared-badge{background:rgba(251,191,36,.15);color:#fcd34d}
 .cct-shared-note{margin:0 0 12px;padding:8px 12px;border-radius:8px;background:#fff8eb;border:1px solid #fde3b0;color:#7c4a03;font-size:13px;line-height:1.45}
 html.dark .cct-shared-note{background:rgba(251,191,36,.08);border-color:rgba(251,191,36,.25);color:#fcd34d}
+.cct-restart-wait{margin-top:6px;font-size:12px;color:#92400e}
+html.dark .cct-restart-wait{color:#fcd34d}
 .cct-shared-inline{padding:4px 12px 0;font-size:11.5px;color:#92400e;text-align:center}
 html.dark .cct-shared-inline{color:#fcd34d}
 .cct-progress{display:flex;justify-content:space-between;font-size:13px;color:#4b5563;margin:10px 0 6px}
@@ -1734,6 +1740,7 @@ html.dark .cct-notch{background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.12)}
                 </svg>
               </button>
             </div>
+            {restartWait && <div className="cct-restart-wait" role="status">You restarted a few times in a row. Try again in a minute.</div>}
             <div className="cct-progress">
               <span>Progress</span>
               <span>
