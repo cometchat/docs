@@ -2,9 +2,12 @@
 // Builds the root indexes and registered platform llms.txt files from navigation and metadata.
 // Mintlify serves a root llms.txt instead of the one it generates
 // (https://www.mintlify.com/docs/ai/llmstxt#custom-files), so that file is what agents get.
-// llms-full.txt is deliberately NOT committed: Mintlify keeps generating it with the full text and
+// A root llms-full.txt is deliberately NOT committed: Mintlify keeps generating it with the full text and
 // code of every page, and agents rely on that corpus. --check fails if a root llms-full.txt appears,
 // and scripts/llms/check-full-corpus.mjs checks the deployed corpus still holds page bodies.
+// A registered platform gets its own <folder>llms-full.txt: the full text of its index's pages, converted
+// from the MDX by full-text.mjs (README.md, "Full-text file"). scripts/llms/full-pages.json, when it
+// has an entry for the file, records the pages it includes.
 // llms-pages.mdx is our expanded index: every current-version page with its description. It is an
 // unlisted page (not in docs.json navigation), served as Markdown at /llms-pages.md like the product
 // indexes: Mintlify serves .txt files only at the llms.txt/llms-full.txt names on our plan
@@ -14,17 +17,23 @@
 //   node scripts/llms/generate-llms.mjs --check   exit 2 if a file is only out of date; exit 1 if a link is broken,
 //                                                 or something would override Mintlify's llms-full.txt
 //   --root <dir> / --config <file>                 run against another checkout (used by the tests)
+//   node scripts/llms/generate-llms.mjs --full-pages <list> [--output <folder>llms-full.txt]
+//                                                 include only the pages in <list> (one path per line) in that
+//                                                 llms-full.txt: writes scripts/llms/full-pages.json and the file
 //
 // Wiring (which product index page belongs to which nav section) lives in llms.config.json.
 // No dependencies; Node 18+.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateFacts, formatFact } from './facts.mjs';
+import { convertPage } from './full-text.mjs';
 
 const MARKS = /[​-‏⁠﻿]/g; // docs.json pads version labels with U+200E to keep them unique
 const DESC_MAX = 300;
+export const FULL_PAGES = 'scripts/llms/full-pages.json';
 
 export const clean = (s) => String(s ?? '').replace(MARKS, '').trim();
 
@@ -200,6 +209,75 @@ function makeMeta(root, openapi) {
   };
 }
 
+// ---------- full-text files ----------
+
+/** The pages a platform's llms-full.txt can hold: the pages its llms.txt lists, in navigation order. */
+const eligibleOf = (pages, meta, redirects) => pages.filter((p) => {
+  const m = meta(p);
+  return m.file && !m.noindex && !m.hidden && !m.url && !redirects.has(p);
+});
+
+/** The eligible pages of the platform file registered for `trail` (a platformFiles key). */
+export function fullEligiblePages(root, trail) {
+  const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
+  const meta = makeMeta(root, loadOpenApi(root, docs.openapi));
+  const strip = (u) => u.replace(/^\//, '').split('#')[0].replace(/\/$/, '');
+  const redirects = new Set((docs.redirects ?? []).map((r) => strip(r.source)));
+  const selected = collectPlatformPages(docs.navigation, trail.split(' > ').map(clean).join(' > '));
+  if (!selected.found) throw new Error(`"${trail}" is not a navigation trail in docs.json`);
+  return eligibleOf(selected.pages, meta, redirects);
+}
+
+const sha256 = (text) => `sha256:${crypto.createHash('sha256').update(text).digest('hex')}`;
+/** Digest of an eligible set: its page paths, sorted, one per line. */
+export const eligibleDigest = (pages) => sha256([...pages].sort().map((p) => `${p}\n`).join(''));
+
+export function readFullPages(root) {
+  const f = path.join(root, FULL_PAGES);
+  if (!fs.existsSync(f)) return { outputs: {} };
+  const data = JSON.parse(fs.readFileSync(f, 'utf8'));
+  if (!data || typeof data.outputs !== 'object' || Array.isArray(data.outputs)) throw new Error(`${FULL_PAGES} has no "outputs" object`);
+  return data;
+}
+
+/** The file's text: one entry per output, pages sorted, so a navigation reorder leaves it unchanged. */
+export function formatFullPages(outputs) {
+  const sorted = {};
+  for (const name of Object.keys(outputs).sort()) {
+    const { eligible, pages } = outputs[name];
+    sorted[name] = { eligible, pages: Object.fromEntries(Object.keys(pages).sort().map((p) => [p, pages[p]])) };
+  }
+  return JSON.stringify({
+    _comment: 'Written by node scripts/llms/generate-llms.mjs --full-pages <list>; do not edit by hand. Per llms-full.txt: a digest of the eligible page paths, and each included page with a digest of its source and the snippets it imports.',
+    outputs: sorted,
+  }, null, 2) + '\n';
+}
+
+/** A page as its llms-full.txt section, and the digest of every file the section was made from. */
+function fullSection(root, page, file, base) {
+  const read = [];
+  const readFile = (rel) => {
+    const text = fs.readFileSync(path.join(root, rel), 'utf8');
+    read.push(`${rel}\0${text}\0`);
+    return text;
+  };
+  const rel = path.relative(root, file).split(path.sep).join('/');
+  const text = readFile(rel);
+  const fm = parseFrontmatter(text);
+  const readSnippet = (spec, importer) => {
+    const target = spec.startsWith('/') ? spec.slice(1) : path.posix.normalize(path.posix.join(path.posix.dirname(importer), spec));
+    if (target.startsWith('../') || !fs.existsSync(path.join(root, target))) return null;
+    return { file: target, text: readFile(target) };
+  };
+  const section = convertPage(text, {
+    page, file: rel, base,
+    title: clean(fm.title || fm.sidebarTitle || humanize(page)).replace(/\s+/g, ' '),
+    description: clean(fm.description).replace(/\s+/g, ' '),
+    readSnippet,
+  });
+  return { section, digest: sha256(read.join('')) };
+}
+
 // ---------- rendering ----------
 
 const esc = (s) => s.replace(/([\[\]])/g, '\\$1');
@@ -208,7 +286,7 @@ const item = (label, url, desc) => `- [${esc(label)}](${url})${desc ? `: ${desc}
 const startsWith = (trail, prefix) => prefix.every((p, i) => trail[i] === p);
 const key = (trail) => trail.join(' > ');
 
-export function build(root, config) {
+export function build(root, config, { select } = {}) {
   const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
   const base = config.baseUrl.replace(/\/$/, '');
   const pagesFile = config.pagesFile ?? 'llms-pages.mdx';
@@ -303,6 +381,8 @@ export function build(root, config) {
   const short = (d) => (config.llmsDescriptionMax ? oneLine(d, config.llmsDescriptionMax) : d);
   const entry = (label, url, desc) => item(label, url, short(desc));
   const platformFiles = {};
+  const eligiblePages = {};
+  const fullSpecs = [];
   for (const [trail, spec] of Object.entries(config.platformFiles ?? {})) {
     const name = path.posix.join(spec.folder, 'llms.txt');
     try {
@@ -346,10 +426,80 @@ export function build(root, config) {
       const content = P.join('\n') + '\n';
       if (Buffer.byteLength(content, 'utf8') > 20_000) fail(`${name} exceeds the 20,000-byte index limit`);
       platformFiles[name] = content;
+      eligiblePages[name] = eligibleOf(selected.pages, meta, redirects);
+      fullSpecs.push({ name, fullName: path.posix.join(spec.folder, 'llms-full.txt'), spec, facts, eligible: eligiblePages[name] });
     } catch (e) {
       fail(`${name}: ${e.message}`);
     }
   }
+  // ---- <folder>llms-full.txt ----
+  // The pages: every eligible page, or, when full-pages.json has an entry for the file, the pages it records. An
+  // entry is only valid for the content and eligible set it was made from; otherwise the file is not rewritten.
+  const fullFiles = {};
+  const fullStale = [];
+  let fullRecord = null;
+  let record = { outputs: {} };
+  try {
+    record = readFullPages(root);
+  } catch (e) {
+    fail(e.message);
+  }
+  const knownFull = new Set(fullSpecs.map((f) => f.fullName));
+  for (const n of Object.keys(record.outputs)) if (!knownFull.has(n)) fail(`${FULL_PAGES}: ${n} is not a registered llms-full.txt: remove it`);
+  if (select && !knownFull.has(select.output)) fail(`--full-pages: ${select.output} is not a registered llms-full.txt`);
+  for (const { fullName, spec, facts, eligible } of fullSpecs) {
+    const entryOf = record.outputs[fullName];
+    let pages = eligible;
+    let outputs = null;
+    if (select?.output === fullName) {
+      const seen = new Set();
+      select.pages.forEach((p, i) => {
+        // The line is not printed: only its number.
+        if (!eligible.includes(p)) fail(`--full-pages: line ${i + 1} of the list is not an eligible page of ${fullName}`);
+        else if (seen.has(p)) fail(`--full-pages: line ${i + 1} of the list repeats a page`);
+        seen.add(p);
+      });
+      pages = eligible.filter((p) => seen.has(p));
+      outputs = { ...record.outputs };
+      delete outputs[fullName];
+    } else if (entryOf) {
+      const valid = entryOf.eligible === eligibleDigest(eligible)
+        && Object.keys(entryOf.pages ?? {}).every((p) => eligible.includes(p));
+      if (!valid) {
+        fullStale.push(`${fullName}: the eligible pages changed since its pages were recorded in ${FULL_PAGES}: select its pages again (node scripts/llms/generate-llms.mjs --full-pages <list>); the file is not rewritten until then`);
+        continue;
+      }
+      pages = eligible.filter((p) => Object.hasOwn(entryOf.pages, p));
+    }
+    const sections = [];
+    const digests = {};
+    for (const p of pages) {
+      try {
+        const { section, digest } = fullSection(root, p, meta(p).file, base);
+        sections.push(section);
+        digests[p] = digest;
+      } catch (e) {
+        fail(`${fullName}: ${e.message}`);
+      }
+    }
+    if (entryOf && !outputs && sections.length === pages.length && pages.some((p) => entryOf.pages[p] !== digests[p])) {
+      fullStale.push(`${fullName}: a recorded page or a snippet it imports changed since its pages were recorded in ${FULL_PAGES}: select its pages again (node scripts/llms/generate-llms.mjs --full-pages <list>); the file is not rewritten until then`);
+      continue;
+    }
+    if (outputs && pages.length < eligible.length) outputs[fullName] = { eligible: eligibleDigest(eligible), pages: digests };
+    if (outputs) fullRecord = outputs;
+    const index = `${base}/${path.posix.join(spec.folder, 'llms.txt')}`;
+    const head = [
+      `${spec.title} — ${facts.package} ${facts.version}: the full text of the documentation pages, in navigation order.`, '',
+      'Generated by `node scripts/llms/generate-llms.mjs`. Do not edit by hand.', '',
+      `The index of every page: ${index}`, '',
+      pages.length === eligible.length
+        ? `This file has all ${eligible.length} pages in the index.`
+        : `This file has ${pages.length} of the ${eligible.length} pages in the index. The other pages are not included here: read them from the index.`,
+    ].join('\n');
+    fullFiles[fullName] = [head, ...sections].join('\n\n---\n\n') + '\n';
+  }
+
   // The summary names every product; docs.json's description (also the home page's) only names chat and calling.
   const summary = oneLine(config.summary || docs.description);
   const L = [`# ${config.title}`, '', `> ${summary}`, '', ...config.intro.flatMap((p) => [p, '']), '## Start here', ''];
@@ -544,7 +694,7 @@ export function build(root, config) {
     }
   }
 
-  return { pagesFile, pagesName, platformFiles, warnings: [...new Set(warnings)], llms: L.join('\n').replace(/\n{3,}/g, '\n\n') + '\n', full: F.join('\n').replace(/\n{3,}/g, '\n\n') + '\n', errors };
+  return { pagesFile, pagesName, platformFiles, fullFiles, fullStale, fullRecord, warnings: [...new Set(warnings)], llms: L.join('\n').replace(/\n{3,}/g, '\n\n') + '\n', full: F.join('\n').replace(/\n{3,}/g, '\n\n') + '\n', errors };
 }
 
 export function findIndexPages(root, skip = ['llms-index.mdx', 'llms-pages.mdx']) {
@@ -569,9 +719,38 @@ function main() {
   const root = path.resolve(arg('--root') ?? path.join(here, '..', '..'));
   const config = JSON.parse(fs.readFileSync(arg('--config') ?? path.join(root, 'scripts', 'llms', 'llms.config.json'), 'utf8'));
   const check = process.argv.includes('--check');
-  const { llms, full, errors, warnings, pagesFile, platformFiles } = build(root, config);
-  const targets = [['llms.txt', llms], [pagesFile, full], ...Object.entries(platformFiles)];
-  const stale = [];
+  const list = arg('--full-pages');
+  let select;
+  if (list) {
+    const outputs = Object.values(config.platformFiles ?? {}).map((spec) => path.posix.join(spec.folder, 'llms-full.txt'));
+    const output = arg('--output') ?? (outputs.length === 1 ? outputs[0] : undefined);
+    if (!output) {
+      console.error('error: --full-pages needs --output <folder>llms-full.txt when several platform files are registered');
+      process.exit(1);
+    }
+    select = { output, pages: fs.readFileSync(list, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean) };
+  }
+  const { llms, full, errors, warnings, pagesFile, platformFiles, fullFiles, fullStale, fullRecord } = build(root, config, { select });
+  if (select) {
+    // Only the record and the selected file are written.
+    for (const w of warnings) console.error(`warning: ${w}`);
+    for (const e of errors) console.error(`error: ${e}`);
+    if (errors.length) {
+      console.log(`not written: ${select.output}; ${errors.length} error(s)`);
+      process.exit(1);
+    }
+    const recordFile = path.join(root, FULL_PAGES);
+    if (Object.keys(fullRecord).length) fs.writeFileSync(recordFile, formatFullPages(fullRecord));
+    else if (fs.existsSync(recordFile)) fs.unlinkSync(recordFile);
+    const content = fullFiles[select.output];
+    fs.mkdirSync(path.dirname(path.join(root, select.output)), { recursive: true });
+    fs.writeFileSync(path.join(root, select.output), content);
+    const entry = fullRecord[select.output];
+    console.log(`wrote ${select.output} (${Buffer.byteLength(content)} bytes, ${(content.match(/^Source: /gm) ?? []).length} pages) and ${entry ? `${FULL_PAGES} (${Object.keys(entry.pages).length} recorded pages)` : `no record for it: every eligible page is included`}`);
+    process.exit(0);
+  }
+  const targets = [['llms.txt', llms], [pagesFile, full], ...Object.entries(platformFiles), ...Object.entries(fullFiles)];
+  const stale = [...fullStale];
   if (check) {
     for (const [name, content] of targets) {
       const p = path.join(root, name);
@@ -588,7 +767,7 @@ function main() {
   for (const e of errors) console.error(`error: ${e}`);
   for (const s of stale) console.error(`stale: ${s}`);
   const pages = (full.match(/^- \[/gm) ?? []).length;
-  const platforms = Object.entries(platformFiles).map(([name, content]) => `, ${name} (${Buffer.byteLength(content)} bytes)`).join('');
+  const platforms = Object.entries({ ...platformFiles, ...fullFiles }).map(([name, content]) => `, ${name} (${Buffer.byteLength(content)} bytes)`).join('');
   console.log(`${check ? 'checked' : errors.length ? 'not written:' : 'wrote'} llms.txt (${llms.length} chars) and ${pagesFile} (${full.length} chars, ${pages} links)${platforms}; ${errors.length} error(s), ${stale.length} stale file(s)`);
   // 1: a structural error (broken link, redirected nav page, undecided hidden section, ...).
   // 2: only out of date. The PR check warns on 2; the push-to-main job regenerates and opens a PR.

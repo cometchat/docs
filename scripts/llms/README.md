@@ -97,6 +97,107 @@ node scripts/llms/extract-snippets.mjs sdk/javascript/*.mdx
 `sdk/javascript/` at `f059edc76802439f60a8db03606f65cbafea4240` the extractor finds 706 JS/TS blocks and 17
 folded fences.
 
+# Full-text file
+
+Each registered platform file (`platformFiles` in `llms.config.json`) has a full-text companion,
+`<folder>llms-full.txt` (`sdk/javascript/llms-full.txt`): the text and code of the pages its `llms.txt` lists, in
+the same navigation order. `generate-llms.mjs` writes and checks it with the other outputs; `full-text.mjs` converts
+each page from the MDX in the repository. Nothing is fetched, so the file is reproducible from a checkout alone.
+
+The file opens with plain lines (what it is, how it is generated, the index URL, how many of the index's pages it
+has), then one section per page, separated by a `---` line:
+
+```text
+# <title>
+Source: https://www.cometchat.com/docs/<page>
+
+> <description>
+
+<body>
+```
+
+## Pages
+
+The eligible pages are the pages of the platform's `llms.txt` "Pages" list: current version, not hidden, not
+`noindex`, not a link-only `url:` entry (`fullEligiblePages(root, trail)`). Without a record the file has every
+eligible page.
+
+`scripts/llms/full-pages.json` records the pages a file includes. Per output it holds a SHA-256 of the eligible page
+paths (sorted, one per line) and each included page with a SHA-256 of its source and of every snippet it imports. It
+names no other page. It is written by:
+
+```bash
+node scripts/llms/generate-llms.mjs --full-pages <list> [--output sdk/javascript/llms-full.txt]
+```
+
+`<list>` holds one eligible page path per line, kept outside the repository. The command fails without writing when a
+line is not an eligible page (it prints the line number only). Otherwise it writes the record and that one file, and
+nothing else. When the list holds every eligible page, the file's record is removed and the file says it has all the
+pages; plain runs then follow every page edit.
+
+A plain run with a record writes exactly the recorded pages, in navigation order. The record is only valid for the
+content and the eligible set it was made from: when a recorded page or a snippet it imports changes, when a recorded
+page is no longer eligible, or when the eligible set changes (a page added, removed or replaced), `--check` reports
+the file as `stale:` (exit 2) and a plain run leaves it untouched and says so; the pages must be selected again. A
+pure reorder of the navigation keeps the record valid: the file is rewritten in the new order. While a record exists,
+CI can warn about the file but cannot refresh it.
+
+## Conversion rules
+
+Every code block comes from `extractSnippets()` (`language`, `metadata`, `code`); `full-text.mjs` has no fence rule
+of its own. A fence is re-written with its container's prefix and, when the code holds a backtick line, more ticks.
+
+1. Frontmatter becomes `# <title>`, `Source: <URL>`, a blank line, then `> <description>`.
+2. `Tabs` / `Tab` and `Accordion`: a `**<title>**` line, then the content. `Steps` / `Step`: a numbered list,
+   `1. **<title>**`, content indented. `Note`, `Warning`, `Tip`, `Info`: a blockquote that opens with `> **<Name>**`.
+   `CardGroup` / `Card`: one list item per card, `- [<title>](<href>): <text>` (`- **<title>**: <text>` without an
+   href); `icon` and `cols` are dropped. `Frame` is dropped; `<img>` becomes a Markdown image. `<br/>` stays, in
+   table cells only. An empty `<span id>` and `{/* */}` comments are dropped. The container's own indentation is
+   removed; deeper indentation (a nested list) stays.
+3. A snippet `import` line is removed and each `<Snippet prop="…" />` is replaced by the snippet's converted
+   content with `{prop}` filled in, recursively.
+4. Link, Card `href` and image targets become absolute URLs, resolved against the page the text is rendered on
+   (for a snippet, the page that imports it): `/x#y` is `https://www.cometchat.com/docs/x#y`, `#y` is
+   `https://www.cometchat.com/docs/<page>#y`, any other relative target is resolved against the page URL. A target
+   with a scheme is kept. A body `---` is written `***`, so `---` outside code only separates pages.
+5. Anything else outside code stops the run with the file and line: another component or HTML tag, an attribute
+   that is not listed in `ATTRIBUTES`, a `{…}` expression, `export`, an H1 in a body, a missing snippet or prop.
+
+## Comparison with the site
+
+`compareMarkdown(ours, served, { base, page })` compares a page's section with the Markdown the site serves at
+`<page>.md`. Both sides become a list of units: code blocks (language and code, whitespace collapsed, read with
+`extractSnippets()`) and prose words. It normalises presentation only:
+
+- the served preamble (agent frontmatter, "Documentation Index" and "Agent Instructions" blockquotes) and the
+  hosting footer;
+- whitespace, blockquote markers, bullet markers (`-`, `*`), `**`/`__` and `*`/`_` emphasis, table separator rows,
+  `|`, `<br/>`, backslash escapes, a lone `:` (a card is served as its link, then its text);
+- the served wrappers `[tab]`, `[accordion]`, `[card]`, and `[!NOTE]`, `[!WARNING]`, `[!TIP]` against our
+  `**Note**`, `**Warning**`, `**Tip**` (`<Info>` is served as `[!NOTE]`); a step served as `**1. Title**` against
+  `1. **Title**`; `theme={null}` on served fences (not compared: fence options);
+- link targets: both sides are resolved against the page, a docs target loses its `.md`, and a served image on the
+  CDN (`https://mintcdn.com/<project>/<hash>/<path>?…`) is `https://www.cometchat.com/docs/<path>`.
+
+Anything else, a missing, changed or reordered word, code block, link label or target, fails.
+
+```bash
+node scripts/llms/full-text.mjs --compare --base <preview or site URL> [--file sdk/javascript/llms-full.txt] <page>...
+```
+
+It fetches `<base>/<page>.md` for each page and exits 1 on a difference, with the first differing unit.
+
+## Tests
+
+```bash
+node --test scripts/llms/full-text.test.mjs scripts/llms/generate-llms.test.mjs
+```
+
+The `llms` workflow runs both. `full-text.test.mjs` covers every conversion rule, each unsupported construct, the
+comparison (one deletion fixture per content class) and every eligible page of the repository, and checks that the
+committed file holds exactly the code of its pages. `generate-llms.test.mjs` covers the record, `--full-pages`,
+every stale case, the page set and order of the committed file, and a run from a `git archive` export.
+
 # Snippet check and baseline
 
 `check-snippets.mjs` compiles every JS and TS block of the pages directly under `sdk/javascript/` (never `2.0/` or
