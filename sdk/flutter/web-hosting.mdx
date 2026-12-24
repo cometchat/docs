@@ -1,0 +1,168 @@
+---
+title: "Web Hosting"
+sidebarTitle: "Web Hosting"
+description: "What your web server and page must allow for the CometChat Flutter SDK on the web: MIME type, Content Security Policy, cross-origin isolation, storage eviction, and where the session is stored."
+---
+
+This guide covers what your web server and your page have to allow for the
+CometChat Chat SDK to work on the web, and what the browser does and doesn't
+protect. Native and desktop builds need none of it.
+
+Everything here applies to the **offline cache** (`OfflineConfig(enabled: true)`)
+unless a section says otherwise. Without the offline cache, the SDK needs only
+the network rules in [Content Security Policy](#content-security-policy) and the
+notes in [Where the session lives](#where-the-session-lives).
+
+## Files to serve
+
+Run this from your app's root after `flutter pub get`, and again whenever the
+`drift` or `sqlite3` version your app resolves changes:
+
+```bash
+dart run cometchat_sdk:setup_web
+```
+
+It writes two files to `web/`:
+
+| File | Used for |
+| --- | --- |
+| `sqlite3.wasm` | SQLite, for the unencrypted offline cache |
+| `drift_worker.js` | The web worker that runs the unencrypted cache |
+
+For the **encrypted** cache (`OfflineConfig(enabled: true, encryption: true)`)
+also copy the SDK's cipher-enabled build (see [Encrypt the Cache](/sdk/flutter/offline-encryption#web)):
+
+```bash
+cp <pub-cache>/cometchat_sdk/lib/assets/web/sqlite3mc.wasm web/sqlite3mc.wasm
+```
+
+Use that file, not one from the `sqlite3` package's releases: the stock build
+can't set a key on the storage the browser uses. All three files are loaded
+from your app's base URL, so they must sit next to `index.html` in the build
+output (`flutter build web` copies `web/` there).
+
+If a file is missing, the unencrypted cache falls back to memory (nothing is
+kept across reloads) and the encrypted cache does not open; what happens then
+is decided by `encryptionFailureBehavior` (`onlineOnly` by default, so the app
+works without a local cache rather than with an unencrypted one).
+
+## MIME type
+
+Serve `.wasm` files as `application/wasm`. The SDK loads them with
+`WebAssembly.instantiateStreaming`, which refuses any other content type with
+an "Incorrect response MIME type" error. Most hosts already do this; check
+yours if the offline cache never persists.
+
+- nginx: `types { application/wasm wasm; }` if your `mime.types` lacks it.
+- Apache: `AddType application/wasm .wasm`.
+- Firebase Hosting, Netlify, Vercel, GitHub Pages and Cloudflare Pages serve it
+  correctly by default.
+
+`drift_worker.js` is ordinary JavaScript (`text/javascript`).
+
+## Content Security Policy
+
+If your page sends a `Content-Security-Policy`, it has to allow:
+
+| Directive | Value | Why |
+| --- | --- | --- |
+| `script-src` | `'wasm-unsafe-eval'` | Compiling `sqlite3.wasm` or `sqlite3mc.wasm` (offline cache only). Without it the cache falls back as described above. |
+| `worker-src` | `'self'` | `drift_worker.js` (unencrypted offline cache). |
+| `connect-src` | `https://*.cometchat.io wss://*.cometchat.io` | The SDK's API calls (`<appId>.apiclient-<region>.cometchat.io`, `<appId>.api-<region>.cometchat.io`, `metrics-<region>.cometchat.io`) and its WebSocket (`<appId>.ws-<region>.cometchat.io`). |
+| `connect-src` | `'self'` | Fetching the `.wasm` files. |
+| `img-src`, `media-src` | the hosts your attachments and avatars come from | Check the URL of an attachment in your app. |
+
+The WebSocket port comes from your app's settings and is 443 by default. A
+`wss://` source with no port only matches 443; if your app uses another port,
+add it (`wss://*.cometchat.io:<port>`).
+
+`'wasm-unsafe-eval'` allows WebAssembly compilation only. Don't use
+`'unsafe-eval'` for this; it also allows JavaScript `eval`.
+
+## Cross-origin isolation (COOP/COEP)
+
+You don't need it. The offline cache works without it, and the encrypted cache
+never uses it.
+
+What it changes: with both headers
+
+```
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+the unencrypted cache can use the browser's file system API (OPFS) from a
+worker in Chrome and Safari, which is faster than the fallback. Without them it
+uses OPFS from a shared worker where the browser supports that (Firefox today)
+and IndexedDB elsewhere. Both are durable.
+
+What it costs:
+
+- **Popup sign-in breaks.** `Cross-Origin-Opener-Policy: same-origin` cuts the
+  link between your page and any popup on another origin, so sign-in flows that
+  open a provider's page in a popup and wait for it to post back (Google,
+  Microsoft, Firebase `signInWithPopup`, most OAuth popup libraries) never get
+  the result. Redirect-based sign-in still works.
+- **Cross-origin images and media can stop loading.** With
+  `Cross-Origin-Embedder-Policy: require-corp`, every cross-origin resource needs
+  a `Cross-Origin-Resource-Policy` header or a CORS response. User avatars and
+  attachments served from hosts you don't control may not have them.
+
+If you want the faster storage and use popup sign-in, put the sign-in on a page
+that doesn't send these headers, or switch it to a redirect. Test avatars and
+attachments before you turn the headers on.
+
+The encrypted cache always runs on the page's main thread with IndexedDB
+storage, so these headers make no difference to it.
+
+## Storage eviction
+
+The browser can delete the offline cache. When the cache starts, the SDK asks
+for persistent storage (`navigator.storage.persist()`); browsers may grant it,
+refuse it, or ask the user, and the SDK carries on either way. Even when granted,
+the cache is gone after:
+
+- the user clears site data, or uses a private or incognito window (the cache
+  lasts only for that window);
+- Safari's tracking prevention deletes script-written storage for a site the
+  user hasn't interacted with for 7 days;
+- the browser runs short of disk space and the origin isn't persistent.
+
+Messages, conversations and users come back from the server when the cache is
+rebuilt. **Messages still in the outbox (sent while offline and not yet
+delivered) do not**: they exist only on the device. Treat offline sending on
+the web as best-effort.
+
+For the encrypted cache, the key is stored in IndexedDB next to the data, so
+eviction takes both together; you never get data left behind that nothing can
+decrypt.
+
+## Where the session lives
+
+On the web, the SDK keeps the logged-in session (the auth token it needs to
+reconnect after a reload) through `flutter_secure_storage`, which stores it in
+the page's `localStorage`, encrypted with a WebCrypto key that is **also** kept
+in `localStorage`. That stops someone reading the value straight off the disk,
+but any script running on your page can read it, just as your own code can.
+
+The encrypted offline cache is similar: its key is wrapped by a non-extractable
+WebCrypto key in IndexedDB, so the raw key isn't on disk, but script on your
+page can ask the SDK to read the cache.
+
+So on the web, the session and the cache are as safe as your page is from
+cross-site scripting:
+
+- Send a strict Content Security Policy (above), with no `'unsafe-inline'` or
+  `'unsafe-eval'` in `script-src`.
+- Load third-party scripts only from origins you trust, and pin them with
+  Subresource Integrity where you can.
+- Issue auth tokens from your server per user and revoke them when needed
+  (REST API: delete a token, or flush all of a user's tokens). Never put an Auth
+  Key or a REST API key in a web app.
+- Call `CometChat.logout()` when the user signs out. It ends the session and, on
+  that device, deletes the offline cache and its key.
+- `flutter_secure_storage` needs a secure context: serve the app over HTTPS
+  (`localhost` counts as secure during development).
+
+The cache's status API reports what web actually uses (`cipher: "ChaCha20-Poly1305"`, `keyStorage: "SOFTWARE"`) rather than the native values,
+so you can show users an accurate description.
