@@ -6,7 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { convertPage, compareMarkdown, resolveTarget, sectionOf, stripPreamble, ConversionError } from './full-text.mjs';
 import { extractSnippets } from './extract-snippets.mjs';
-import { fullEligiblePages, pageFile, parseFrontmatter, readFullPages } from './generate-llms.mjs';
+import { spawnSync } from 'node:child_process';
+import { fullEligiblePages, fullFileState, pageFile, parseFrontmatter, readFullPages } from './generate-llms.mjs';
 
 const BASE = 'https://x.test/docs';
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -213,14 +214,23 @@ function unquoted(text) {
   return lines(text).map((l, i) => (inTop.has(i + 1) ? l : l.replace(/^(\s*)> ?/, '$1'))).join('\n');
 }
 
-test('the committed file holds exactly the code of its recorded pages and their snippets, in order, none folded', () => {
+test('the committed file holds exactly the code of its recorded pages and their snippets, in order, none folded', (t) => {
   const config = JSON.parse(fs.readFileSync(path.join(ROOT, 'scripts/llms/llms.config.json'), 'utf8'));
   const record = readFullPages(ROOT);
   for (const [trail, spec] of Object.entries(config.platformFiles)) {
     const name = `${spec.folder}llms-full.txt`;
     const file = path.join(ROOT, name);
     if (!fs.existsSync(file)) continue;
-    const full = fs.readFileSync(file, 'utf8');
+    // A committed file the pages have moved past is a warning (--check exits 2), not a failure: check that path,
+    // then check what a run writes now; with a stale record nothing is written, so there is nothing to compare.
+    const state = fullFileState(ROOT, config, name);
+    if (state.state !== 'current') {
+      const r = spawnSync(process.execPath, [fileURLToPath(new URL('./generate-llms.mjs', import.meta.url)), '--check'], { encoding: 'utf8' });
+      assert.equal(r.status, state.errors.length ? 1 : 2, r.stderr);
+      assert.match(r.stderr, new RegExp(`^stale: ${name.replace(/[.]/g, '\\.')}[ :]`, 'm'));
+      if (state.state === 'stale record') { t.diagnostic(`${name}: the record is stale; its pages must be selected again`); continue; }
+    }
+    const full = state.text;
     const recorded = record.outputs[name] ? Object.keys(record.outputs[name].pages) : null;
     const pages = fullEligiblePages(ROOT, trail).filter((p) => !recorded || recorded.includes(p));
     const expected = [];
@@ -389,4 +399,22 @@ test('compareMarkdown fails on a missing, changed or reordered unit of every con
   }
   const reordered = base.replace('- First item\n- Second item', '- Second item\n- First item');
   assert.equal(compareMarkdown(reordered, served, { base: BASE, page: PAGE }).equal, false, 'reordered');
+});
+
+test('compareMarkdown keeps inline code, spaces inside code and table cells as content', () => {
+  const cmp = (a, b) => compareMarkdown(`# T\n\n${a}`, `# T\n\n${b}`, { base: BASE, page: PAGE }).equal;
+  // Inline code is compared whole: an operator, a pipe or a space inside it is content.
+  assert.equal(cmp('Use `a || b` here.', 'Use `a b` here.'), false, 'inline ||');
+  assert.equal(cmp('Use `a || b` here.', 'Use `a || b` here.'), true);
+  assert.equal(cmp('Use `"a  b"` here.', 'Use `"a b"` here.'), false, 'inline spacing');
+  assert.equal(cmp('| `a || b` | x |', '| `a b` | x |'), false, 'inline code in a cell');
+  // Inside a block, spaces within a line are content; indentation and blank lines are presentation.
+  assert.equal(cmp('```js\nconst s = "a  b";\n```', '```js\nconst s = "a b";\n```'), false, 'code string spacing');
+  assert.equal(cmp('```js\nif (a || b) {}\n```', '```js\nif (a b) {}\n```'), false, 'code operator');
+  assert.equal(cmp('```js\nf({\n  a: 1,\n});\n```', '```js theme={null}\nf({\na: 1,\n});\n```'), true, 'indentation');
+  // Table cells keep their boundaries.
+  assert.equal(cmp('| A | B |\n| --- | --- |\n| one two | three |', '| A | B |\n| - | - |\n| one | two three |'), false, 'moved between cells');
+  assert.equal(cmp('| A | B |\n| --- | --- |\n| one | two |', '| A | B | C |\n| - | - | - |\n| one | two | |'), false, 'an added column');
+  assert.equal(cmp('| A | B |\n| --- | --- |\n| one<br/>two | `x` |', '| A | B |\n| - | - |\n| one two | `x` |'), true, '<br/> and separators');
+  assert.equal(cmp('| A |\n| --- |\n| [x](/a) |', '| A |\n| - |\n| [x](/a.md) |'), true, 'a link in a cell');
 });

@@ -225,6 +225,36 @@ function tokenize(lines, file, skip, props) {
   }
 }
 
+// ---------- imports ----------
+
+const IMPORT = /^\s*import\s+([A-Za-z_]\w*)\s+from\s+(['"])([^'"]+)\2\s*;?\s*$/;
+
+/**
+ * The `import X from '…'` lines of a page or snippet outside code: { name, spec, line }. The generator digests a
+ * page with these before converting it, so it reads the same snippets the conversion would.
+ */
+export function importsOf(text) {
+  const inCode = new Set();
+  for (const b of extractSnippets(String(text)).blocks) for (let l = b.startLine; l <= b.endLine; l++) inCode.add(l);
+  const out = [];
+  String(text).split('\n').forEach((l, i) => {
+    const m = inCode.has(i + 1) ? null : IMPORT.exec(l.replace(/\r$/, ''));
+    if (m) out.push({ name: m[1], spec: m[3], line: i + 1 });
+  });
+  return out;
+}
+
+/** The repository path of an imported snippet: `/x` from the root, `./x` or `../x` from the importer's folder. */
+export function snippetPath(spec, importer) {
+  if (spec.startsWith('/')) return spec.slice(1);
+  const parts = [];
+  for (const part of `${importer.split('/').slice(0, -1).join('/')}/${spec}`.split('/')) {
+    if (part === '..') parts.pop();
+    else if (part && part !== '.') parts.push(part);
+  }
+  return parts.join('/');
+}
+
 // ---------- layout ----------
 
 /**
@@ -247,7 +277,7 @@ function convertBody(text, ctx) {
   lines.forEach((l, i) => {
     if (skip.has(i + 1)) return;
     if (/^\s*export\s/.test(l)) fail(i + 1, '`export` is not supported');
-    const m = /^\s*import\s+([A-Za-z_]\w*)\s+from\s+(['"])([^'"]+)\2\s*;?\s*$/.exec(l);
+    const m = IMPORT.exec(l);
     if (m) {
       imports.set(m[1], { spec: m[3], line: i + 1 });
       importLines.add(i + 1);
@@ -556,34 +586,69 @@ function units(md, { base, page, side }) {
     s = s.replace(/^\s*\[(tab|accordion|card)\]\s*/i, ' ');
     s = s.replace(/^\s*\[!([A-Z]+)\]\s*$/, (_, k) => ` [callout:${CALLOUT_LABELS[k] ?? k.toLowerCase()}] `);
     s = s.replace(/^\s*\*\*(Note|Warning|Tip|Info)\*\*(:\s*)?/, (_, k) => ` [callout:${CALLOUT_LABELS[k.toUpperCase()]}] `);
-    if (/\|/.test(s) && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(s)) return '';
     if (/^\s*(\*\*\*|---|___)\s*$/.test(s)) return ' [break] ';
     // Bullet markers are presentation; numbers stay. A step is served as "**1. Title**", ours is "1. **Title**".
     return s.replace(/^\s*[-*+]\s+/, ' ');
   };
-  const words = (chunk) => {
+  // Inline code is content: each span is kept whole, as written, and never normalised.
+  const spans = [];
+  const protect = (text) => text.replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (m) => `\u0000${spans.push(m.replace(/\n/g, ' ')) - 1}\u0001`);
+  const restore = (w) => w.replace(/\u0000(\d+)\u0001/g, (_, n) => spans[Number(n)]);
+  const words = (text) => {
     // Links and images, which may wrap over lines: label, then the canonical target.
-    let s = chunk.map(line).join('\n');
-    s = s.replace(/(!?)\[((?:[^\][]|\\[\][]|\[[^\]]*\])*)\]\(\s*(\S+?)(?:\s+"[^"]*")?\s*\)/g,
+    let t = protect(text);
+    t = t.replace(/(!?)\[((?:[^\][]|\\[\][]|\[[^\]]*\])*)\]\(\s*(\S+?)(?:\s+"[^"]*")?\s*\)/g,
       (_, img, label, target) => ` ${img ? '[image] ' : ''}${label} <${canonical(target)}> `);
-    s = s.replace(/\*\*|__/g, '').replace(/(^|[\s(])[*_]([^*_\s][^*_]*?)[*_](?=[\s).,:;!?]|$)/gm, '$1$2');
+    t = t.replace(/\*\*|__/g, '').replace(/(^|[\s(])[*_]([^*_\s][^*_]*?)[*_](?=[\s).,:;!?]|$)/gm, '$1$2');
     // Backslash escapes of ASCII punctuation (CommonMark): Mintlify adds some (\~, \&).
-    s = s.replace(/\\([!-/:-@[-`{-~])/g, '$1');
-    s = s.replace(/\|/g, ' ');
+    t = t.replace(/\\([!-/:-@[-`{-~])/g, '$1');
     // A lone colon: a card is served as its link, then its text; ours is one "- [title](href): text" item.
-    return s.split(/\s+/).filter((w) => w && w !== ':');
+    return t.split(/\s+/).filter((w) => w && w !== ':').map(restore);
   };
+  // A table row is one unit: its cells, in order, so text cannot move between cells unnoticed.
+  const row = (text) => {
+    const t = protect(text.trim()).replace(/^\|/, '').replace(/(^|[^\\])\|\s*$/, '$1');
+    return { cells: t.split(/(?<!\\)\|/).map((c) => words(c.replace(/\u0000(\d+)\u0001/g, (_, n) => spans[Number(n)])).join(' ')) };
+  };
+  const prose = (chunk) => {
+    const units = [];
+    let para = [];
+    const flush = () => { if (para.length) units.push(...words(para.join('\n'))); para = []; };
+    for (const raw of chunk) {
+      const l = line(raw);
+      if (/^\s*\|/.test(l)) {
+        flush();
+        // A separator row is presentation (`| --- |` against `| - |`).
+        if (!/^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(l)) units.push(row(l));
+      } else para.push(l);
+    }
+    flush();
+    return units;
+  };
+  // Code keeps every character; only each line's indentation and trailing space, and blank lines, are presentation
+  // (the site drops a block's indentation in some tabs).
+  const code = (c) => c.split('\n').map((l) => l.trim()).filter(Boolean).join('\n');
   let li = 0;
   for (const b of blocks) {
-    out.push(...words(lines.slice(li, b.startLine - 1)));
-    out.push({ language: b.language, code: b.code.replace(/\s+/g, ' ').trim() });
+    out.push(...prose(lines.slice(li, b.startLine - 1)));
+    out.push({ language: b.language, code: code(b.code) });
     li = b.endLine;
   }
-  out.push(...words(lines.slice(li)));
+  out.push(...prose(lines.slice(li)));
   return out;
 }
 
-const show = (u) => (u === undefined ? '(end)' : typeof u === 'string' ? u : `\`\`\`${u.language} ${u.code.slice(0, 60)}…`);
+const show = (u) => {
+  if (u === undefined) return '(end)';
+  if (typeof u === 'string') return u;
+  if (u.cells) return `| ${u.cells.join(' | ')} |`;
+  return `\`\`\`${u.language} ${u.code.slice(0, 60)}…`;
+};
+const same = (x, y) => {
+  if (typeof x === 'string' || typeof y === 'string') return x === y;
+  if (x.cells || y.cells) return Boolean(x.cells && y.cells) && x.cells.length === y.cells.length && x.cells.every((c, i) => c === y.cells[i]);
+  return x.language === y.language && x.code === y.code;
+};
 
 /**
  * Compares our section of a page with the Markdown Mintlify serves for it, normalising presentation only. Returns
@@ -592,7 +657,6 @@ const show = (u) => (u === undefined ? '(end)' : typeof u === 'string' ? u : `\`
 export function compareMarkdown(ours, served, { base, page }) {
   const a = units(ours, { base, page, side: 'ours' });
   const b = units(stripPreamble(served), { base, page, side: 'served' });
-  const same = (x, y) => (typeof x === 'string' || typeof y === 'string' ? x === y : x.language === y.language && x.code === y.code);
   const n = Math.max(a.length, b.length);
   for (let k = 0; k < n; k++) {
     if (a[k] === undefined || b[k] === undefined || !same(a[k], b[k])) {

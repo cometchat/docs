@@ -29,7 +29,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateFacts, formatFact } from './facts.mjs';
-import { convertPage } from './full-text.mjs';
+import { convertPage, importsOf, snippetPath } from './full-text.mjs';
 
 const MARKS = /[​-‏⁠﻿]/g; // docs.json pads version labels with U+200E to keep them unique
 const DESC_MAX = 300;
@@ -253,29 +253,46 @@ export function formatFullPages(outputs) {
   }, null, 2) + '\n';
 }
 
-/** A page as its llms-full.txt section, and the digest of every file the section was made from. */
-function fullSection(root, page, file, base) {
-  const read = [];
-  const readFile = (rel) => {
-    const text = fs.readFileSync(path.join(root, rel), 'utf8');
-    read.push(`${rel}\0${text}\0`);
-    return text;
+const repoPath = (root, file) => path.relative(root, file).split(path.sep).join('/');
+const readRepoFile = (root, rel) => {
+  const f = path.join(root, rel);
+  return !rel || rel.startsWith('../') || !fs.existsSync(f) ? null : fs.readFileSync(f, 'utf8');
+};
+
+/**
+ * Digest of a page's source and of every snippet it imports, recursively, read without converting anything: a
+ * recorded page is checked before its text is converted, so a changed page is reported stale, never converted.
+ */
+export function sourceDigest(root, file) {
+  const parts = [];
+  const seen = new Set();
+  const visit = (rel) => {
+    if (seen.has(rel)) return;
+    seen.add(rel);
+    const text = readRepoFile(root, rel);
+    parts.push(text === null ? `${rel}\0(missing)\0` : `${rel}\0${text}\0`);
+    if (text !== null) for (const { spec } of importsOf(text)) visit(snippetPath(spec, rel));
   };
-  const rel = path.relative(root, file).split(path.sep).join('/');
-  const text = readFile(rel);
+  visit(repoPath(root, file));
+  return sha256(parts.join(''));
+}
+
+/** A page as its llms-full.txt section. */
+function fullSection(root, page, file, base) {
+  const rel = repoPath(root, file);
+  const text = fs.readFileSync(file, 'utf8');
   const fm = parseFrontmatter(text);
   const readSnippet = (spec, importer) => {
-    const target = spec.startsWith('/') ? spec.slice(1) : path.posix.normalize(path.posix.join(path.posix.dirname(importer), spec));
-    if (target.startsWith('../') || !fs.existsSync(path.join(root, target))) return null;
-    return { file: target, text: readFile(target) };
+    const target = snippetPath(spec, importer);
+    const snippet = readRepoFile(root, target);
+    return snippet === null ? null : { file: target, text: snippet };
   };
-  const section = convertPage(text, {
+  return convertPage(text, {
     page, file: rel, base,
     title: clean(fm.title || fm.sidebarTitle || humanize(page)).replace(/\s+/g, ' '),
     description: clean(fm.description).replace(/\s+/g, ' '),
     readSnippet,
   });
-  return { section, digest: sha256(read.join('')) };
 }
 
 // ---------- rendering ----------
@@ -471,20 +488,19 @@ export function build(root, config, { select } = {}) {
       }
       pages = eligible.filter((p) => Object.hasOwn(entryOf.pages, p));
     }
+    // Digests first: a recorded page whose source or snippets changed is stale, and is never converted.
+    const digests = Object.fromEntries(pages.map((p) => [p, sourceDigest(root, meta(p).file)]));
+    if (entryOf && !outputs && pages.some((p) => entryOf.pages[p] !== digests[p])) {
+      fullStale.push(`${fullName}: a recorded page or a snippet it imports changed since its pages were recorded in ${FULL_PAGES}: select its pages again (node scripts/llms/generate-llms.mjs --full-pages <list>); the file is not rewritten until then`);
+      continue;
+    }
     const sections = [];
-    const digests = {};
     for (const p of pages) {
       try {
-        const { section, digest } = fullSection(root, p, meta(p).file, base);
-        sections.push(section);
-        digests[p] = digest;
+        sections.push(fullSection(root, p, meta(p).file, base));
       } catch (e) {
         fail(`${fullName}: ${e.message}`);
       }
-    }
-    if (entryOf && !outputs && sections.length === pages.length && pages.some((p) => entryOf.pages[p] !== digests[p])) {
-      fullStale.push(`${fullName}: a recorded page or a snippet it imports changed since its pages were recorded in ${FULL_PAGES}: select its pages again (node scripts/llms/generate-llms.mjs --full-pages <list>); the file is not rewritten until then`);
-      continue;
     }
     if (outputs && pages.length < eligible.length) outputs[fullName] = { eligible: eligibleDigest(eligible), pages: digests };
     if (outputs) fullRecord = outputs;
@@ -709,6 +725,19 @@ export function findIndexPages(root, skip = ['llms-index.mdx', 'llms-pages.mdx']
   };
   walk(root);
   return out.sort();
+}
+
+/**
+ * Where a committed llms-full.txt stands against the generator: "current" (the committed bytes are what a run
+ * writes), "out of date" (a run would rewrite it), or "stale record" (its record no longer fits the pages, so no run
+ * writes it). `text` is what a run writes now, or null. --check reports the last two as stale (exit 2), never as errors.
+ */
+export function fullFileState(root, config, name) {
+  const r = build(root, config);
+  const committed = fs.existsSync(path.join(root, name)) ? fs.readFileSync(path.join(root, name), 'utf8') : null;
+  if (r.fullStale.some((m) => m.startsWith(`${name}:`))) return { state: 'stale record', text: null, committed, errors: r.errors };
+  const text = r.fullFiles[name] ?? null;
+  return { state: text !== null && text === committed ? 'current' : 'out of date', text, committed, errors: r.errors };
 }
 
 // ---------- CLI ----------

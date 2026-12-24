@@ -136,9 +136,11 @@ nothing else. When the list holds every eligible page, the file's record is remo
 pages; plain runs then follow every page edit.
 
 A plain run with a record writes exactly the recorded pages, in navigation order. The record is only valid for the
-content and the eligible set it was made from: when a recorded page or a snippet it imports changes, when a recorded
+content and the eligible set it was made from. The digests are checked before any page is converted, so a changed
+page is reported, never converted. When a recorded page or a snippet it imports changes, when a recorded
 page is no longer eligible, or when the eligible set changes (a page added, removed or replaced), `--check` reports
-the file as `stale:` (exit 2) and a plain run leaves it untouched and says so; the pages must be selected again. A
+the file as `stale:` (exit 2) and a plain run leaves it untouched and says so; the pages must be selected again.
+`fullFileState(root, config, name)` says whether a committed file is current, out of date, or has a stale record. A
 pure reorder of the navigation keeps the record valid: the file is rewritten in the new order. While a record exists,
 CI can warn about the file but cannot refresh it.
 
@@ -166,20 +168,24 @@ of its own. A fence is re-written with its container's prefix and, when the code
 ## Comparison with the site
 
 `compareMarkdown(ours, served, { base, page })` compares a page's section with the Markdown the site serves at
-`<page>.md`. Both sides become a list of units: code blocks (language and code, whitespace collapsed, read with
-`extractSnippets()`) and prose words. It normalises presentation only:
+`<page>.md`. Both sides become a list of units: code blocks (read with `extractSnippets()`: language and code),
+table rows (their cells, in order) and prose words, with each inline code span kept whole as written. It normalises
+presentation only:
 
 - the served preamble (agent frontmatter, "Documentation Index" and "Agent Instructions" blockquotes) and the
   hosting footer;
-- whitespace, blockquote markers, bullet markers (`-`, `*`), `**`/`__` and `*`/`_` emphasis, table separator rows,
-  `|`, `<br/>`, backslash escapes, a lone `:` (a card is served as its link, then its text);
+- whitespace between words, blockquote markers, bullet markers (`-`, `*`), `**`/`__` and `*`/`_` emphasis, table
+  separator rows, `<br/>`, backslash escapes outside code, a lone `:` (a card is served as its link, then its text);
+- in a code block, each line's indentation and trailing space, and blank lines (the site drops a block's indentation
+  in some tabs); every other character, spaces inside a line included, is compared;
 - the served wrappers `[tab]`, `[accordion]`, `[card]`, and `[!NOTE]`, `[!WARNING]`, `[!TIP]` against our
   `**Note**`, `**Warning**`, `**Tip**` (`<Info>` is served as `[!NOTE]`); a step served as `**1. Title**` against
   `1. **Title**`; `theme={null}` on served fences (not compared: fence options);
 - link targets: both sides are resolved against the page, a docs target loses its `.md`, and a served image on the
   CDN (`https://mintcdn.com/<project>/<hash>/<path>?…`) is `https://www.cometchat.com/docs/<path>`.
 
-Anything else, a missing, changed or reordered word, code block, link label or target, fails.
+Anything else fails: a missing, changed or reordered word, inline code span, code line, table cell, link label or
+target.
 
 ```bash
 node scripts/llms/full-text.mjs --compare --base <preview or site URL> [--file sdk/javascript/llms-full.txt] <page>...
@@ -196,7 +202,9 @@ node --test scripts/llms/full-text.test.mjs scripts/llms/generate-llms.test.mjs
 The `llms` workflow runs both. `full-text.test.mjs` covers every conversion rule, each unsupported construct, the
 comparison (one deletion fixture per content class) and every eligible page of the repository, and checks that the
 committed file holds exactly the code of its pages. `generate-llms.test.mjs` covers the record, `--full-pages`,
-every stale case, the page set and order of the committed file, and a run from a `git archive` export.
+every stale case, the page set and order of the committed file, and a run from a `git archive` export. The tests on
+the committed file follow the generator: when the file is out of date or its record is stale they check that
+`--check` warns (exit 2), then read what a run writes now, or skip when nothing is written.
 
 # Snippet check and baseline
 

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseFrontmatter, collectSections, oneLine, build } from './generate-llms.mjs';
+import { parseFrontmatter, collectSections, oneLine, build, fullFileState } from './generate-llms.mjs';
 import { checkCorpus } from './check-full-corpus.mjs';
 import { validateFacts, formatFact } from './facts.mjs';
 
@@ -871,11 +871,21 @@ test('a conversion error in an included page fails the run with its file and lin
 
 // ---- the real JavaScript full-text file ----
 
-function realFull() {
+/** What the generator writes for the real file now. A committed file the pages have moved past only warns: that
+ * path is checked here, and the tests then read what a run writes. null when the record is stale (nothing is written). */
+function realFull(t) {
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const config = JSON.parse(fs.readFileSync(path.join(root, 'scripts/llms/llms.config.json'), 'utf8'));
   const name = 'sdk/javascript/llms-full.txt';
-  const text = fs.readFileSync(path.join(root, name), 'utf8');
+  const state = fullFileState(root, config, name);
+  if (state.state !== 'current') {
+    let r = { status: 0, stderr: '' };
+    try { execFileSync('node', [SCRIPT, '--check'], { stdio: 'pipe' }); } catch (e) { r = { status: e.status, stderr: e.stderr.toString() }; }
+    assert.equal(r.status, state.errors.length ? 1 : 2, r.stderr);
+    assert.match(r.stderr, /^stale: sdk\/javascript\/llms-full\.txt[ :]/m);
+    if (state.state === 'stale record') { t.skip('the record is stale: its pages must be selected again (--check warns)'); return null; }
+  }
+  const text = state.text;
   const recordFile = path.join(root, RECORD);
   const record = fs.existsSync(recordFile) ? JSON.parse(fs.readFileSync(recordFile, 'utf8')).outputs[name] : null;
   // Outside code: Source and # lines (a fence opening or closing line is a run of backticks at the start).
@@ -890,8 +900,10 @@ function realFull() {
   return { root, config, name, text, record, outside };
 }
 
-test('real JavaScript full-text file: the recorded pages in navigation order, matched by an independent traversal', () => {
-  const { root, config, text, record, outside } = realFull();
+test('real JavaScript full-text file: the recorded pages in navigation order, matched by an independent traversal', (t) => {
+  const real = realFull(t);
+  if (!real) return;
+  const { root, config, text, record, outside } = real;
   const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
   const product = docs.navigation.products.find((p) => p.product === 'Chat & Messaging');
   const section = product.tabs.find((t) => t.tab === 'SDKs').dropdowns.find((d) => d.dropdown === 'JavaScript');
@@ -936,8 +948,10 @@ test('real JavaScript full-text file: the recorded pages in navigation order, ma
   for (const spec of Object.values(config.platformFiles)) assert.deepEqual(Object.keys(spec).sort(), ['facts', 'folder', 'rules', 'summary', 'title']);
 });
 
-test('real JavaScript full-text file: known lines sit in their own page sections', () => {
-  const { config, text } = realFull();
+test('real JavaScript full-text file: known lines sit in their own page sections', (t) => {
+  const real = realFull(t);
+  if (!real) return;
+  const { config, text } = real;
   const sectionText = (page) => text.split('\n\n---\n\n').find((s) => s.split('\n')[1] === `Source: ${config.baseUrl}/${page}`);
   for (const [page, line] of [
     ['sdk/javascript/send-message', 'file: File = (document.getElementById("img_file") as HTMLInputElement).files![0];'],
@@ -952,7 +966,8 @@ test('real JavaScript full-text file: known lines sit in their own page sections
 });
 
 test('real JavaScript full-text file: a run from a git export with the file deleted writes it back byte for byte', (t) => {
-  const { root, name } = realFull();
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const name = 'sdk/javascript/llms-full.txt';
   const git = (...args) => execFileSync('git', ['-C', root, ...args], { stdio: 'pipe' });
   try { git('ls-files', '--error-unmatch', name); } catch { return t.skip('the file is not committed'); }
   if (execFileSync('git', ['-C', root, 'status', '--porcelain', '--', name, 'scripts/llms', 'docs.json', 'sdk', 'snippets'], { encoding: 'utf8' }).trim()) return t.skip('uncommitted changes');
@@ -966,11 +981,60 @@ test('real JavaScript full-text file: a run from a git export with the file dele
   const committed = fs.readFileSync(path.join(tree, name));
   fs.unlinkSync(path.join(tree, name));
   const script = path.join(tree, 'scripts/llms/generate-llms.mjs');
+  let stderr = '';
   try {
     execFileSync('node', [script, '--root', tree], { cwd: tree, env: { PATH: process.env.PATH }, stdio: 'pipe' });
   } catch (e) {
-    assert.ok(e.status === 0 || e.status === 2, e.stderr?.toString());
+    stderr = e.stderr?.toString() ?? '';
+    assert.ok(e.status === 2, stderr);
+  }
+  if (!fs.existsSync(path.join(tree, name)) && /^stale: sdk\/javascript\/llms-full\.txt: /m.test(stderr)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return t.skip('the committed record is stale: the run warns and leaves the file to a new selection');
   }
   assert.deepEqual(fs.readFileSync(path.join(tree, name)), committed);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('an unsupported component added to a recorded page is reported stale before any conversion', () => {
+  const f = fullFixture();
+  assert.equal(f.run('--full-pages', f.list('kit/a', 'kit/after')).status, 0);
+  const before = f.read(FULL);
+  f.page('kit/after.mdx', 'title: After', 'After body.\n<Badge>x</Badge>');
+  for (const args of [['--check'], []]) {
+    const r = f.run(...args);
+    assert.equal(r.status, 2, r.output);
+    assert.match(r.output, STALE_RECORD);
+    assert.doesNotMatch(r.output, /^error:/m);
+    assert.doesNotMatch(r.output, /kit\/after|Badge/, 'no page name and no page text');
+  }
+  assert.equal(f.read(FULL), before);
+});
+
+test('fullFileState: current, out of date (a run rewrites it), or a stale record (warns, and nothing is written)', () => {
+  const f = fullFixture();
+  f.page('kit/after.mdx', 'title: After', 'After body.\n\n```bash\nnpm i\n```');
+  assert.equal(f.run('--full-pages', f.list('kit/a', 'kit/after')).status, 0);
+  const config = JSON.parse(fs.readFileSync(f.cfg, 'utf8'));
+  assert.equal(fullFileState(f.root, config, FULL).state, 'current');
+  // A navigation reorder: the record still fits, a run writes other bytes.
+  const docs = JSON.parse(f.read('docs.json'));
+  const g = docs.navigation.products[1].tabs[0].dropdowns[0].versions[1].groups[0];
+  const order = g.pages;
+  g.pages = ['kit/after', ...order.filter((p) => p !== 'kit/after')];
+  fs.writeFileSync(path.join(f.root, 'docs.json'), JSON.stringify(docs));
+  let s = fullFileState(f.root, config, FULL);
+  assert.equal(s.state, 'out of date');
+  assert.notEqual(s.text, s.committed);
+  g.pages = order;
+  fs.writeFileSync(path.join(f.root, 'docs.json'), JSON.stringify(docs));
+  // A harmless comment in a recorded page's bash example: the record is stale, --check warns (exit 2), never fails.
+  f.page('kit/after.mdx', 'title: After', 'After body.\n\n```bash\n# install\nnpm i\n```');
+  s = fullFileState(f.root, config, FULL);
+  assert.equal(s.state, 'stale record');
+  assert.equal(s.text, null);
+  const r = f.run('--check');
+  assert.equal(r.status, 2, r.output);
+  assert.match(r.output, STALE_RECORD);
+  assert.doesNotMatch(r.output, /^error:/m);
 });
