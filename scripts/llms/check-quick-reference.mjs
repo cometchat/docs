@@ -105,6 +105,9 @@ const CLAIMS = [
   { kind: 'default', re: new RegExp(`${NUM}${UNIT}\\s+by default\\b`, 'gi'), numberFirst: true },
 ];
 const REQUIRED = /\b(?:required|compulsory|mandatory)\b/gi;
+const NEGATION = /\b(?:not|never|no longer|isn['\u2019]t|aren['\u2019]t)\s+(?:\w+\s+)?$/i;
+// Inline emphasis around prose, blanked so `maximum **thirty**` reads as `maximum thirty`.
+const EMPHASIS = /\*+|~~|(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])|<\/?(?:strong|b|em|i)\s*>/g;
 const NO_DEFAULT = /\b(?:no default|without a default|has no default)\b/gi;
 const OTHER_DEFAULT = /\b(?:defaults? to|by default|default (?:is|sort|order|value|values|behaviou?r))\b/gi;
 const VERSION = /(?<![\w.])(?:v?\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?|v\d+\.\d+)(?![\w]|\.\d)/g;
@@ -122,6 +125,36 @@ const ACCORDION_CLOSE = /<\/Accordion\s*>/g;
 const ACCORDION_TITLE = /<Accordion\b[^>]*?\btitle\s*=\s*(?:"([^"]*)"|'([^']*)'|\{\s*"([^"]*)"\s*\}|\{\s*'([^']*)'\s*\}|\{\s*`([^`]*)`\s*\})/;
 const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
 const isTitle = (t) => TITLES.includes(squash(String(t ?? '')).toLowerCase());
+const TAG_LINES = 20;
+
+/**
+ * The opening `<Accordion …>` tag that starts on line `i`, which may run over several lines: `{ text, after, end }`,
+ * the line's text up to the tag's `>`, the rest of the tag's last line, and that line's index. A tag that never
+ * closes within a few prose lines, or meets a fence, is only its first line.
+ */
+function openingTag(lines, i) {
+  const first = lines[i].text;
+  const at = first.search(/<Accordion\b/);
+  if (at === -1) return { text: first, after: '', end: i };
+  let quote = null;
+  let braces = 0;
+  let text = '';
+  for (let k = i; k < lines.length && k < i + TAG_LINES; k++) {
+    if (k > i && lines[k].fence) break;
+    const s = k === i ? first.slice(at) : lines[k].text;
+    for (let j = 0; j < s.length; j++) {
+      const c = s[j];
+      if (quote) {
+        if (c === quote) quote = null;
+      } else if (c === '"' || c === "'" || c === '`') quote = c;
+      else if (c === '{') braces++;
+      else if (c === '}') braces--;
+      else if (c === '>' && braces <= 0) return { text: first.slice(0, at) + text + s.slice(0, j + 1), after: s.slice(j + 1), end: k };
+    }
+    text += `${s}\n`;
+  }
+  return { text: first, after: '', end: i };
+}
 
 /**
  * Lines of a page with MDX comments blanked and fence lines marked: `fence` is `open`, `body` or `close` (folded
@@ -194,7 +227,7 @@ export function findBlocks(text, page) {
   let open = null;
   const finish = (endIndex) => {
     const end = lines[endIndex]?.no ?? lines.length;
-    const inner = lines.slice(lines.findIndex((l) => l.no === open.startLine) + 1, open.form === 'accordion' ? endIndex : endIndex + 1);
+    const inner = lines.slice(open.bodyFrom, open.form === 'accordion' ? endIndex : endIndex + 1);
     const bad = errorLines.some((n) => n >= open.startLine && n <= end) || (unclosedComment && endIndex >= lines.length - 1);
     if (bad) malformed.push({ page, line: open.startLine, form: open.form });
     else blocks.push({ page, form: open.form, startLine: open.startLine, endLine: end, lines: inner });
@@ -205,7 +238,8 @@ export function findBlocks(text, page) {
     if (line.fence) continue;
     const heading = HEADING.exec(line.text);
     if (open?.form === 'heading' && heading && heading[1].length <= open.level) finish(i - 1);
-    const titled = ACCORDION_TITLE.exec(line.text);
+    const tag = openingTag(lines, i);
+    const titled = ACCORDION_TITLE.exec(tag.text);
     const startsAccordion = titled && isTitle(titled.slice(1).find((v) => v !== undefined));
     const startsHeading = heading && isTitle(heading[2]);
     if (open?.form === 'accordion') {
@@ -224,11 +258,14 @@ export function findBlocks(text, page) {
       open = null;
     }
     if (startsAccordion) {
-      const depth = (line.text.match(ACCORDION_OPEN) ?? []).length - (line.text.match(ACCORDION_CLOSE) ?? []).length;
-      open = { form: 'accordion', startLine: line.no, depth };
+      // The block starts after the tag's last line, which counts toward the depth like a one-line tag's.
+      const opened = `${tag.text}${tag.after}`;
+      const depth = (opened.match(ACCORDION_OPEN) ?? []).length - (opened.match(ACCORDION_CLOSE) ?? []).length;
+      open = { form: 'accordion', startLine: line.no, depth, bodyFrom: tag.end + 1 };
       if (depth <= 0) malformed.push({ page, line: line.no, form: 'accordion' }), (open = null);
+      i = tag.end;
     } else if (startsHeading) {
-      open = { form: 'heading', startLine: line.no, level: heading[1].length };
+      open = { form: 'heading', startLine: line.no, level: heading[1].length, bodyFrom: i + 1 };
     }
   }
   if (open?.form === 'accordion') malformed.push({ page, line: open.startLine, form: 'accordion' });
@@ -487,8 +524,9 @@ export function declaredNames(ts, text, page, sdkPackage) {
  * `{ keys }` for a typed object literal, or null when the chain leaves the SDK (a Promise, `any`, an array).
  */
 class Resolver {
-  constructor(typings) {
+  constructor(typings, bindingOf = () => null) {
     this.t = typings;
+    this.bindingOf = bindingOf;
   }
 
   step(state, name) {
@@ -532,7 +570,10 @@ class Resolver {
     return { owners, fail: null, last, state: s };
   }
 
-  /** A member name with no receiver: the first context level where an owner has it decides; two owners fail. */
+  /**
+   * A member name with no receiver: the first context level where an owner has it decides; two owners fail. Owners
+   * that declare it word for word are one answer only while no fact row tells them apart.
+   */
   inContext(name, levels) {
     for (const level of levels) {
       const hits = new Map();
@@ -540,14 +581,18 @@ class Resolver {
         for (const side of ['instance', 'static']) {
           const entries = this.t.member(owner, name, side);
           if (entries) {
-            // The same declaration, inherited or repeated word for word, is one answer.
-            hits.set(`${entries[0].static}\0${entries.map((e) => e.signature).join('\n')}`, { owner, side, entry: entries[0] });
+            // The same declaration, inherited, is one answer whatever owner reached it.
+            hits.set(`${entries[0].owner}\0${entries[0].static}`, { owner, side, entry: entries[0], entries });
             break;
           }
         }
       }
-      if (hits.size === 1) return { hit: [...hits.values()][0] };
-      if (hits.size > 1) return { fail: 'ambiguous_owner' };
+      const found = [...hits.values()];
+      const text = (h) => `${h.entry.static}\0${h.entries.map((e) => e.signature).join('\n')}`;
+      const fact = (h) => this.bindingOf(h.owner, name);
+      if (found.length === 1) return { hit: found[0] };
+      if (found.length > 1 && found.every((h) => text(h) === text(found[0]) && fact(h) === null)) return { hit: found.at(-1) };
+      if (found.length > 1) return { fail: 'ambiguous_owner' };
     }
     const anywhere = this.t.ownersOf(name, 'instance').length + this.t.ownersOf(name, 'static').length > 0;
     return { fail: anywhere ? 'unresolved_owner' : 'unknown_name' };
@@ -567,8 +612,8 @@ function ownerByName(typings, name) {
  * Check the SDK names of one block. Returns `{ diagnostics, subjects }`: name failures `{ rule, subject, line }`,
  * and every resolved method mention by unit and offset, for the fact check.
  */
-function checkNames(block, units, { typings, appNames }) {
-  const resolver = new Resolver(typings);
+function checkNames(block, units, { typings, appNames, facts }) {
+  const resolver = new Resolver(typings, (owner, method) => bindingFor(facts, owner, method));
   const diagnostics = [];
   const blockOwners = new Set();
   const pending = [];
@@ -700,6 +745,9 @@ const numberOf = (text) => {
   return Object.hasOwn(NUMBER_WORDS, t) ? NUMBER_WORDS[t] : Number(t);
 };
 
+/** The method binding of `owner.method`, or null. */
+const bindingFor = (bindings, owner, method) => bindings.find((x) => !x.setting && x.owner === owner && x.method === method) ?? null;
+
 /** The rows the bindings name, with the setting each setting binding answers to. Missing rows fail. */
 function bindingsFor(facts) {
   return BINDINGS.map((b) => {
@@ -727,6 +775,10 @@ function clausesOf(unit) {
   return out;
 }
 
+/** Prose with its emphasis blanked outside code spans; same length, so every offset holds. */
+const unformatted = (unit) => (unit.kind === 'code' ? unit.text : unit.text.replace(EMPHASIS, (m, at) => (
+  unit.spans.some((sp) => at >= sp.start && at < sp.end) ? m : ' '.repeat(m.length))));
+
 /**
  * Check limits, defaults, the server label and versions in one block. Returns `{ diagnostics, numbers }`:
  * fact and version failures `{ rule, subject, line }`, and numbers no fact row covers `{ context, literal, line }`.
@@ -736,6 +788,7 @@ function checkFacts(block, units, subjectsByUnit, { bindings }) {
   const numbers = [];
   for (const unit of units) {
     const text = unit.text;
+    const plain = unformatted(unit);
     const taken = [];
     const take = (start, end) => taken.push([start, end]);
     const isTaken = (i) => taken.some(([s, e]) => i >= s && i < e);
@@ -748,10 +801,11 @@ function checkFacts(block, units, subjectsByUnit, { bindings }) {
     let inherited = null;
     for (const clause of clauses) {
       const body = text.slice(clause.start, clause.end);
+      const plainBody = plain.slice(clause.start, clause.end);
       const subjects = [];
       for (const s of subjectsByUnit.get(unit) ?? []) {
         if (s.offset < clause.start || s.offset >= clause.end) continue;
-        const b = bindings.find((x) => !x.setting && x.owner === s.owner && x.method === s.method) ?? null;
+        const b = bindingFor(bindings, s.owner, s.method);
         subjects.push({ offset: s.offset, binding: b, name: `${s.owner}.${s.method}` });
       }
       for (const span of unit.spans) {
@@ -764,7 +818,7 @@ function checkFacts(block, units, subjectsByUnit, { bindings }) {
       const claims = [];
       for (const { kind, re, numberFirst } of CLAIMS) {
         re.lastIndex = 0;
-        for (const m of body.matchAll(re)) {
+        for (const m of plainBody.matchAll(re)) {
           const at = clause.start + m.index;
           if (isTaken(at) || unit.spans.some((s) => at >= s.start && at < s.end)) continue;
           const literal = numberFirst ? m[1] : m[1];
@@ -774,6 +828,14 @@ function checkFacts(block, units, subjectsByUnit, { bindings }) {
         }
       }
       claims.sort((a, b) => a.at - b.at);
+      // Where the claims without a number start, outside code spans.
+      const outside = (re) => [...plainBody.matchAll(re)].map((m) => ({ at: clause.start + m.index, m }))
+        .filter(({ at }) => !unit.spans.some((sp) => at >= sp.start && at < sp.end));
+      const required = outside(REQUIRED);
+      const noDefault = outside(NO_DEFAULT);
+      const otherDefault = outside(OTHER_DEFAULT);
+      // A label belongs to the claim before it, up to the next claim or subject.
+      const stops = [...claims.map((c) => c.at), ...[...required, ...noDefault, ...otherDefault].map((x) => x.at), ...subjects.map((x) => x.offset)];
       for (const claim of claims) {
         const subject = subjectFor(claim.at);
         take(claim.numAt, claim.numAt + claim.literal.length);
@@ -799,27 +861,26 @@ function checkFacts(block, units, subjectsByUnit, { bindings }) {
           continue;
         }
         if (subject.binding.serverSide === true) {
-          const next = claims.find((c) => c.at > claim.at);
-          const after = text.slice(claim.end, next ? next.at : clause.end);
+          const stop = Math.min(clause.end, ...stops.filter((x) => x >= claim.end));
+          const after = text.slice(claim.end, stop);
           if (!after.trimStart().startsWith(SERVER_LABEL) && !after.includes(` ${SERVER_LABEL}`) && !after.startsWith(SERVER_LABEL)) {
             diagnostics.push({ rule: 'server_label_missing', subject: `${key}.${claim.kind}`, line });
           }
         }
       }
       // Non-numeric claims: required, no default, and defaults that are not numbers.
-      for (const m of body.matchAll(REQUIRED)) {
-        const at = clause.start + m.index;
-        if (unit.spans.some((s) => at >= s.start && at < s.end)) continue;
+      for (const { at } of required) {
         const subject = subjectFor(at);
         if (!subject?.binding) continue;
         const v = subject.binding.value;
         const key = `${subject.binding.fact}${subject.binding.path.length ? `.${subject.binding.path.join('.')}` : ''}`;
+        // "is not required" claims the opposite.
+        const negated = NEGATION.test(plain.slice(clause.start, at));
         if (!Object.hasOwn(v, 'required')) diagnostics.push({ rule: 'wrong_property', subject: `${key}.required`, line: unit.lineAt(at) });
-        else if (v.required !== true) diagnostics.push({ rule: 'fact_mismatch', subject: `${key}.required`, line: unit.lineAt(at) });
+        else if (negated && v.required !== false) diagnostics.push({ rule: 'fact_mismatch', subject: `${key}.required=false`, line: unit.lineAt(at) });
+        else if (!negated && v.required !== true) diagnostics.push({ rule: 'fact_mismatch', subject: `${key}.required`, line: unit.lineAt(at) });
       }
-      for (const m of body.matchAll(NO_DEFAULT)) {
-        const at = clause.start + m.index;
-        if (unit.spans.some((s) => at >= s.start && at < s.end)) continue;
+      for (const { at } of noDefault) {
         const subject = subjectFor(at);
         if (!subject?.binding) {
           diagnostics.push({ rule: 'unmapped_default', subject: `${subject?.name ?? ''}:no default`, line: unit.lineAt(at) });
@@ -830,9 +891,7 @@ function checkFacts(block, units, subjectsByUnit, { bindings }) {
         if (!Object.hasOwn(v, 'default')) diagnostics.push({ rule: 'wrong_property', subject: `${key}.default`, line: unit.lineAt(at) });
         else if (v.default !== null) diagnostics.push({ rule: 'fact_mismatch', subject: `${key}.default=none`, line: unit.lineAt(at) });
       }
-      for (const m of body.matchAll(OTHER_DEFAULT)) {
-        const at = clause.start + m.index;
-        if (unit.spans.some((s) => at >= s.start && at < s.end)) continue;
+      for (const { at } of otherDefault) {
         if (claims.some((c) => c.kind === 'default' && Math.abs(c.at - at) < 40)) continue;
         const subject = subjectFor(at);
         diagnostics.push({ rule: 'unmapped_default', subject: `${subject?.name ?? ''}:${squash(body).toLowerCase()}`, line: unit.lineAt(at) });
@@ -894,7 +953,7 @@ export function checkPages(pages, { typings, facts, sdkPackage, ts }) {
     const appNames = declaredNames(ts, page.text, page.path, sdkPackage);
     for (const block of blocks) {
       const units = unitsOf(block);
-      const names = checkNames(block, units, { typings, appNames });
+      const names = checkNames(block, units, { typings, appNames, facts: bindings });
       const factResult = checkFacts(block, units, names.subjects, { bindings });
       const diagnostics = [...names.diagnostics, ...factResult.diagnostics].sort((a, b) => a.line - b.line);
       for (const d of diagnostics) push(d.rule, d.subject, d.line);

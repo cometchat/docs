@@ -64,6 +64,19 @@ describe('discovery', () => {
     assert.equal(findBlocks(page('## Quick reference', `${T}js`, 'x'), 'p').malformed.length, 1);
     assert.deepEqual(rules({ 'sdk/javascript/p.mdx': page('<Accordion title="Quick reference">', 'x') }), ['malformed_block accordion']);
   });
+  it('finds an accordion whose opening tag runs over several lines, and checks its block', () => {
+    const text = page(
+      '<Accordion', '  title="Quick reference"', '  defaultOpen>', '| A | `CometChat.doesNotExist()` |', '</Accordion>',
+      '<Accordion', '  title="Other">', 'not a block', '</Accordion>',
+    );
+    const { blocks, malformed } = findBlocks(text, 'p');
+    assert.deepEqual(malformed, []);
+    assert.deepEqual(blocks.map((b) => [b.form, b.startLine, b.endLine, b.lines.map((l) => l.text)]),
+      [['accordion', 1, 5, ['| A | `CometChat.doesNotExist()` |']]]);
+    assert.deepEqual(rules({ 'sdk/javascript/p.mdx': text }), ['unknown_name CometChat.doesNotExist']);
+    // The same content in a heading block gives the same result.
+    assert.deepEqual(rules({ 'sdk/javascript/p.mdx': page('## Quick reference', '| A | `CometChat.doesNotExist()` |') }), ['unknown_name CometChat.doesNotExist']);
+  });
   it('keeps source lines in memory, and old-version folders are not corpus pages', () => {
     const r = check({ 'sdk/javascript/p.mdx': accordion('| A | `CometChat.notAMethodHere()` |', '| B | `CometChat.alsoMissing()` |') });
     assert.deepEqual(r.failures.map((f) => f.line), [9, 10]);
@@ -97,6 +110,21 @@ describe('SDK names', () => {
       ['ambiguous_owner getTags', 'unresolved_owner fetchPrevious']);
     assert.deepEqual(one('| A | `CometChat.User` (tags via `getTags()`) · `CometChat.Group` |'), []);
   });
+  it('owners that declare a member word for word stay apart when their facts differ', () => {
+    const conversations = 'ConversationsRequestBuilder';
+    const users = 'UsersRequestBuilder';
+    // Both declare setLimit with the same text; the conversations and users rows differ.
+    assert.equal(typings.member(conversations, 'setLimit', 'instance')[0].signature, typings.member(users, 'setLimit', 'instance')[0].signature);
+    assert.notEqual(fact('conversations.setLimit').maximum, fact('entities.setLimit').users.maximum);
+    const both = (claim) => check({ 'sdk/javascript/p.mdx': page('## Quick reference', `\`CometChat.${conversations}\` and \`CometChat.${users}\``, '', claim) });
+    const users100 = both(`\`setLimit()\` maximum ${fact('entities.setLimit').users.maximum}`);
+    assert.deepEqual(users100.failures.map((f) => `${f.rule} ${f.texts[0]}`), ['ambiguous_owner setLimit']);
+    assert.deepEqual(users100.numbers.map((n) => n.literal), [String(fact('entities.setLimit').users.maximum)]);
+    assert.deepEqual(both(`\`setLimit()\` maximum ${fact('conversations.setLimit').maximum}`).failures.map((f) => f.rule), ['ambiguous_owner']);
+    // Without a fact row to tell them apart, the same declaration on two owners is one answer.
+    assert.equal(typings.member('TextMessage', 'getType', 'instance')[0].signature, typings.member('MessagesRequest', 'getType', 'instance')[0].signature);
+    assert.deepEqual(one('| A | `CometChat.TextMessage` · `CometChat.MessagesRequest` |', '| B | `getType()` |'), []);
+  });
   it('prose that calls a name absent still reports it; application and standard names are skipped', () => {
     assert.deepEqual(one('| A | `CometChat.removedMethod()` does not exist in this SDK |'), ['unknown_name CometChat.removedMethod']);
     const text = `${accordion('| Helpers | `isLimited(error: unknown): boolean` · `console.log(x)` · `JSON.stringify(v)` |')}\n${T}ts\nfunction isLimited(error: unknown) { return Boolean(error); }\n${T}\n`;
@@ -122,6 +150,23 @@ describe('limits and defaults', () => {
     assert.deepEqual(one('| C | `CometChat.ConversationsRequestBuilder` `setLimit()` has no default |'), []);
     assert.deepEqual(one('| C | `CometChat.MessagesRequestBuilder` `setLimit()` is required |'), ['wrong_property messages.setLimit.required']);
   });
+  it('a negated required claim is checked against the same row', () => {
+    const conv = '`CometChat.ConversationsRequestBuilder` `setLimit()`';
+    assert.equal(fact('conversations.setLimit').required, true);
+    assert.deepEqual(one(`| C | ${conv} is required |`), []);
+    assert.deepEqual(one(`| C | ${conv} is not required |`), ['fact_mismatch conversations.setLimit.required=false']);
+    assert.deepEqual(one(`| C | ${conv} isn't strictly required |`), ['fact_mismatch conversations.setLimit.required=false']);
+  });
+  it('reads a limit or default through inline formatting', () => {
+    const conv = '`CometChat.ConversationsRequestBuilder` `setLimit()`';
+    const wrong = ['fact_mismatch conversations.setLimit.maximum=thirty'];
+    assert.deepEqual(one(`| C | ${conv} maximum thirty |`), wrong);
+    assert.deepEqual(one(`| C | ${conv} maximum **thirty** |`), wrong);
+    assert.deepEqual(one(`| C | ${conv} _maximum_ <strong>thirty</strong> |`), wrong);
+    assert.deepEqual(one(`| C | ${conv} **maximum 30** |`), ['fact_mismatch conversations.setLimit.maximum=30']);
+    assert.deepEqual(one(`| C | ${conv} maximum **${fact('conversations.setLimit').maximum}** |`), []);
+    assert.deepEqual(numbers(`| C | ${conv} maximum **${fact('conversations.setLimit').maximum}** |`), []);
+  });
   it('normalizes units against the row, and fails a default without a row', () => {
     const size = fact('media.fileSize');
     const mb = size.defaultBytes / 1024 / 1024;
@@ -146,6 +191,10 @@ describe('limits and defaults', () => {
     assert.deepEqual(one(`| C | ${users} \`setUIDs()\` fetches a maximum of ${uids} users per request (enforced by the server) |`), []);
     // Another row's label doesn't count, and a client-side row needs none.
     assert.deepEqual(one(`| C | ${users} \`setUIDs()\` maximum ${uids} |`, '| D | (enforced by the server) |'), ['server_label_missing users.setUIDs.maximum']);
+    // Nor does a label in the same clause that follows another subject or claim.
+    assert.deepEqual(one(`| C | ${users} \`setUIDs()\` maximum ${uids} users, whereas \`setLimit()\` is required (enforced by the server) |`),
+      ['server_label_missing users.setUIDs.maximum']);
+    assert.deepEqual(one(`| C | ${users} \`setUIDs()\` maximum ${uids} users (enforced by the server), whereas \`setLimit()\` is required |`), []);
     assert.equal(facts.facts['conversations.setLimit'].serverSide, false);
     assert.deepEqual(one(`| C | \`CometChat.ConversationsRequestBuilder\` \`setLimit()\` maximum ${conv.maximum} |`), []);
   });

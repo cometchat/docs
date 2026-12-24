@@ -401,7 +401,7 @@ Nothing in the trust model depends on that setting.
 `check-quick-reference.mjs` is the job's second step. It reads every Quick Reference block of the immediate
 `sdk/javascript/*.mdx` pages (old-version folders are not read): an `<Accordion>` titled "AI Integration Quick
 Reference" or "Quick reference", or a heading with either title, which runs to the next heading of the same or a
-higher level. A title inside a fence or an MDX comment is not a block. An unclosed accordion, a block inside a
+higher level. An opening tag may run over several lines. A title inside a fence or an MDX comment is not a block. An unclosed accordion, a block inside a
 block, or a fence or comment that never closes inside one is `malformed_block`.
 
 ```bash
@@ -423,17 +423,19 @@ stops with `sdk_version_mismatch`). Typings come from `read-typings.mjs`.
   resolves through the class the same cell names last, then the cell, then the block, then the `CometChat`
   facade; a `.x()` span continues the previous span's chain (`.build()` → `.fetchNext()`). Failures:
   `unknown_name` (declared nowhere), `wrong_owner` (only on another class), `ambiguous_owner` (two classes in
-  context declare it differently), `unresolved_owner` (no class in context has it). Names the page declares in its
+  context declare it differently, or word for word when their facts rows differ), `unresolved_owner` (no class in context has it). Names the page declares in its
   own JS/TS fences, standard JavaScript names, label spans of plain words and key paths with no call
   (`file.size.max`) are not SDK names. Prose that says a name is absent doesn't exempt it.
 - **Limits and defaults.** A claim (`maximum 50`, `up to fifty`, `default 100 MB`, `is required`, `no default`)
   binds to the facts row of its subject: the owner and method it names, or a setting the row names
   (`value.setting`). `BINDINGS` in the script holds keys and property names only, never values. A value that
   differs is `fact_mismatch`; a property the row doesn't have is `wrong_property`; a non-numeric default with no
-  row is `unmapped_default`. Units are converted (`MB` against `defaultBytes`). Every other number, including
+  row is `unmapped_default`. Units are converted (`MB` against `defaultBytes`). Emphasis (`**fifty**`) is read
+  through, and a negated claim (`is not required`) is checked as the opposite value. Every other number, including
   example arguments, arithmetic and comments, needs an allowlist record.
 - **Server label.** A claim bound to a `serverSide: true` row needs `(enforced by the server)` after it in the same
-  clause: `server_label_missing`. Another cell's label doesn't count.
+  clause, before the next subject or claim: `server_label_missing`. Another cell's or another claim's label doesn't
+  count.
 - **Versions.** A version literal (`1.2.3`, `v1.2`) in text, a table, code or a comment is `sdk_version`. Link
   targets aren't read, so a versioned link target that prints no version passes. A version is never a number, so
   no allowlist record can cover it.
