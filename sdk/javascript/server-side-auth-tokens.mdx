@@ -1,0 +1,303 @@
+---
+title: "Server-side auth tokens"
+sidebarTitle: "Server-side auth tokens"
+description: "Create a CometChat auth token on your server with the REST API, return it in your login response and log the JavaScript SDK in with it. Node.js and PHP examples."
+---
+
+This page shows the production way to log a user in to the JavaScript SDK. Your server creates an auth token for the user with the [Create Auth Token](/rest-api/auth-tokens/create) REST API and returns it in your app's login response. The browser then calls `CometChat.login(authToken)`.
+
+The REST API key stays on your server. The browser never sees it, and it never builds a token itself.
+
+## Prerequisites
+
+- Your app already verifies its users at login. The token is created only after that check passes, for the user it verified.
+- The user exists in CometChat. Create users with the [Create User](/rest-api/users/create) REST API when they sign up; this page doesn't create them.
+- You know each user's CometChat `uid`, from your own user record.
+- Your server has your app ID, region and REST API key, from the [CometChat dashboard](https://app.cometchat.com), in its environment.
+- The browser has the SDK installed and initialized with [`CometChat.init()`](/sdk/javascript/setup-sdk).
+
+## How it works
+
+1. The browser sends the login form to your server.
+2. Your server checks the credentials the way it already does.
+3. Your server calls `POST /users/{uid}/auth_tokens` with its REST API key and reads the token from `data.authToken`.
+4. Your server returns the token in the login response, next to the user's other details.
+5. The browser calls `CometChat.login(authToken)`.
+
+## Step 1: set the server environment
+
+Set these variables where your server runs. Keep the REST API key out of the browser, your repository and your logs.
+
+```bash
+export COMETCHAT_APP_ID="YOUR_APP_ID"
+export COMETCHAT_REGION="us"            # us, eu or in
+export COMETCHAT_REST_API_KEY="YOUR_REST_API_KEY"
+```
+
+## Step 2: create the token on your server
+
+Both files do the same thing. `createCometChatAuthToken(uid)` sends `POST https://{appId}.api-{region}.cometchat.io/v3/users/{uid}/auth_tokens` with the `apikey` header and returns `data.authToken`. A failed request, an error status or a response without a token raises an error with CometChat's error code, such as `ERR_UID_NOT_FOUND`, instead of returning an empty token.
+
+`loginResponse()` shows where the token goes: call it from your login handler after your own check has passed, with the user record that check returned. The `uid` comes from that record, never from the request.
+
+Run either file from the command line with the `uid` of an existing user to check your setup. It prints a token, so run it only against a test app.
+
+<Tabs>
+<Tab title="Node.js">
+```javascript
+// cometchat-auth-token.mjs (Node.js 20)
+import { pathToFileURL } from "node:url";
+
+function requireEnv(name) {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`${name} is not set`);
+  }
+  return value;
+}
+
+export async function createCometChatAuthToken(uid) {
+  const appId = requireEnv("COMETCHAT_APP_ID");
+  const region = requireEnv("COMETCHAT_REGION");
+  const restApiKey = requireEnv("COMETCHAT_REST_API_KEY"); // server-side only
+
+  const url = `https://${appId}.api-${region}.cometchat.io/v3/users/${encodeURIComponent(uid)}/auth_tokens`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      apikey: restApiKey,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: "{}", // the only body field, force, is optional
+    signal: AbortSignal.timeout(10000),
+  });
+
+  let json = null;
+  try {
+    json = await response.json();
+  } catch {
+    // Not JSON: handled below.
+  }
+  if (!response.ok) {
+    throw new Error(json?.error?.code ?? `HTTP ${response.status}`);
+  }
+  const authToken = json?.data?.authToken;
+  if (typeof authToken !== "string" || authToken === "") {
+    throw new Error("ERR_UNEXPECTED_RESPONSE");
+  }
+  return authToken;
+}
+
+// Call from your login handler after your own check has passed.
+// verifiedUser is the record that check returned.
+export async function loginResponse(verifiedUser) {
+  return {
+    user: { id: verifiedUser.id, name: verifiedUser.name },
+    chatAuthToken: await createCometChatAuthToken(verifiedUser.cometchatUid),
+  };
+}
+
+// Setup check: node cometchat-auth-token.mjs <uid>
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const uid = process.argv[2];
+  if (!uid) {
+    console.error("Usage: node cometchat-auth-token.mjs <uid>");
+    process.exit(1);
+  }
+  createCometChatAuthToken(uid).then(
+    (authToken) => console.log(JSON.stringify({ uid, authToken })),
+    (error) => {
+      console.error("Auth token failed:", error.message);
+      process.exit(1);
+    }
+  );
+}
+```
+</Tab>
+<Tab title="PHP">
+```php
+<?php
+// cometchat_auth_token.php (PHP 8 with the curl extension)
+
+function requireEnv(string $name): string
+{
+    $value = getenv($name);
+    if ($value === false || $value === '') {
+        throw new RuntimeException("$name is not set");
+    }
+    return $value;
+}
+
+function createCometChatAuthToken(string $uid): string
+{
+    $appId      = requireEnv('COMETCHAT_APP_ID');
+    $region     = requireEnv('COMETCHAT_REGION');
+    $restApiKey = requireEnv('COMETCHAT_REST_API_KEY'); // server-side only
+
+    $url = sprintf('https://%s.api-%s.cometchat.io/v3/users/%s/auth_tokens', $appId, $region, rawurlencode($uid));
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => '{}', // the only body field, force, is optional
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT        => 10,
+        CURLOPT_HTTPHEADER     => ['apikey: ' . $restApiKey, 'Content-Type: application/json', 'Accept: application/json'],
+    ]);
+    $body = curl_exec($ch);
+    if ($body === false) {
+        throw new RuntimeException('Request failed: ' . curl_error($ch));
+    }
+    $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+
+    $json = json_decode($body, true);
+    if ($status < 200 || $status >= 300) {
+        throw new RuntimeException($json['error']['code'] ?? "HTTP $status");
+    }
+    $authToken = $json['data']['authToken'] ?? null;
+    if (!is_string($authToken) || $authToken === '') {
+        throw new RuntimeException('ERR_UNEXPECTED_RESPONSE');
+    }
+    return $authToken;
+}
+
+// Call from your login handler after your own check has passed.
+// $verifiedUser is the record that check returned.
+function loginResponse(array $verifiedUser): array
+{
+    return [
+        'user'          => ['id' => $verifiedUser['id'], 'name' => $verifiedUser['name']],
+        'chatAuthToken' => createCometChatAuthToken($verifiedUser['cometchatUid']),
+    ];
+}
+
+// Setup check: php cometchat_auth_token.php <uid>
+if (PHP_SAPI === 'cli' && isset($argv[0]) && realpath($argv[0]) === __FILE__) {
+    if (!isset($argv[1])) {
+        fwrite(STDERR, "Usage: php cometchat_auth_token.php <uid>\n");
+        exit(1);
+    }
+    try {
+        echo json_encode(['uid' => $argv[1], 'authToken' => createCometChatAuthToken($argv[1])]), "\n";
+    } catch (RuntimeException $e) {
+        fwrite(STDERR, 'Auth token failed: ' . $e->getMessage() . "\n");
+        exit(1);
+    }
+}
+```
+</Tab>
+</Tabs>
+
+Check the setup with an existing user:
+
+```bash
+node cometchat-auth-token.mjs cometchat-uid-1
+php cometchat_auth_token.php cometchat-uid-1
+```
+
+Each prints `{"uid":"cometchat-uid-1","authToken":"..."}`. An unknown `uid` prints `Auth token failed: ERR_UID_NOT_FOUND`.
+
+Your login handler then sends the result of `loginResponse()` as JSON:
+
+```json
+{
+  "user": { "id": "42", "name": "Kevin" },
+  "chatAuthToken": "cometchat-uid-1_..."
+}
+```
+
+## Step 3: log in from the browser
+
+Use the token from the login response. On a page reload, `getLoggedinUser()` returns the cached user, so no new token is needed. Run your chat setup from one function that both paths call.
+
+<Tabs>
+<Tab title="JavaScript">
+```javascript
+import { CometChat } from "@cometchat/chat-sdk-javascript";
+
+// Runs after a fresh login and when the SDK restores the session on reload.
+function onLoggedIn(user) {
+  console.log("CometChat ready for", user.getUid());
+}
+
+// Call from the code that submits your login form. CometChat.init() has already run.
+async function loginToApp(credentials) {
+  const response = await fetch("/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(credentials),
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error ?? "Login failed");
+  }
+
+  const user = await CometChat.login(data.chatAuthToken);
+  onLoggedIn(user);
+}
+
+// On page load: reuse the SDK's cached session if there is one.
+CometChat.getLoggedinUser().then((user) => {
+  if (user) {
+    onLoggedIn(user);
+  }
+});
+```
+</Tab>
+<Tab title="TypeScript">
+```typescript
+import { CometChat } from "@cometchat/chat-sdk-javascript";
+
+interface LoginResponse {
+  user: { id: string; name: string };
+  chatAuthToken: string;
+}
+
+// Runs after a fresh login and when the SDK restores the session on reload.
+function onLoggedIn(user: CometChat.User): void {
+  console.log("CometChat ready for", user.getUid());
+}
+
+// Call from the code that submits your login form. CometChat.init() has already run.
+async function loginToApp(credentials: { email: string; password: string }): Promise<void> {
+  const response = await fetch("/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(credentials),
+  });
+  if (!response.ok) {
+    throw new Error("Login failed");
+  }
+  const data = (await response.json()) as LoginResponse;
+
+  const user: CometChat.User = await CometChat.login(data.chatAuthToken);
+  onLoggedIn(user);
+}
+
+// On page load: reuse the SDK's cached session if there is one.
+CometChat.getLoggedinUser().then((user: CometChat.User | null) => {
+  if (user) {
+    onLoggedIn(user);
+  }
+});
+```
+</Tab>
+</Tabs>
+
+`CometChat.login()` is declared as `login(...args: any): Promise<User>`: called with one argument, it logs in with an auth token. It resolves with the logged-in [`User`](/sdk/reference/entities#user) and rejects with a [`CometChatException`](/sdk/reference/auxiliary#cometchatexception).
+
+## Log out and revoke
+
+Call `CometChat.logout()` from your app's own logout and account-switch code, so the cached SDK user never outlives your app's login. To cut off a user's access from the server, for example after a password reset, revoke their tokens with [Delete Auth Token](/rest-api/auth-tokens/delete) or [Flush Auth Tokens](/rest-api/auth-tokens/flush).
+
+## Quick reference
+
+| Item | Value |
+| --- | --- |
+| Package and import | `@cometchat/chat-sdk-javascript`; `import { CometChat } from "@cometchat/chat-sdk-javascript"` |
+| Server call | `POST /users/{uid}/auth_tokens` with the `apikey` header and the body `{}`; the token is `data.authToken` |
+| Client methods | `CometChat.login(...args: any): Promise<User>`, called as `CometChat.login(authToken)`; `CometChat.getLoggedinUser(): Promise<User \| null>`; `CometChat.logout(): Promise<Object>` |
+| Returns | `login()` resolves with the logged-in `User`; `getLoggedinUser()` resolves with the cached `User` or `null` |
+| Prerequisites | The user exists in CometChat; the REST API key is in the server environment only; SDK initialized in the browser |
+| Errors | The REST API returns an error code such as `ERR_UID_NOT_FOUND`; `login()` rejects with `CometChatException` |
+| Related | [Authentication](/sdk/javascript/authentication-overview); [Create Auth Token](/rest-api/auth-tokens/create); [REST API authentication](/rest-api/authentication); [Delete Auth Token](/rest-api/auth-tokens/delete) |
