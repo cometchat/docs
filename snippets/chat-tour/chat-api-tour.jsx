@@ -1672,7 +1672,7 @@ html.dark .cct-mine .cct-bubble{background:#6852D6;color:#fff}
 .cct-reactions{display:flex;gap:4px;flex-wrap:wrap}
 .cct-chip{font-size:12px;border:1px solid rgba(0,0,0,.1);border-radius:999px;padding:1px 8px;background:#fff;color:#111827}
 .cct-chip-mine{border-color:#6852D6;background:#f1effc}
-.cct-replies{background:none;border:0;padding:0;color:#6852D6;font-size:12px;font-weight:600;cursor:pointer}
+.cct-replies{align-self:flex-start;text-align:left;background:none;border:0;padding:0 2px;color:#6852D6;font-size:12px;font-weight:600;cursor:pointer}
 .cct-poll{min-width:210px}
 .cct-mine .cct-poll{background:#f1effc;color:#111827}
 html.dark .cct-mine .cct-poll{background:#1c1f28;color:#e5e7eb}
