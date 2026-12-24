@@ -642,6 +642,16 @@ test('real JavaScript index matches an independent navigation fixture in exact o
   for (const pattern of [/once at app startup/, /getLoggedinUser/, /Auth Tokens/, /REST API keys and Auth Keys/,
     /Remove listeners/, /node_modules\/@cometchat\/chat-sdk-javascript\/CometChat\.d\.ts/, /Never answer API questions from memory/]) assert.match(rules, pattern);
   for (const rule of config.platformFiles['Chat & Messaging > SDKs > JavaScript'].rules) assert.ok(rules.includes(rule));
+  assert.match(rules, /When docs and installed typings disagree, check `node_modules\//);
+  const jsRules = config.platformFiles['Chat & Messaging > SDKs > JavaScript'].rules;
+  assert.equal(jsRules.filter((r) => /\.d\.ts/.test(r)).length, 1);
+  // The hand-written index points to these rules instead of repeating them; skipped once the page is retired.
+  const oldIndex = path.join(root, 'sdk/javascript/llms-javascript-v4.mdx');
+  if (fs.existsSync(oldIndex)) {
+    const indexText = fs.readFileSync(oldIndex, 'utf8');
+    assert.doesNotMatch(indexText, /never read a\s+package/i);
+    assert.match(indexText, /never answer API(s| questions)\s+from memory/i);
+  }
   assert.doesNotMatch(text, /```/);
   assert.equal(fs.readFileSync(path.join(root, 'sdk/javascript/llms.txt'), 'utf8'), text);
 });
