@@ -9,6 +9,9 @@
 //   node scripts/llms/check-full-corpus.mjs --base <preview> --wait-for llms.txt [--timeout 900]
 //       first waits until <base>/llms.txt equals the local llms.txt, so the deployment under test
 //       is this commit's, then checks <base>/llms-full.txt
+//       Seen on 25 Dec 2026 (b9f4762e, b1f2370a): a branch's preview kept the platform files of its first push,
+//       although its pages and its root llms.txt were updated. It wasn't a cache: last-modified was the first push.
+//       The check then fails although the repository files are right.
 //       A platform file that does not match yet is fetched again every 20 s until --timeout, then fails.
 //   node scripts/llms/check-full-corpus.mjs --file <corpus.txt>   check a local copy (tests); no platform files
 //   --root <dir>                                                   read the platform files from another checkout
@@ -58,7 +61,9 @@ async function get(url) {
 
 async function getBytes(url) {
   const res = await fetch(url, { redirect: 'follow', headers: { 'cache-control': 'no-cache' } });
-  return { status: res.status, contentType: res.headers.get('content-type'), body: Buffer.from(await res.arrayBuffer()) };
+  const cache = ['age', 'cache-control', 'cf-cache-status', 'x-vercel-cache', 'x-cache', 'etag', 'last-modified']
+    .filter((h) => res.headers.has(h)).map((h) => `${h}: ${res.headers.get(h)}`).join(', ');
+  return { status: res.status, contentType: res.headers.get('content-type'), cache, body: Buffer.from(await res.arrayBuffer()) };
 }
 
 async function main() {
@@ -109,7 +114,7 @@ async function main() {
         const served = await getBytes(`${base}/${name}`).catch((e) => ({ status: `no answer (${e.message})`, contentType: null, body: Buffer.alloc(0) }));
         found = checkServedFile(name, served, expected);
         if (!found.length || expected === null || Date.now() >= deadline) break;
-        console.log(`${base}/${name} does not match yet (${found[0]}); retrying`);
+        console.log(`${base}/${name} does not match yet (${found[0]}; ${served.cache || 'no cache headers'}); retrying`);
         await new Promise((ok) => setTimeout(ok, 20000));
       }
       platform.push(...found);
