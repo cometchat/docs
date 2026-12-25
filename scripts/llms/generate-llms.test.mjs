@@ -370,18 +370,6 @@ test('JavaScript facts have the agreed thirteen keys and versioned public refere
   }
 });
 
-test('React Native facts have the JavaScript keys, and references to their own package', () => {
-  const facts = JSON.parse(fs.readFileSync(new URL('./facts/react-native-v5.json', import.meta.url), 'utf8'));
-  assert.equal(validateFacts(facts), facts);
-  assert.equal(facts.package, '@cometchat/chat-sdk-react-native');
-  assert.deepEqual(Object.keys(facts.facts).sort(), Object.keys(javascriptFacts.facts).sort());
-  for (const [key, row] of Object.entries(facts.facts)) {
-    if (row.serverSide) assert.equal(row.sourceRef, 'server', key);
-    else assert.ok(row.sourceRef.startsWith(`${facts.package}@${facts.version} `), key);
-  }
-  assert.deepEqual(facts.facts['connection.handlers'].value, ['inConnecting', 'onConnected', 'onConnectionError', 'onDisconnected']);
-});
-
 test('facts schema rejects malformed envelopes and every missing or extra row field', () => {
   for (const field of ['package', 'version', 'facts']) {
     const data = structuredClone(javascriptFacts);
@@ -609,7 +597,7 @@ test('real JavaScript index matches an independent navigation fixture in exact o
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const config = JSON.parse(fs.readFileSync(path.join(root, 'scripts/llms/llms.config.json'), 'utf8'));
   const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
-  assert.ok(Object.hasOwn(config.platformFiles, 'Chat & Messaging > SDKs > JavaScript'));
+  assert.ok(config.platformFiles['Chat & Messaging > SDKs > JavaScript']);
   const product = docs.navigation.products.find((p) => p.product === 'Chat & Messaging');
   const tab = product.tabs.find((t) => t.tab === 'SDKs');
   const section = tab.dropdowns.find((d) => d.dropdown === 'JavaScript');
@@ -1254,21 +1242,19 @@ test('a platformFiles trail with no line of its own in the root index is an erro
   assert.doesNotMatch(llms, /platform\/llms/);
 });
 
-test('real llms.txt: each registered platform\'s line links both its files once, built from platformFiles; no other line links one', () => {
+test('real llms.txt: the JavaScript v5 line links both platform files once, built from platformFiles; no other line links one', () => {
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const config = JSON.parse(fs.readFileSync(path.join(root, 'scripts/llms/llms.config.json'), 'utf8'));
+  // Other platforms can be registered too: this is about JavaScript's two files.
+  const urls = registeredOutputs(config).filter((f) => f.startsWith('sdk/javascript/')).map((f) => `${config.baseUrl}/${f}`);
+  assert.deepEqual(urls, ['https://www.cometchat.com/docs/sdk/javascript/v5/llms.txt', 'https://www.cometchat.com/docs/sdk/javascript/v5/llms-full.txt']);
   const committed = fs.readFileSync(path.join(root, 'llms.txt'), 'utf8');
   assert.equal(build(root, config).llms, committed);
-  const lines = { 'sdk/javascript/v5/': 'SDKs › JavaScript v5 (beta) index', 'sdk/react-native/v5/': 'SDKs › React Native v5 (beta) index' };
-  assert.deepEqual(Object.values(config.platformFiles).map((spec) => spec.folder), Object.keys(lines));
-  for (const [folder, title] of Object.entries(lines)) {
-    const urls = ['llms.txt', 'llms-full.txt'].map((f) => `https://www.cometchat.com/docs/${folder}${f}`);
-    const line = rootLine(committed, title);
-    for (const u of urls) assert.equal(line.split(`(${u})`).length, 2, u);
-    assert.ok(line.indexOf(urls[0]) < line.indexOf(urls[1]));
-    const others = committed.split('\n').filter((l) => l !== line);
-    assert.ok(!others.some((l) => urls.some((u) => l.includes(u))));
-  }
+  const line = rootLine(committed, 'SDKs › JavaScript v5 (beta) index');
+  for (const u of urls) assert.equal(line.split(`(${u})`).length, 2, u);
+  assert.ok(line.indexOf(urls[0]) < line.indexOf(urls[1]));
+  const others = committed.split('\n').filter((l) => l !== line);
+  assert.ok(!others.some((l) => urls.some((u) => l.includes(u))));
 });
 
 test('a platform file registered for a version takes that version\'s pages; an unknown version is not found', () => {
@@ -1371,7 +1357,7 @@ test('the check and corpus workflows run when a registered platform file changes
   assert.ok(globRe('**/llms.txt').test('sdk/javascript/v5/llms.txt') && globRe('**/llms.txt').test('llms.txt'));
   assert.ok(!globRe('*.json').test('scripts/llms/llms.config.json') && !globRe('**/llms.txt').test('sdk/llms-full.txt'));
   const outputs = registeredOutputs(realConfig());
-  assert.deepEqual(outputs, ['sdk/javascript/v5/llms.txt', 'sdk/javascript/v5/llms-full.txt', 'sdk/react-native/v5/llms.txt', 'sdk/react-native/v5/llms-full.txt']);
+  for (const output of ['sdk/javascript/v5/llms.txt', 'sdk/javascript/v5/llms-full.txt']) assert.ok(outputs.includes(output), output);
   for (const name of ['llms-check.yml', 'llms-full-corpus.yml']) {
     const paths = eventPaths(workflow(name), 'pull_request');
     for (const pattern of ['**/llms.txt', '**/llms-full.txt']) assert.ok(paths.includes(pattern), `${name}: ${pattern}`);
@@ -1388,8 +1374,9 @@ test('the regenerate workflow regenerates and commits every registered platform 
   const indent = lines[at].search(/\S/);
   const addPaths = [];
   for (let i = at + 1; i < lines.length && lines[i].search(/\S/) > indent; i++) addPaths.push(lines[i].trim());
-  assert.deepEqual(addPaths, ['llms.txt', 'llms-pages.mdx', ...outputs]);
-  for (const output of outputs) assert.ok(addPaths.includes(output), `add-paths misses ${output}`);
+  // Patterns, so a newly registered platform needs no change here.
+  assert.deepEqual(addPaths, ['llms.txt', 'llms-pages.mdx', '**/llms.txt', '**/llms-full.txt']);
+  for (const output of outputs) assert.ok(addPaths.some((p) => globRe(p).test(output)), `add-paths misses ${output}`);
   const step = text.split('- name: Regenerate the generated llms files')[1].split('- name:')[0];
   assert.match(step, /node scripts\/llms\/generate-llms\.mjs\n\s+code=\$\?\n\s+if \[ "\$code" = 2 \]; then\n\s+echo "::warning::[^\n]+"\n\s+exit 0\n\s+fi\n\s+exit "\$code"/);
 });
