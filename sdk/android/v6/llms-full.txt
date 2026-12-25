@@ -1272,7 +1272,7 @@ While your app is disconnected, use [push notifications](https://www.cometchat.c
 
 When the connection drops, the SDK tries again by itself. It waits about 1 second before the first try, then 2, 4, 8 and at most 15 seconds, each with some variation. The waits start over when a network comes back or the app returns to the foreground. An attempt that takes longer than 10 seconds is given up and tried again.
 
-After you call `disconnect()`, the SDK doesn't reconnect until you call `connect()` or a user logs in.
+After you call `disconnect()`, these retries stop. In automatic mode the SDK still connects again the next time your app comes to the foreground. To stay disconnected until you call `connect()`, [turn automatic mode off](https://www.cometchat.com/docs/sdk/android/v6/connection-behaviour#control-the-connection-yourself).
 
 ## Control the connection yourself
 
@@ -1752,7 +1752,7 @@ An app can have WebSocket connections turned off in its CometChat settings. The 
 # Prepare your release
 Source: https://www.cometchat.com/docs/sdk/android/v6/publishing-app-on-playstore
 
-> What to check in an Android app with the CometChat SDK before you publish it on Google Play.
+> What to check in an Android app before you publish it on Google Play.
 
 Check these points in the release build, not in the debug build.
 
@@ -1785,7 +1785,7 @@ Test the release build after you turn R8 on: log in, send and receive a message,
 
 The SDK keeps its login credentials in the no-backup folder, so a restored app starts logged out. Handle that as in [Session and token storage](https://www.cometchat.com/docs/sdk/android/v6/session-and-token-storage#when-a-user-has-to-log-in-again).
 
-If your app turns [offline support](https://www.cometchat.com/docs/sdk/android/v6/offline-enable) on, decide whether saved chats may be part of a device backup.
+Chats and files that [offline support](https://www.cometchat.com/docs/sdk/android/v6/offline-enable) saves are never part of a device backup. After a restore, the SDK loads them from the server again.
 
 ## Fill in the Data safety form
 
@@ -1862,7 +1862,7 @@ Cards can only be received. See [Card messages](https://www.cometchat.com/docs/s
 
 ## The send listener
 
-All send methods take a `MessageSentListener`. Its callbacks run on the main thread.
+All send methods take a `MessageSentListener`. Most of its callbacks run on the main thread, but switch to it yourself before you change views.
 
 | Callback | When |
 | --- | --- |
@@ -2059,7 +2059,7 @@ The receiver gets it in `onCustomMessageReceived()`, with your type in `getType(
 | Setting | Effect |
 | --- | --- |
 | `setConversationText(text)` | The text for push, email and SMS notifications |
-| `shouldUpdateConversation(false)` | The message doesn't become the conversation's last message. The default is `true`. |
+| `shouldUpdateConversation(true)` | The message always becomes the conversation's last message. Without it, or with `false`, your app's settings for conversation updates decide. When those aren't set, custom messages do become the last message. |
 | `setSubType(subType)` | A second type name of your own, for example to group several custom types |
 
 ## Add data to any message
@@ -2531,6 +2531,40 @@ request.clearAll();
 >
 > There is no auto-clear on send or logout — call `clearAll()` yourself after a successful send (or when abandoning the composer) so the batch doesn't linger in memory.
 
+## After an app restart
+
+With [offline support](https://www.cometchat.com/docs/sdk/android/v6/offline-enable) on, get the batch back and show its files again. A file that was uploading when the app closed comes back as `FAILED`. `retryAttachment()` uploads it from the SDK's own copy, so you don't need the original file:
+
+**Kotlin**
+
+```kotlin
+val request = CometChat.getExistingUploadFileRequest(receiverId, CometChatConstants.RECEIVER_TYPE_USER)
+
+request?.items?.forEach { item ->
+    if (item.state == UploadFileItemStatus.State.FAILED) {
+        request.retryAttachment(item.fileId, listener)
+    }
+}
+```
+
+**Java**
+
+```java
+UploadFileRequest request = CometChat.getExistingUploadFileRequest(receiverId, CometChatConstants.RECEIVER_TYPE_USER);
+
+if (request != null) {
+    for (UploadFileItemStatus item : request.getItems()) {
+        if (item.getState() == UploadFileItemStatus.State.FAILED) {
+            request.retryAttachment(item.getFileId(), listener);
+        }
+    }
+}
+```
+
+- `getExistingUploadFileRequest()` returns `null` when there is no batch, or when offline support is off.
+- `getItems()` lists every file with its ID, name, size, state, error and attachment. It works for a new batch too.
+- `retryAttachment()` does nothing for a file that isn't `FAILED`, such as a rejected one.
+
 ## Send the uploaded files as a media message
 
 Once your files are uploaded, collect their `Attachment`s (from `request.getAttachments()` or from `result.getSuccessful()` in `onComplete`), set them on a `MediaMessage` built with the **no-file constructor**, and send. One batch can go out as a single multi-attachment message, or you can split the attachments across several messages — e.g. one message per media type using `getAttachmentsByType()`, reusing the same batch id across the sends.
@@ -2556,9 +2590,13 @@ val listener = object : UploadFileListener() {
         markRejected(fileId, error)  // offer Remove/Replace
     }
 
+    private var sent = false
+
     override fun onComplete(result: UploadResult) {
+        // Runs again after a retry or when files are added, so send only once
         val attachments = request.getAttachments()
-        if (attachments.isEmpty()) return
+        if (sent || attachments.isEmpty()) return
+        sent = true
 
         val mediaMessage = MediaMessage(
             receiverId,
@@ -2615,10 +2653,14 @@ UploadFileListener listener = new UploadFileListener() {
         markRejected(fileId, error);  // offer Remove/Replace
     }
 
+    private boolean sent = false;
+
     @Override
     public void onComplete(UploadResult result) {
+        // Runs again after a retry or when files are added, so send only once
         List<Attachment> attachments = request.getAttachments();
-        if (attachments.isEmpty()) return;
+        if (sent || attachments.isEmpty()) return;
+        sent = true;
 
         MediaMessage mediaMessage = new MediaMessage(
             receiverId,
@@ -2731,6 +2773,8 @@ Every error delivered to `onFileError` / `onFileFailure` (and `onError` callback
 | Library | `com.cometchat:chat-sdk-android` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/android-v6.json) |
 | Import | `com.cometchat.chat.core.CometChat` |
 | Methods | `CometChat.createUploadFileRequest(String receiverId, String receiverType)` returns `UploadFileRequest` |
+|  | `CometChat.getExistingUploadFileRequest(String receiverId, String receiverType)` returns `UploadFileRequest` |
+|  | `CometChat.getExistingUploadFileRequest(String receiverId, String receiverType, long parentMessageId)` returns `UploadFileRequest` |
 |  | `CometChat.getMaxAttachmentCount()` returns `int` |
 |  | `CometChat.getMaxFileSize()` returns `long` |
 |  | `CometChat.sendMediaMessage(MediaMessage message, MessageSentListener listener)` |
@@ -3091,7 +3135,7 @@ boolean isPhoto = CometChatConstants.CATEGORY_MESSAGE.equals(message.getCategory
 
 New categories can be added later. Show a neutral text, such as "Message not supported", for a category that your app doesn't know, or [fetch only the categories you show](https://www.cometchat.com/docs/sdk/android/v6/message-filtering-types-and-threads).
 
-![](https://www.cometchat.com/docs/images/message-structure-hierarchy-card.svg)
+  ![](https://www.cometchat.com/docs/images/message-structure-hierarchy-card.svg)
 
 ## Action messages
 
@@ -3183,7 +3227,7 @@ request.fetchPrevious(new CometChat.MessageFetchListener() {
 });
 ```
 
-This is a good request for a chat screen: no group notices, no calls, no thread replies and no deleted messages. You can combine all filters, except where this page says otherwise.
+This is a good request for a chat screen: no group notices, no calls, no thread replies and no deleted messages. You can combine the filters, except for [pinned and saved messages](https://www.cometchat.com/docs/sdk/android/v6/message-filtering-state#pinned-messages): those requests ignore every other filter.
 
 ## Find the filter you need
 
@@ -3452,7 +3496,7 @@ MessagesRequest request = new MessagesRequest.MessagesRequestBuilder()
         .build();
 ```
 
-Set a `UID` or a `GUID`. The newest pin comes first. See [Pin a message](https://www.cometchat.com/docs/sdk/android/v6/pin-message).
+Set a `UID` or a `GUID`. The newest pin comes first. The request ignores all other filters except `setLimit()`. See [Pin a message](https://www.cometchat.com/docs/sdk/android/v6/pin-message).
 
 ## Saved messages
 
@@ -3474,7 +3518,7 @@ MessagesRequest request = new MessagesRequest.MessagesRequestBuilder()
         .build();
 ```
 
-Saved messages belong to the logged-in user and come from all their conversations, so don't set a `UID` or a `GUID`. See [Save a message](https://www.cometchat.com/docs/sdk/android/v6/save-message).
+Saved messages belong to the logged-in user and come from all their conversations, so don't set a `UID` or a `GUID`. The request ignores all filters except `setLimit()`. See [Save a message](https://www.cometchat.com/docs/sdk/android/v6/save-message).
 
 ## Method reference
 
@@ -4444,7 +4488,7 @@ CometChat.editMessage(edited, new CometChat.CallbackListener<BaseMessage>() {
 });
 ```
 
-- Only `TextMessage` and `CustomMessage` can be edited. Other classes fail with `ERROR_INVALID_MESSAGE_TYPE`.
+- Edit only a `TextMessage` or a `CustomMessage`. The SDK doesn't check the class, so hide the edit button for other messages.
 - To change the tags, call `setTags()` on the edited message. The new tags replace the old ones.
 - An edit needs a network. With [offline support](https://www.cometchat.com/docs/sdk/android/v6/offline-send) on, it isn't queued like a new message.
 
@@ -7152,7 +7196,7 @@ It reports what the user [pins](https://www.cometchat.com/docs/sdk/android/v6/pi
 # AI assistant listener
 Source: https://www.cometchat.com/docs/sdk/android/v6/ai-assistant-listeners
 
-> Every event that a CometChat AI agent sends while it answers, and what each one holds, in your Android app.
+> Every event that a CometChat AI agent sends to your Android app while it answers, and what each one holds.
 
 The AI assistant listener follows an [AI agent](https://www.cometchat.com/docs/sdk/android/v6/ai-agents) while it works on an answer. All events come through one method:
 
@@ -7947,7 +7991,7 @@ You can't do this with your own message: it fails with `ERROR_MESSAGE_NOT_A_RECE
 
 ## Recover after a lost connection
 
-`markAsRead()` and `markAsDelivered()` need a real-time connection. Without one they fail with `ERROR_NO_WEBSOCKET_CONNECTION`, and the SDK doesn't send them later. Keep the newest message that was read in each conversation, and send it when the connection opens again:
+`markAsRead()` and `markAsDelivered()` need a network. When a receipt can't be sent, `onError` runs, for example with `ERROR_INTERNET_UNAVAILABLE`, and the SDK doesn't send it later. Keep the newest message that was read in each conversation, and send it when the connection opens again:
 
 **Kotlin**
 
@@ -8493,7 +8537,7 @@ A `UID` can have letters, digits, underscores and hyphens. Spaces and other char
 | Methods | `CometChat.createUser(User user, String apiKey, CallbackListener<User> listener)` |
 |  | `CometChat.updateCurrentUserDetails(User user, CallbackListener<User> listener)` |
 |  | `CometChat.updateUser(User user, String apiKey, CallbackListener<User> listener)` |
-| Prerequisites | `CometChat.init()` has succeeded and a user is [logged in](https://www.cometchat.com/docs/sdk/android/v6/authentication-overview) |
+| Prerequisites | `CometChat.init()` has succeeded. `updateCurrentUserDetails()` also needs a [logged-in](https://www.cometchat.com/docs/sdk/android/v6/authentication-overview) user; `createUser()` and `updateUser()` need the Auth Key instead |
 | Errors from the SDK | `CometChat.createUser()` · `CometChat.updateUser()`: `ERROR_API_KEY_NOT_FOUND`, `ERROR_INVALID_UID`, `ERROR_INVALID_USER`, `ERROR_INVALID_USER_NAME`<br/><br/>`CometChat.updateCurrentUserDetails()`: `ERROR_INVALID_USER`, `ERROR_INVALID_USER_NAME`<br/><br/>The server can send more. See [Error codes](https://www.cometchat.com/docs/sdk/android/v6/error-codes) |
 
 ***
@@ -8965,7 +9009,7 @@ CometChat.createGroupWithMembers(group, members, new ArrayList<>(), new CometCha
 | Methods | `CometChat.createGroup(Group group, CallbackListener<Group> listener)` |
 |  | `CometChat.createGroupWithMembers(Group group, List<GroupMember> members, List<String> bannedUserIds, CreateGroupWithMembersListener listener)` |
 | Prerequisites | `CometChat.init()` has succeeded and a user is [logged in](https://www.cometchat.com/docs/sdk/android/v6/authentication-overview) |
-| Errors from the SDK | `CometChat.createGroup()`: `ERROR_EMPTY_DESCRIPTION`, `ERROR_EMPTY_GROUP_NAME`, `ERROR_EMPTY_GROUP_TYPE`, `ERROR_EMPTY_ICON`, `ERROR_EMPTY_METADATA`, `ERROR_INVALID_GROUP`, `ERROR_INVALID_GUID`, `ERROR_PASSWORD_MISSING`<br/><br/>`CometChat.createGroupWithMembers()`: `ERROR_LIST_EMPTY`<br/><br/>The server can send more. See [Error codes](https://www.cometchat.com/docs/sdk/android/v6/error-codes) |
+| Errors from the SDK | `CometChat.createGroup()`: `ERROR_EMPTY_DESCRIPTION`, `ERROR_EMPTY_GROUP_NAME`, `ERROR_EMPTY_GROUP_TYPE`, `ERROR_EMPTY_ICON`, `ERROR_EMPTY_METADATA`, `ERROR_INVALID_GROUP`, `ERROR_INVALID_GUID`, `ERROR_PASSWORD_MISSING`<br/><br/>`CometChat.createGroupWithMembers()`: `ERROR_EMPTY_DESCRIPTION`, `ERROR_EMPTY_GROUP_NAME`, `ERROR_EMPTY_GROUP_TYPE`, `ERROR_EMPTY_ICON`, `ERROR_EMPTY_METADATA`, `ERROR_INVALID_GROUP`, `ERROR_INVALID_GUID`, `ERROR_LIST_EMPTY`, `ERROR_PASSWORD_MISSING`<br/><br/>The server can send more. See [Error codes](https://www.cometchat.com/docs/sdk/android/v6/error-codes) |
 
 ***
 
@@ -11408,11 +11452,11 @@ Source: https://www.cometchat.com/docs/sdk/android/v6/offline-reference
 
 > Every offline option, method, listener, enum, field and error code of the CometChat Android SDK.
 
-This page is the full surface of CometChat's offline support on Android: configuration options, public methods, listeners, enums, model fields, and error codes. Offline support is **off by default**. For task-focused guides see [Enable offline support](https://www.cometchat.com/docs/sdk/android/v6/offline-enable), [Show saved data](https://www.cometchat.com/docs/sdk/android/v6/offline-cached-data), [Send while offline](https://www.cometchat.com/docs/sdk/android/v6/offline-send), [Stay in sync](https://www.cometchat.com/docs/sdk/android/v6/offline-sync), [Media offline](https://www.cometchat.com/docs/sdk/android/v6/offline-media-caching), and [Encrypt offline data](https://www.cometchat.com/docs/sdk/android/v6/offline-encryption).
+This page lists CometChat's offline support on Android: configuration options, public methods, listeners, enums, model fields, and error codes. Offline support is **off by default**. For task-focused guides see [Enable offline support](https://www.cometchat.com/docs/sdk/android/v6/offline-enable), [Show saved data](https://www.cometchat.com/docs/sdk/android/v6/offline-cached-data), [Send while offline](https://www.cometchat.com/docs/sdk/android/v6/offline-send), [Stay in sync](https://www.cometchat.com/docs/sdk/android/v6/offline-sync), [Media offline](https://www.cometchat.com/docs/sdk/android/v6/offline-media-caching), and [Encrypt offline data](https://www.cometchat.com/docs/sdk/android/v6/offline-encryption).
 
 ## OfflineConfig options
 
-Build with `OfflineConfig.Builder`. Every field is pre-set to its default, so call only the setters you want to change; the resulting `OfflineConfig` is immutable. Byte caps and the TTL treat `<= 0` as **unlimited** (that dimension's eviction is disabled); the count caps are clamped and have no "unlimited". Each default and upper limit is also available as a constant on `OfflineConfig` (`DEFAULT_MAX_CONVERSATIONS`, `MAX_PENDING_MESSAGES`, and so on).
+Build with `OfflineConfig.Builder`. Every field is pre-set to its default, so call only the setters you want to change. One more setter, `debugTracing(boolean)`, writes a diagnostic log file and is for development only; the resulting `OfflineConfig` is immutable. Byte caps and the TTL treat `<= 0` as **unlimited** (that dimension's eviction is disabled); the count caps are clamped and have no "unlimited". Each default and upper limit is also available as a constant on `OfflineConfig` (`DEFAULT_MAX_CONVERSATIONS`, `MAX_PENDING_MESSAGES`, and so on).
 
 | Builder setter | Type | Default | Range / clamp | Effect |
 |---|---|---|---|---|
@@ -11528,7 +11572,7 @@ Each delivers the cached page first (when offline is active and a user is logged
 
 ## Error codes
 
-Compare `CometChatException.getCode()` against these codes. All are constants in `CometChatConstants.Errors` except `ERROR_PENDING_QUEUE_LIMIT`, `ERROR_OFFLINE_MESSAGE_PERSIST_FAILED`, `ERROR_OFFLINE_MEDIA_COPY_FAILED`, `ERROR_MEDIA_UNAVAILABLE` and `ERROR_MEDIA_DOWNLOAD_FAILED`, which you compare as string values.
+Compare `CometChatException.getCode()` against these codes. All are constants in `CometChatConstants.Errors` except `ERROR_PENDING_QUEUE_LIMIT`, `ERROR_OFFLINE_MESSAGE_PERSIST_FAILED`, `ERROR_OFFLINE_MEDIA_COPY_FAILED`, `ERROR_OFFLINE_MESSAGE_UNSENDABLE`, `ERROR_OUTBOX_AUTO_FLUSH_CAP_REACHED`, `ERROR_MEDIA_UNAVAILABLE` and `ERROR_MEDIA_DOWNLOAD_FAILED`, which you compare as string values.
 
 | Code | Raised when |
 |---|---|
@@ -11545,7 +11589,7 @@ Compare `CometChatException.getCode()` against these codes. All are constants in
 | `ERROR_OFFLINE_MESSAGE_UNSENDABLE` | The saved file of a queued media message is gone, or the saved message can't be read. It stays `FAILED` with the reason `PERMANENT` until you discard it. |
 | `ERROR_OUTBOX_AUTO_FLUSH_CAP_REACHED` | A queued message got no answer after 5 automatic reconnect attempts. It is `FAILED` with the reason `TRANSIENT`, and you can retry it. |
 | `ERROR_USER_NOT_LOGGED_IN` | An offline-only call was made with no logged-in user. |
-| `ERROR_REQUEST_IN_PROGRESS` | A fetch was started while an earlier fetch on the same request object is still running. |
+| `ERROR_REQUEST_IN_PROGRESS` | A fetch of messages, threads, reactions or campaign items was started while an earlier fetch on the same request object is still running. |
 | `ERROR_INVALID_FILE_URL` | `downloadMedia` was called for an attachment with no URL. |
 | `ERROR_MEDIA_UNAVAILABLE` | `downloadMedia` found no cached bytes and could not fetch them, or offline support is not active. |
 | `ERROR_MEDIA_DOWNLOAD_FAILED` | A `downloadMedia` download started but failed. |
@@ -11610,7 +11654,7 @@ FCM can change the token at any time. Register the new one in `FirebaseMessaging
 
 ## Show a notification
 
-Each push arrives in `FirebaseMessagingService.onMessageReceived()`. Its data has a `title` and a `body` to show, and the IDs of the message and the conversation to open. Show it only while a user is logged in, because a device can change hands.
+Each push arrives in `FirebaseMessagingService.onMessageReceived()`. Its data has a `title` and an `alert` to show, and the `conversationId` and `conversationType` of the chat to open. [Android push notifications](https://www.cometchat.com/docs/notifications/android-push-notifications) lists the data. Show it only while a user is logged in, because a device can change hands.
 
 ## Unregister the push token
 
@@ -11933,7 +11977,7 @@ fun showAnswer(message: AIAssistantMessage) {
     for (element in elements) {
         when (element.type) {
             "text" -> render(element.data)
-            "card" -> renderCard(element.data as JSONObject)
+            "card" -> renderCard((element.data as JSONObject).getJSONObject("card"))
         }
     }
 }
@@ -11942,7 +11986,7 @@ fun showAnswer(message: AIAssistantMessage) {
 **Java**
 
 ```java
-void showAnswer(AIAssistantMessage message) {
+void showAnswer(AIAssistantMessage message) throws JSONException {
     List<AIAssistantElement> elements = message.getElements();
     if (elements == null || elements.isEmpty()) {
         render(message.getText());
@@ -11952,7 +11996,7 @@ void showAnswer(AIAssistantMessage message) {
         if ("text".equals(element.getType())) {
             render(element.getData());
         } else if ("card".equals(element.getType())) {
-            renderCard((JSONObject) element.getData());
+            renderCard(((JSONObject) element.getData()).getJSONObject("card"));
         }
     }
 }
@@ -11962,14 +12006,14 @@ The JSON of a card element has the card in `card` and its ID in `cardId`. [Card 
 
 ## Show what the agent is doing
 
-While a tool runs or a card is made, show `executionText`, such as "Searching flights":
+While a tool runs or a card is made, show `executionText`, such as "Searching flights". It can be empty:
 
 **Kotlin**
 
 ```kotlin
 fun showProgress(event: AIAssistantBaseEvent) {
     when (event) {
-        is AIAssistantToolStartedEvent -> render(event.executionText ?: event.displayName)
+        is AIAssistantToolStartedEvent -> render(event.executionText.ifEmpty { event.displayName })
         is AIAssistantCardStartedEvent -> render(event.executionText)
         is AIAssistantCardReceivedEvent -> renderCard(event.card)
     }
@@ -11981,7 +12025,8 @@ fun showProgress(event: AIAssistantBaseEvent) {
 ```java
 void showProgress(AIAssistantBaseEvent event) {
     if (event instanceof AIAssistantToolStartedEvent) {
-        render(((AIAssistantToolStartedEvent) event).getExecutionText());
+        AIAssistantToolStartedEvent tool = (AIAssistantToolStartedEvent) event;
+        render(tool.getExecutionText().isEmpty() ? tool.getDisplayName() : tool.getExecutionText());
     } else if (event instanceof AIAssistantCardStartedEvent) {
         render(((AIAssistantCardStartedEvent) event).getExecutionText());
     } else if (event instanceof AIAssistantCardReceivedEvent) {
@@ -12545,13 +12590,16 @@ CometChat.markFeedItemAsRead(item, new CometChat.CallbackListener<Void>() {
 
 ## Open an item from a push notification
 
-A campaign can also send a push notification. Report that it arrived and that the user tapped it, then load the item:
+A campaign can also send a push notification, whose source is `campaign`. Report that it arrived and that the user tapped it, then load the item:
 
 **Kotlin**
 
 ```kotlin
-fun onCampaignPush(data: JSONObject) {
-    val push = PushNotification.fromJson(data)
+// Call it from FirebaseMessagingService.onMessageReceived()
+fun onPush(message: RemoteMessage) {
+    val push = PushNotification.fromJson(JSONObject(message.data as Map<*, *>))
+    if (push.source != "campaign") return // a chat message
+
     CometChat.markPushNotificationDelivered(push, ignoreResult)
 }
 
@@ -12573,8 +12621,11 @@ val ignoreResult = object : CometChat.CallbackListener<Void>() {
 **Java**
 
 ```java
-void onCampaignPush(JSONObject data) {
-    PushNotification push = PushNotification.fromJson(data);
+// Call it from FirebaseMessagingService.onMessageReceived()
+void onPush(RemoteMessage message) {
+    PushNotification push = PushNotification.fromJson(new JSONObject(message.getData()));
+    if (!"campaign".equals(push.getSource())) return; // a chat message
+
     CometChat.markPushNotificationDelivered(push, ignoreResult());
 }
 
@@ -12656,6 +12707,10 @@ The Chat SDK v6 has no calling methods any more. It still shows past calls in th
 >
 > **A `MessageListener` doesn't report incoming calls.** If your app used `CometChat.addCallListener()` in v5, add `CometChatCalls.addIncomingCallListener()` from the Calls SDK. Without it, your app doesn't ring, and there is no error.
 
+> **Warning**
+>
+> The ringing guide installs `com.cometchat:push-notifications-android` 2.0.0, which doesn't work with Chat SDK v6 yet: the app builds and then crashes. Until a version says that it supports v6, your app can ring only while it is open, with `CometChatCalls.addIncomingCallListener()`.
+
 ## Show calls in the chat
 
 A call is a message with the category `call`, in the history of its conversation:
@@ -12707,7 +12762,7 @@ String callText(Call call) {
 # Error codes
 Source: https://www.cometchat.com/docs/sdk/android/v6/error-codes
 
-> Every error code of the CometChat Android SDK v6, what it means and what to do about it.
+> The error codes of the CometChat Android SDK v6, what each one means and what to do about it.
 
 Every `onError` callback gets a `CometChatException`. Check its `code` in your app:
 
@@ -12768,14 +12823,19 @@ If you use a settings file, `initFromSettings()` can also fail with `ERROR_SETTI
 | `ERROR_NO_WEBSOCKET_CONNECTION` | The real-time connection is closed | Wait until you are [connected](https://www.cometchat.com/docs/sdk/android/v6/connection-status) |
 | `ERROR_RTT_CONNECTION` | The real-time connection isn't set up | Log in. In manual mode, also call `connect()` |
 | `ERR_CONNECTION_NOT_ALLOWED` | Real-time connections are off for your app | Contact support |
-| `ERROR_PING_TIMEOUT`, `ERROR_PING_NOT_SENT` | A `ping()` got no answer or wasn't sent | The SDK connects again by itself |
+| `ERROR_PING_TIMEOUT` | A `ping()` got no answer | The SDK connects again by itself |
+| `ERROR_PING_NOT_SENT` | The `ping()` wasn't sent, for example in manual mode while your app is in the foreground | Nothing. In manual mode, [ping only in the background](https://www.cometchat.com/docs/sdk/android/v6/connection-behaviour) |
+| `CometChatConstants.Errors.ERR_METHOD_TIMEOUT` | `connect()` or `disconnect()` didn't finish, or a logout cancelled it. Compare with the constant, because its value is a sentence | Try again if you still need the connection |
+| `ERROR_IO_EXCEPTION` | The request broke off | Try again |
+| `FAILED_TO_FETCH` | The server isn't available (HTTP 502, 503 or 504), or its answer can't be read | Try again later |
+| `ERROR_JSON_EXCEPTION` | The SDK can't read the server's answer | Try again. If it stays, contact support |
 | `ERR_TOO_MANY_REQUESTS`, `ERR_TOO_MANY_REQUESTS_FOR_AN_APP` | Your app sends too many requests | Wait, then try again. See [Rate limits](https://www.cometchat.com/docs/sdk/android/v6/rate-limits) |
 
 ## Lists
 
 | Code | Cause | What to do |
 | --- | --- | --- |
-| `ERROR_REQUEST_IN_PROGRESS` | The same request object is still loading | Wait for its callback |
+| `ERROR_REQUEST_IN_PROGRESS` | The same messages, threads, reactions or campaign items request is still loading. Users, groups, conversations and blocked users give an empty page instead | Wait for its callback |
 | `ERROR_LIMIT_EXCEEDED` | `setLimit()` is above the maximum | Use a smaller limit |
 | `ERROR_NON_POSITIVE_LIMIT` | `setLimit()` is 0 or less | Use a limit above 0 |
 | `ERROR_FILTERS_MISSING` | `MessagesRequest.fetchNext()` has no starting point | Set `setMessageId()`, `setTimestamp()` or `setUpdatedAfter()`, or use `fetchPrevious()` |
@@ -12792,12 +12852,13 @@ If you use a settings file, `initFromSettings()` can also fail with `ERROR_SETTI
 | `ERROR_MESSAGE_TEXT_EMPTY` | The text is empty | Turn the send button off for empty text |
 | `ERROR_EMPTY_CUSTOM_DATA`, `ERROR_EMPTY_INTERACTIVE_DATA` | The message has no data | Add at least one key |
 | `ERROR_INVALID_MESSAGEID`, `ERROR_INVALID_MESSAGE_ID` | The message ID is 0 or less. Which of the two you get depends on the method, so check for both | Use `message.id` of a sent message |
-| `ERROR_INVALID_MESSAGE_TYPE` | This kind of message can't be edited | Edit text and custom messages only |
+| `ERROR_INVALID_MESSAGE_TYPE` | The message type doesn't fit the class, such as a `MediaMessage` with the type `text` | Use a type that fits. See [Send a message](https://www.cometchat.com/docs/sdk/android/v6/send-message) |
+| `ERROR_INVALID_MESSAGE_SENDER` | A receipt was marked for a message without a sender | Pass the message as you got it from the SDK |
 | `ERROR_INVALID_REACTION` | `addReaction()` or `removeReaction()` got `null` | Pass an emoji |
 | `ERROR_INVALID_TAG_LIST` | The list of tags is `null` | Pass a list |
 | `ERROR_MESSAGE_NOT_A_RECEIVER` | `markMessageAsUnread()` got the user's own message | Offer it only for received messages |
 | `ERROR_RECEIPTS_TEMPORARILY_BLOCKED` | The server slows receipts down | Try again later |
-| `ERROR_INVALID_CONVERSATION_WITH` | The other user or group is empty | Pass the `UID` or `GUID` |
+| `ERROR_INVALID_CONVERSATION_WITH`, `ERROR_INVALID_CONVERSATION_ID` | The other user or group is empty | Pass the `UID` or `GUID` |
 | `ERROR_INVALID_CONVERSATION_TYPE` | The conversation type is missing or wrong | Use `CONVERSATION_TYPE_USER` or `CONVERSATION_TYPE_GROUP` |
 | `ERR_NOT_A_MEMBER` | The user isn't in the group | [Join](https://www.cometchat.com/docs/sdk/android/v6/join-group) first |
 | `ERR_MESSAGE_ID_NOT_FOUND` | The message doesn't exist | Remove it from the screen |
@@ -12812,6 +12873,7 @@ If you use a settings file, `initFromSettings()` can also fail with `ERROR_SETTI
 | `ERR_FILE_COUNT_EXCEEDED` | Too many files in one message | See `CometChat.getMaxAttachmentCount()` |
 | `ERR_BAD_REQUEST` | Too many files, or files that are too large, in `sendMediaMessage()` | As above |
 | `ERROR_INVALID_FILE_NAME`, `ERROR_INVALID_FILE_EXTENSION`, `ERROR_INVALID_FILE_MIME_TYPE`, `ERROR_INVALID_FILE_URL` | An `Attachment` misses this value | [Set it](https://www.cometchat.com/docs/sdk/android/v6/send-message#send-a-file-that-is-already-online) |
+| `ERROR_INVALID_MEDIA_MESSAGE` | The media message has no file | Give it a `File`, or an `Attachment` with a URL |
 | `ERROR_INVALID_ATTACHMENT` | An attachment in the list is `null` | Remove it |
 | `ERR_PRESIGN_FAILED`, `ERR_S3_UPLOAD_FAILED`, `ERR_UPLOAD_STALLED`, `ERR_PRESIGNED_URL_EXPIRED` | The upload broke off | [Upload the file again](https://www.cometchat.com/docs/sdk/android/v6/upload-files) |
 | `ERR_PRESIGN_REJECTED` | The server refused the file, for example its type | Ask for another file |
@@ -12827,6 +12889,7 @@ If you use a settings file, `initFromSettings()` can also fail with `ERROR_SETTI
 | `ERROR_INVALID_GROUP`, `ERROR_INVALID_GROUP_NAME`, `ERROR_EMPTY_GROUP_NAME` | The group or its name is empty | Set it |
 | `ERROR_EMPTY_GROUP_TYPE`, `ERROR_INVALID_GROUP_TYPE` | The group type is missing | Use `GROUP_TYPE_PUBLIC`, `GROUP_TYPE_PRIVATE` or `GROUP_TYPE_PASSWORD` |
 | `ERROR_EMPTY_ICON`, `ERROR_EMPTY_DESCRIPTION`, `ERROR_EMPTY_METADATA` | This value of the group is set but empty | Set it, or leave it `null` |
+| `ERROR_NULLPOINTER_EXCEPTION` | A value of the new group can't be read | Read the message |
 | `ERROR_PASSWORD_MISSING` | A password group without a password | Ask the user for it |
 | `ERROR_EMPTY_SCOPE`, `ERROR_INVALID_SCOPE` | The scope is missing or wrong | Use `SCOPE_ADMIN`, `SCOPE_MODERATOR` or `SCOPE_PARTICIPANT` |
 | `ERROR_LIST_EMPTY`, `ERROR_INVALID_GROUPLIST` | The list is empty | Add at least one item |
@@ -12844,7 +12907,18 @@ If you use a settings file, `initFromSettings()` can also fail with `ERROR_SETTI
 | `ERROR_OFFLINE_MESSAGE_IN_FLIGHT` | The message is being sent right now | Wait for the result |
 | `ERROR_OFFLINE_MESSAGE_NOT_FOUND` | No waiting message has this local ID | Remove it from the screen |
 | `ERROR_OFFLINE_MESSAGE_PERSIST_FAILED` | The saved data wasn't available for a moment | Try again |
+| `ERROR_OFFLINE_MESSAGE_UNSENDABLE` | The saved file or message can't be read any more | Discard it, and ask the user to send it again |
+| `ERROR_OUTBOX_AUTO_FLUSH_CAP_REACHED`, `ERROR_OUTBOX_SEND_DISPATCH` | A waiting message couldn't be sent | [Retry it](https://www.cometchat.com/docs/sdk/android/v6/offline-send) |
+| `ERROR_OFFLINE_SYNC_WRITE`, `ERROR_OFFLINE_SYNC_CURSOR`, `ERROR_OFFLINE_SYNC_CONVERSATIONS` | A catch-up didn't finish | Nothing. The next one tries again |
 | `ERROR_OFFLINE_SYNC_IN_PROGRESS`, `ERROR_OFFLINE_SYNC_COOLDOWN` | A catch-up is running, or ran a moment ago | Nothing |
+
+## Push and campaigns
+
+| Code | Cause | What to do |
+| --- | --- | --- |
+| `ERROR_INVALID_FCM_TOKEN` | The push token is empty | Pass the token from Firebase |
+| `ERROR_INVALID_FEED_ITEM`, `ERROR_INVALID_ID` | The campaign item has no ID | Use an item from the SDK |
+| `ERROR_INVALID_PUSH_NOTIFICATION` | The push has no campaign ID | Pass only [campaign pushes](https://www.cometchat.com/docs/sdk/android/v6/campaigns) |
 
 ## Extensions and AI
 
@@ -12954,12 +13028,12 @@ Source: https://www.cometchat.com/docs/sdk/android/v6/best-practices
 
 - **Give each listener its own ID,** and remove it with the same ID when the screen stops.
 - **Add listeners before you load data,** so that no message falls between the two.
-- **Don't do slow work in a callback.** Callbacks run on the main thread.
+- **Don't do slow work in a callback.** Most callbacks run on the main thread.
 
 ## Lists
 
 - **Keep one request object for each list,** and call `fetchNext()` or `fetchPrevious()` on it again for more. A new object starts from the beginning.
-- **Don't fetch while a fetch is running.** It fails with `ERROR_REQUEST_IN_PROGRESS`.
+- **Don't fetch while a fetch is running.** Lists of messages, threads, reactions and campaign items fail with `ERROR_REQUEST_IN_PROGRESS`. Lists of users, groups, conversations and blocked users give an empty page, which looks like the end of the list.
 - **Load 30 to 50 items at a time.**
 - **Find items by their ID.** With offline support, the same item comes twice, first from the device and then from the server. Update it, don't add it again.
 
@@ -13205,7 +13279,8 @@ All message classes extend [`BaseMessage`](https://www.cometchat.com/docs/sdk/an
 | Method | Type | What it is |
 | --- | --- | --- |
 | `isPinned()` | `Boolean` | `true` when it is [pinned](https://www.cometchat.com/docs/sdk/android/v6/pin-message) |
-| `getPinnedAt()`, `getPinnedBy()` | `Long` | When it was pinned, and by whom |
+| `getPinnedAt()` | `Long` | When it was pinned |
+| `getPinnedBy()` | `String` | The `UID` of the user who pinned it, or `app_system` |
 | `isSystemPinned()` | `Boolean` | `true` when it was pinned from the Dashboard or the REST API |
 | `isSaved()` | `Boolean` | `true` when the logged-in user [saved](https://www.cometchat.com/docs/sdk/android/v6/save-message) it |
 | `getSavedAt()` | `Long` | When they saved it |
@@ -13407,7 +13482,8 @@ See [Retrieve conversations](https://www.cometchat.com/docs/sdk/android/v6/retri
 | `getUpdatedAt()` | `Long` | When it last changed |
 | `getTags()` | `List<String>` | Labels to filter conversations by |
 | `isPinned()` | `Boolean` | `true` when it is [pinned](https://www.cometchat.com/docs/sdk/android/v6/pin-conversation) |
-| `getPinnedAt()`, `getPinnedBy()` | `Long` | When it was pinned, and by whom |
+| `getPinnedAt()` | `Long` | When it was pinned |
+| `getPinnedBy()` | `String` | The `UID` of the user who pinned it, or `app_system` |
 | `isSystemPinned()` | `Boolean` | `true` when it was pinned from the Dashboard or the REST API |
 
 ## MessageThread
