@@ -121,6 +121,11 @@ Full guide: https://www.cometchat.com/docs/mcp-server
   the main pages directly and links a per-product index for everything else (the SDK
   and UI Kit pages are there), for example
   https://www.cometchat.com/docs/_llms/chat-and-messaging/ui-kits/react.txt
+- JavaScript Chat SDK: one index lists its current pages, with integration rules and
+  verified facts, and one large file holds the text of those pages (its first lines say
+  how many of them it holds):
+  https://www.cometchat.com/docs/sdk/javascript/llms.txt
+  https://www.cometchat.com/docs/sdk/javascript/llms-full.txt
 - Every page is available as Markdown: add `.md` to its URL, for example
   https://www.cometchat.com/docs/ui-kit/react/overview.md
 - A path that doesn't exist returns HTTP 404. An older cached response may instead show the

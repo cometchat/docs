@@ -472,6 +472,7 @@ function platformFixture() {
   f.page('kit/external.mdx', 'title: External\nurl: https://example.test/releases');
   f.page('kit/internal.mdx', 'title: Internal\nurl: /kit/after#details');
   f.page('kit/absolute.mdx', 'title: Absolute\nurl: https://x.test/docs/shared/reference.md');
+  f.page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/kit/llms-react-v2.md)\n- [Index](https://x.test/docs/platform/llms.txt)\n- [Full](https://x.test/docs/platform/llms-full.txt)');
   fs.writeFileSync(path.join(f.root, 'docs.json'), JSON.stringify(docs));
   fs.writeFileSync(path.join(f.root, 'facts.json'), JSON.stringify(javascriptFacts));
   f.config.llmsDescriptionMax = 12;
@@ -1110,7 +1111,7 @@ function platformIndexFixture() {
   docs.redirects.push({ source: '/kit/llms-react-v2', destination: '/platform/llms.txt' });
   fs.writeFileSync(path.join(f.root, 'docs.json'), JSON.stringify(docs));
   f.page('kit/v1/llms-react-v1.mdx', 'title: React v1 index', '- [Old](/kit/v1/a)');
-  f.page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/platform/llms.txt)\n- [React v1](https://x.test/docs/kit/v1/llms-react-v1.md)');
+  f.page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/platform/llms.txt)\n- [Full](https://x.test/docs/platform/llms-full.txt)\n- [React v1](https://x.test/docs/kit/v1/llms-react-v1.md)');
   const config = {
     ...f.config, indexes: {},
     extraIndexes: { 'Chat > Kits > React': [{ page: 'kit/v1/llms-react-v1', version: 'v1', label: 'legacy' }] },
@@ -1136,12 +1137,12 @@ test('a trail in both maps keeps its indexes page and raises no error', () => {
   const { llms, errors } = build(root, config);
   assert.deepEqual(errors, []);
   assert.match(llms, /- \[Kits › React v2 index\]\(https:\/\/x\.test\/docs\/kit\/llms-react-v2\.md\)/);
-  assert.doesNotMatch(llms, /platform\/llms\.txt/);
+  assert.doesNotMatch(llms, /- \[[^\]]*\]\(https:\/\/x\.test\/docs\/platform\/llms\.txt\)/, 'the platform file is not the line\'s own link');
 });
 
 test('a platform llms.txt that is its trail\'s index must be listed in llms-index.mdx', () => {
   const { root, page, config } = platformIndexFixture();
-  page('llms-index.mdx', 'title: Indexes', '- [React v1](https://x.test/docs/kit/v1/llms-react-v1.md)');
+  page('llms-index.mdx', 'title: Indexes', '- [React v1](https://x.test/docs/kit/v1/llms-react-v1.md)\n- [Full](https://x.test/docs/platform/llms-full.txt)');
   const { errors } = build(root, config);
   assert.deepEqual(errors, ['platform/llms.txt is the index of "Chat > Kits > React" but is not listed in llms-index.mdx']);
 });
@@ -1152,18 +1153,106 @@ test('a retired index page raises no "not wired" or "not listed" error; wiring o
   const wired = build(root, { ...config, indexes: { 'Chat > Kits > React': 'kit/llms-react-v2' } }).errors;
   assert.ok(wired.includes('llms.txt links /kit/llms-react-v2, which redirects to /platform/llms.txt'), wired.join('\n'));
   assert.ok(!wired.some((e) => /not wired|not listed/.test(e)), wired.join('\n'));
-  page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/platform/llms.txt)\n- [React v1](https://x.test/docs/kit/v1/llms-react-v1.md)\n- [Old](https://x.test/docs/kit/llms-react-v2.md)');
+  page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/platform/llms.txt)\n- [Full](https://x.test/docs/platform/llms-full.txt)\n- [React v1](https://x.test/docs/kit/v1/llms-react-v1.md)\n- [Old](https://x.test/docs/kit/llms-react-v2.md)');
   assert.deepEqual(build(root, config).errors, ['llms-index.mdx links /kit/llms-react-v2.md, which redirects to /platform/llms.txt: link the destination']);
 });
 
 test('an index page or llms-index.mdx may link a nested llms file only when it is registered', () => {
   const { root, page, config } = platformFixture();
-  page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/kit/llms-react-v2.md)\n- [Platform](https://x.test/docs/platform/llms.txt)\n- [Other](https://x.test/docs/other/llms.txt)');
+  page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/kit/llms-react-v2.md)\n- [Platform](https://x.test/docs/platform/llms.txt)\n- [Full](https://x.test/docs/platform/llms-full.txt)\n- [Other](https://x.test/docs/other/llms.txt)');
   page('kit/llms-react-v2.mdx', 'title: React v2 index\ndescription: idx', '- [A](/kit/a)\n- [Full](/platform/llms-full.txt)\n- [Other full](/other/llms-full.txt)');
   assert.deepEqual(build(root, config).errors.sort(), [
     'kit/llms-react-v2.mdx links /other/llms-full.txt, which is not a registered platform file',
     'llms-index.mdx links /other/llms.txt, which is not a registered platform file',
   ]);
+});
+
+// ---- a platform's files on its trail's line of the root llms.txt ----
+
+const rootLine = (llms, label) => llms.split('\n').find((l) => l.startsWith(`- [${label}]`));
+const INDEX_LINK = 'Generated index with rules and facts: [platform/llms.txt](https://x.test/docs/platform/llms.txt).';
+const FULL_LINK = 'Page text in one file: [platform/llms-full.txt](https://x.test/docs/platform/llms-full.txt).';
+
+test('a platform trail\'s root line ends with its llms.txt and llms-full.txt links; only the description is cut', () => {
+  const { root, page, config } = platformFixture();
+  page('kit/a.mdx', 'title: Kit A\ndescription: A description longer than twelve characters.');
+  const { llms, errors } = build(root, config);
+  assert.deepEqual(errors, []);
+  assert.equal(rootLine(llms, 'Kits › React v2 index'),
+    `- [Kits › React v2 index](https://x.test/docs/kit/llms-react-v2.md): A descripti… ${INDEX_LINK} ${FULL_LINK}`);
+  for (const f of ['platform/llms.txt', 'platform/llms-full.txt']) {
+    assert.equal(llms.split(`(https://x.test/docs/${f})`).length, 2, `${f} is linked once`);
+  }
+});
+
+test('with no full-text file written and none committed, the line links only the index; a committed copy is linked', () => {
+  const { root, config } = platformFixture();
+  fs.mkdirSync(path.join(root, 'scripts/llms'), { recursive: true });
+  fs.writeFileSync(path.join(root, RECORD), JSON.stringify({ outputs: { [FULL]: { eligible: 'sha256:0', pages: {} } } }));
+  let r = build(root, config);
+  assert.ok(r.fullStale.length && !(FULL in r.fullFiles));
+  assert.deepEqual(r.errors, []);
+  assert.match(rootLine(r.llms, 'Kits › React v2 index'), new RegExp(`: First page\\. ${INDEX_LINK.replace(/[.[\]()/]/g, '\\$&')}$`));
+  assert.doesNotMatch(r.llms, /llms-full\.txt/);
+  fs.mkdirSync(path.join(root, 'platform'), { recursive: true });
+  fs.writeFileSync(path.join(root, FULL), 'Committed copy.\n');
+  r = build(root, config);
+  assert.ok(rootLine(r.llms, 'Kits › React v2 index').endsWith(`${INDEX_LINK} ${FULL_LINK}`));
+});
+
+test('the trail\'s extraIndexes line, every other line and llms-pages.mdx are unchanged by the platform links', () => {
+  const { root, page, config } = platformFixture();
+  page('kit/v1/llms-react-v1.mdx', 'title: React v1 index', '- [Old](/kit/v1/a)');
+  page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/kit/llms-react-v2.md)\n- [Index](https://x.test/docs/platform/llms.txt)\n- [Full](https://x.test/docs/platform/llms-full.txt)\n- [React v1](https://x.test/docs/kit/v1/llms-react-v1.md)');
+  config.extraIndexes = { 'Chat > Kits > React': [{ page: 'kit/v1/llms-react-v1', version: 'v1', label: 'legacy' }] };
+  const withFiles = build(root, config);
+  const { platformFiles, ...rest } = config;
+  const without = build(root, rest);
+  assert.deepEqual(withFiles.errors, []);
+  assert.equal(withFiles.full, without.full);
+  const a = withFiles.llms.split('\n');
+  const b = without.llms.split('\n');
+  assert.equal(a.length, b.length);
+  const changed = a.filter((l, i) => l !== b[i]);
+  assert.deepEqual(changed, [rootLine(withFiles.llms, 'Kits › React v2 index')]);
+  assert.equal(rootLine(withFiles.llms, 'Kits › React v1 (legacy) index'), '- [Kits › React v1 (legacy) index](https://x.test/docs/kit/v1/llms-react-v1.md)');
+});
+
+test('each linked platform file must be listed in llms-index.mdx: a missing one fails --check with its name', () => {
+  const { page, run } = fullFixture();
+  assert.equal(run().status, 0);
+  assert.equal(run('--check').status, 0);
+  const listing = { index: '- [Index](https://x.test/docs/platform/llms.txt)', full: '- [Full](https://x.test/docs/platform/llms-full.txt)' };
+  for (const [missing, name] of [['index', 'platform/llms.txt'], ['full', 'platform/llms-full.txt']]) {
+    const kept = Object.entries(listing).filter(([k]) => k !== missing).map(([, l]) => l);
+    page('llms-index.mdx', 'title: Indexes', ['- [React](https://x.test/docs/kit/llms-react-v2.md)', ...kept].join('\n'));
+    const r = run('--check');
+    assert.equal(r.status, 1, name);
+    assert.match(r.output, new RegExp(`error: ${name.replace(/[.]/g, '\\.')} is not listed in llms-index\\.mdx`));
+    assert.equal((r.output.match(/is not listed in llms-index\.mdx/g) ?? []).length, 1);
+  }
+});
+
+test('a platformFiles trail with no line of its own in the root index is an error', () => {
+  const { root, config } = platformFixture();
+  config.platformFiles = { 'Chat > Kits': config.platformFiles['Chat > Kits > React'] };
+  const { llms, errors } = build(root, config);
+  assert.ok(errors.includes('platformFiles "Chat > Kits" has no line of its own in llms.txt, so its files are not linked: register a navigation section that gets one'), errors.join('\n'));
+  assert.doesNotMatch(llms, /platform\/llms/);
+});
+
+test('real llms.txt: the JavaScript line links both platform files once, built from platformFiles; no other line links one', () => {
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const config = JSON.parse(fs.readFileSync(path.join(root, 'scripts/llms/llms.config.json'), 'utf8'));
+  const urls = registeredOutputs(config).map((f) => `${config.baseUrl}/${f}`);
+  assert.deepEqual(urls, ['https://www.cometchat.com/docs/sdk/javascript/llms.txt', 'https://www.cometchat.com/docs/sdk/javascript/llms-full.txt']);
+  const committed = fs.readFileSync(path.join(root, 'llms.txt'), 'utf8');
+  assert.equal(build(root, config).llms, committed);
+  const line = rootLine(committed, 'SDKs › JavaScript v4 index');
+  for (const u of urls) assert.equal(line.split(`(${u})`).length, 2, u);
+  assert.ok(line.indexOf(urls[0]) < line.indexOf(urls[1]));
+  const others = committed.split('\n').filter((l) => l !== line);
+  assert.ok(!others.some((l) => urls.some((u) => l.includes(u))));
 });
 
 // ---- the deployed platform files (check-full-corpus.mjs) ----

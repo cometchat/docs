@@ -167,6 +167,10 @@ is stale and the file is kept, on the committed file; that file's bytes are not 
   `llms.txt` and the "Index for this section" link in `llms-pages.mdx` point to `<baseUrl>/<folder>llms.txt`, and
   its `extraIndexes` stay beside it. That URL must be listed in `llms-index.mdx`. A trail in both maps keeps its
   `indexes` page.
+- The root `llms.txt` links a registered platform's files on its trail's own line, after the description, which
+  `llmsDescriptionMax` cuts while the links stay whole: `<folder>llms.txt` unless it is already the line's link, then
+  `<folder>llms-full.txt` when the run writes it or a copy is committed. `--check` requires each linked file in
+  `llms-index.mdx`, and a `platformFiles` trail with no line of its own in the root index is an error.
 - An `llms-*.mdx` index page that `docs.json` redirects is retired: it is not required in `indexes` or
   `llms-index.mdx` and not listed under "Product indexes", and its links are not checked. Wiring it in `indexes` or
   `extraIndexes`, or linking it from `llms-index.mdx`, is an error: link the destination.

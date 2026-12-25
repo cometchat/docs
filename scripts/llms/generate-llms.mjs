@@ -13,6 +13,8 @@
 // produces is an error. A platform llms.txt is its trail's root index line when llms.config.json indexes has
 // no page for that trail. An llms-*.mdx index page that docs.json redirects is retired: it is no longer
 // required in indexes or llms-index.mdx, and wiring it is an error.
+// A trail's root index line links its platform llms.txt and llms-full.txt, after the cut description; each linked
+// file must be listed in llms-index.mdx, and a platformFiles trail with no line of its own is an error.
 // llms-pages.mdx is our expanded index: every current-version page with its description. It is an
 // unlisted page (not in docs.json navigation), served as Markdown at /llms-pages.md like the product
 // indexes: Mintlify serves .txt files only at the llms.txt/llms-full.txt names on our plan
@@ -462,6 +464,23 @@ export function build(root, config, { select } = {}) {
   // Descriptions in llms.txt are cut to llmsDescriptionMax characters to keep the entry point small.
   const short = (d) => (config.llmsDescriptionMax ? oneLine(d, config.llmsDescriptionMax) : d);
   const entry = (label, url, desc) => item(label, url, short(desc));
+  // A registered platform's files on its trail's line, after the cut description and never cut themselves.
+  // The line's own link is not repeated; llms-full.txt is linked when this run writes it or a copy is committed.
+  const platformKeys = new Map(Object.entries(config.platformFiles ?? {}).map(([k, spec]) => [k.split(' > ').map(clean).join(' > '), { k, spec }]));
+  const platformLinked = new Map(); // trail -> the files its root line links
+  const platformEntry = (trail, label, url, desc) => {
+    const line = entry(label, url, desc);
+    const p = platformKeys.get(key(trail));
+    if (!p) return line;
+    const files = [['Generated index with rules and facts', 'llms.txt'], ['Page text in one file', 'llms-full.txt']]
+      .map(([what, n]) => [what, path.posix.join(p.spec.folder, n)])
+      .filter(([, f]) => `${base}/${f}` !== url && (f.endsWith('/llms.txt') || fullFiles[f] !== undefined || fs.existsSync(path.join(root, f))));
+    platformLinked.set(p.k, files.map(([, f]) => f));
+    if (!files.length) return line;
+    const d = short(desc);
+    const sep = !d ? ': ' : /[.!?…]$/.test(d) ? ' ' : '. ';
+    return line + sep + files.map(([what, f]) => `${what}: [${esc(f)}](${base}/${f}).`).join(' ');
+  };
   const platformFiles = {};
   const eligiblePages = {};
   const fullSpecs = [];
@@ -602,7 +621,7 @@ export function build(root, config, { select } = {}) {
     const firstOf = (s) => served((s.pages.find(isPage) ?? s.pages[0]).page) ?? s.pages[0].page;
     // What a section is about: a config override, else its first page's description.
     const about = (s) => config.sectionAbout?.[key(s.trail)] ?? meta(firstOf(s)).description;
-    if (topIndex) lines.push(entry(`${top.name} index (all pages, current version)`, topIndex, about(top.sections[0])));
+    if (topIndex) lines.push(platformEntry(top.trail, `${top.name} index (all pages, current version)`, topIndex, about(top.sections[0])));
     const covered = []; // trails below the top level that have a tab-level index
     for (const s of top.sections) {
       if (startsWith(s.trail, startHere) || s.pages.every((p) => p.page === 'index')) continue;
@@ -611,10 +630,10 @@ export function build(root, config, { select } = {}) {
       const label = sectionLabel(s, top) + (s.version ? ` ${s.version}` : '');
       if (own && own !== topIndex) {
         covered.push(s.trail);
-        lines.push(entry(`${label} index`, own, about(s)));
+        lines.push(platformEntry(s.trail, `${label} index`, own, about(s)));
       } else {
         const first = firstOf(s);
-        lines.push(entry(label, link(first), meta(first).description));
+        lines.push(platformEntry(s.trail, label, link(first), meta(first).description));
       }
       for (const extra of config.extraIndexes?.[key(s.trail)] ?? []) {
         const v = s.older.find((o) => o.version === extra.version);
@@ -772,6 +791,10 @@ export function build(root, config, { select } = {}) {
   for (const k of Object.keys(config.platformFiles ?? {})) {
     const url = platformIndex(k);
     if (url && directory && !directoryText.includes(url)) errors.push(`${url.slice(base.length + 1)} is the index of "${k}" but is not listed in llms-index.mdx`);
+    if (!platformLinked.has(k)) errors.push(`platformFiles "${k}" has no line of its own in llms.txt, so its files are not linked: register a navigation section that gets one`);
+    for (const f of platformLinked.get(k) ?? []) {
+      if (directory && !directoryText.includes(`${base}/${f}`)) errors.push(`${f} is not listed in llms-index.mdx`);
+    }
   }
   const linkRe = new RegExp(`\\]\\((?:${base.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')})?(\\/[^)\\s#?]*)`, 'g');
   for (const p of [...indexFiles, 'llms-index']) {
