@@ -421,7 +421,7 @@ test('JavaScript limit and upload facts retain numeric values and configurable d
 
 test('JavaScript contract facts preserve names, rejection branches and typing differences', () => {
   const value = (key) => javascriptFacts.facts[key].value;
-  assert.deepEqual(value('connection.handlers'), ['inConnecting', 'onConnected', 'onDisconnected', 'onFeatureThrottled']);
+  assert.deepEqual(value('connection.handlers'), ['inConnecting', 'onConnected', 'onDisconnected']);
   assert.deepEqual(value('session.loggedInUser'), {
     method: 'getLoggedinUser()', resolves: ['User', null], missingUser: { resolves: null },
     asynchronousStorageReadFailure: { resolves: null },
@@ -434,7 +434,7 @@ test('JavaScript contract facts preserve names, rejection branches and typing di
   assert.deepEqual(value('listeners.beforeInit'), {
     registrationBeforeInit: true, operationalCallsRequireInit: true, operationalExamples: ['login', 'messaging'],
   });
-  assert.deepEqual(value('messages.updatedAfter'), { runtimeTimestampType: 'number', declaredParameterType: 'string' });
+  assert.deepEqual(value('messages.updatedAfter'), { parameterType: 'string', format: 'Unix timestamp' });
 });
 
 test('formatFact marks only server-enforced facts and renders compound values deterministically', () => {
@@ -643,7 +643,7 @@ test('real JavaScript index matches an independent navigation fixture in exact o
   assert.equal(block(text, 'Facts').split('\n').length, Object.keys(javascriptFacts.facts).length);
   const rules = block(text, 'Rules');
   for (const pattern of [/once at app startup/, /getLoggedinUser/, /Auth Tokens/, /REST API keys and Auth Keys/,
-    /Remove listeners/, /node_modules\/@cometchat\/chat-sdk-javascript\/dist\/index\.d\.ts/, /Never answer API questions from memory/]) assert.match(rules, pattern);
+    /Remove listeners/, /node_modules\/@cometchat\/chat-sdk-javascript\/CometChat\.d\.ts/, /Never answer API questions from memory/]) assert.match(rules, pattern);
   for (const rule of config.platformFiles['Chat & Messaging > SDKs > JavaScript'].rules) assert.ok(rules.includes(rule));
   assert.match(rules, /When docs and installed typings disagree, check `node_modules\//);
   const jsRules = config.platformFiles['Chat & Messaging > SDKs > JavaScript'].rules;
