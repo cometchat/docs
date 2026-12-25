@@ -1,0 +1,162 @@
+---
+title: "Session and token storage"
+sidebarTitle: "Session and token storage"
+description: "Where the JavaScript SDK keeps the session, how to use sessionStorage or your own store, and how to renew auth tokens without signing the user out."
+---
+
+{/* TL;DR for Agents and Quick Reference */}
+<Accordion title="AI Integration Quick Reference">
+
+| You want | Use |
+| --- | --- |
+| The session to survive a reload and a browser restart | Nothing: this is the default (`localStorage`) |
+| The session to end with the tab | `.setStorageMode(CometChat.StorageMode.SESSION)` |
+| The session in memory, a native secure store or your own encrypted store | `.setSessionStore({ get, set, remove })` (from 5.0.0) |
+| Short-lived auth tokens, renewed without a new login | `.setTokenProvider(() => Promise<string>)` (from 5.0.0) |
+
+- Any script on your page can read `localStorage` and `sessionStorage`.
+- The SDK keeps its JWT in memory only (from 5.0.0). Up to 4.3.x it was stored with the session.
+- With `setSessionStore()`, tabs don't follow each other's login and logout.
+- To stop using a store, pass it as `.setSessionStore(store, { leaving: true })` for at least one release, or users are logged out.
+
+</Accordion>
+
+After a login, the SDK keeps the user's session so that a page reload doesn't need a new one. The session holds the user's profile and their **auth token**. Anyone who has the auth token can use CometChat as that user until the token is deleted, so choose where it is kept. By default the SDK keeps it in `localStorage`.
+
+## Choose where the session is kept
+
+| | Default | `StorageMode.SESSION` | `setSessionStore()` |
+| --- | --- | --- | --- |
+| Kept in | `localStorage` | `sessionStorage` | Your store |
+| After a page reload | Still logged in | Still logged in | Depends on your store |
+| After closing the tab | Still logged in | Logged out | Depends on your store |
+| New tab | Already logged in | Logs in on its own | Depends on your store |
+| Other tabs follow a login or logout | Yes | No | No |
+| A script on your page can read the token | Yes | Yes, while the tab is open | Not from browser storage |
+
+`localStorage` is convenient, but a cross-site scripting (XSS) bug anywhere on your origin, including in a third-party script, can read what is in it, and it stays there after the browser closes. `sessionStorage` limits that to one open tab. Neither protects a token from a script that runs while the user is logged in, and no store can: such a script can also use the SDK itself. Prevent XSS first, with a strict Content Security Policy and by escaping what users write, and use short-lived tokens to limit what a stolen one is worth.
+
+<Note>
+Safari deletes a site's script-writable storage, `localStorage` included, after seven days of Safari use in which the user didn't interact with the site. The user then has to log in again: check [`getLoggedinUser()`](/sdk/javascript/v5/authentication-overview) on each load, and log in when it returns `null`.
+</Note>
+
+### End the session with the tab
+
+```javascript
+const appSettings = new CometChat.AppSettingsBuilder()
+  .setRegion(region)
+  .setStorageMode(CometChat.StorageMode.SESSION)
+  .build();
+```
+
+### Keep the session in your own store
+
+New in 5.0.0. Pass an object with three methods. Each may return its result or a promise for it, and values are strings.
+
+| Method | What it does |
+| --- | --- |
+| `get(key)` | Returns the value saved for the key, or `null` when there is none |
+| `set(key, value)` | Saves the value |
+| `remove(key)` | Deletes it |
+
+This one keeps the session in memory, so a page reload ends it:
+
+```javascript
+const memory = new Map();
+
+const appSettings = new CometChat.AppSettingsBuilder()
+  .setRegion(region)
+  .setSessionStore({
+    get: (key) => memory.get(key) ?? null,
+    set: (key, value) => memory.set(key, value),
+    remove: (key) => memory.delete(key),
+  })
+  .build();
+```
+
+In a Capacitor app, call your secure storage plugin from the three methods. In an Electron app, call your main process, which can encrypt the value with Electron's [`safeStorage`](https://www.electronjs.org/docs/latest/api/safe-storage).
+
+What to expect:
+
+- **An existing session moves.** The first time your app runs with a store, the SDK moves the session there and deletes its own copy once the store returns what was saved. Users stay logged in. Tabs of your app that were already open see a logout.
+- **Only the session goes there.** The app settings, the device ID and the [offline cache](/sdk/javascript/v5/offline-overview) stay where they were.
+- **If your store fails**, the SDK keeps the session in memory for this page and logs a warning. It never writes the session anywhere else. If it can't read the store at `init()`, the user counts as logged out. If it can't delete the session at logout, the SDK deletes it at the next `init()` and logs nobody in until then. A call your store doesn't answer within 10 seconds counts as failed. If it doesn't answer while the session moves, the SDK keeps its own copy and tries again at the next `init()`.
+- **Tabs are separate.** A login or logout in one tab isn't seen by the others until they reload. If a tab's user logged out in another tab, the first refused request logs them out in that tab too.
+- **Calls SDK.** The [Calls SDK](/calls/javascript/authentication) can't find a session kept in your store, so log in to it yourself. It keeps its own session, with the auth token, in `localStorage`.
+
+#### Stop using your store
+
+The SDK keeps no copy of a session that is in your store. If a release of your app stops calling `setSessionStore()`, its users are logged out, and your store keeps their auth token until you delete it. Instead, pass the store once more with `leaving` for at least one release:
+
+```javascript
+const appSettings = new CometChat.AppSettingsBuilder()
+  .setRegion(region)
+  .setSessionStore(store, { leaving: true })
+  .build();
+```
+
+`init()` then moves the session back to the SDK's storage and deletes it from your store. Users stay logged in. A session the SDK's storage already holds is the later one, so it stays. If your store can't delete, the SDK deletes it at a later `init()`. From the release after, you can drop the call. Passing `null` doesn't move anything: it means the SDK's storage for sessions from then on.
+
+## Renew auth tokens
+
+New in 5.0.0. Give the SDK a function that gets a fresh auth token for the signed-in user [from your server](/sdk/javascript/v5/authentication-overview):
+
+```javascript
+const appSettings = new CometChat.AppSettingsBuilder()
+  .setRegion(region)
+  .setTokenProvider(async () => {
+    const res = await fetch("/api/cometchat/token", { method: "POST", credentials: "include" });
+    if (!res.ok) throw new Error(`Token request failed: ${res.status}`);
+    return (await res.json()).authToken;
+  })
+  .build();
+
+await CometChat.init(appID, appSettings);
+const user = (await CometChat.getLoggedinUser()) ?? (await CometChat.login());
+```
+
+The SDK calls it in two cases:
+
+- **You call `CometChat.login()` with no arguments.** The SDK logs in with the token your function returns.
+- **The server no longer accepts the session's token**, because it expired or your server deleted it. The SDK asks for a new one and sends the refused request again. The user stays logged in and your app isn't interrupted. Without a token provider, the SDK logs the user out.
+
+Auth tokens don't expire by default. To make them short-lived, [delete a user's old tokens](/rest-api/auth-tokens/delete) from your server.
+
+| When | What happens |
+| --- | --- |
+| Your function throws, rejects, returns no token or takes over 30 seconds | The call that needed it rejects with `TOKEN_PROVIDER_FAILED`. The user stays logged in, and the next call asks again. Messages queued by [Offline support](/sdk/javascript/v5/offline-overview) wait, and are sent once there is a token |
+| The new token is refused too | The user is logged out |
+| The new token belongs to another user | The user is logged out, and nothing is sent as the other user |
+
+<Warning>
+Call `CometChat.logout()` when the user signs out of your app. A function that only rejects doesn't log anyone out: the SDK can't tell a user who is gone from a server that is down, so it keeps the session and asks again.
+</Warning>
+
+- Don't call CometChat methods in your function and wait for them. They may wait for the same token.
+- If the user logs out, or logs in as someone else, while `login()` waits for your function, that `login()` rejects with `REQUEST_ABORTED`.
+- A message created with the old token isn't lost or sent twice: the server refused it, so the SDK sends it once with the new token.
+
+## The JWT
+
+Besides the auth token, the SDK uses a JSON Web Token (JWT) to sign in to the real-time connection and some services. It comes from the CometChat server and expires after a while; the SDK then gets a new one by itself.
+
+From 5.0.0 the SDK keeps the JWT **in memory only**, in every app. Up to 4.3.x it was stored with the session, and the first `init()` of v5 deletes the one that v4 stored. Users stay logged in. What this means for your app:
+
+- After a page reload the SDK gets a new JWT from the server, with one extra request before the real-time connection opens. `init()` doesn't wait for it. If the request fails, the connection waits and tries again.
+- Code of your own that read the JWT from the browser's storage finds none.
+- **Don't run v4 and v5 on the same origin with the same App ID.** Both keep their session in the same place, and v4 needs the stored JWT that v5 deletes: after its next page load, the v4 app has no real-time connection. This includes a CometChat UI Kit that brings its own copy of v4. See [Upgrading From V4](/sdk/javascript/v5/upgrading-from-v4#session).
+
+## Logging out
+
+`CometChat.logout()` deletes the session from its store and from memory, and ends it on the server.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Authentication" icon="user-lock" href="/sdk/javascript/v5/authentication-overview">
+    Create auth tokens on your server and log users in
+  </Card>
+  <Card title="Setup SDK" icon="gear" href="/sdk/javascript/v5/setup-sdk">
+    Every AppSettings option
+  </Card>
+</CardGroup>

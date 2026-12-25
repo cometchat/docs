@@ -1,0 +1,484 @@
+---
+title: "Thread subscription"
+description: "Subscribe and unsubscribe from message threads, read subscription state off a message, and fetch participated threads with the CometChat JavaScript SDK."
+---
+
+Thread subscription gives users control over thread noise. A user can **subscribe** to a message thread to be notified of future replies, or **unsubscribe** to mute it.
+
+```javascript
+await CometChat.subscribeToThread(parentMessageId); // be told about new replies
+await CometChat.unsubscribeFromThread(parentMessageId); // mute the thread
+```
+
+
+The server subscribes a user to a thread automatically when they start it, reply in it, or are @-mentioned in it — and they can explicitly subscribe to any parent message, even one that has no replies yet.
+
+<Note>
+  Thread subscription builds on [Threaded
+  messages](/sdk/javascript/v5/threaded-messages). A thread is identified by the ID
+  of its **parent message** — there is no separate thread ID.
+</Note>
+
+## How state works
+
+The SDK keeps **no subscription state of its own** beyond the flag on each message, and there is no listener to reconcile:
+
+- Every message fetch asks the server for the flag, and it arrives on the message — read it with `message.isThreadSubscribed()`. With [offline support](/sdk/javascript/v5/offline-cached-data) on, the flag is also cached with the message, so a cached read returns the last known value and the server read then updates it.
+- `subscribeToThread()` and `unsubscribeFromThread()` resolve when the server has accepted the change. The resolved promise **is** the acknowledgement.
+
+Your app owns the resulting UI state. That means you decide when to flip a toggle optimistically, and you decide what a thread's state is before you have fetched it.
+
+## Subscribe to a Thread
+
+Use `subscribeToThread()` with the ID of the thread's parent message. The call is **idempotent** — subscribing to a thread the user already follows succeeds silently. Subscribing to a message with zero replies is allowed; the user is notified when the first reply arrives.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```typescript
+    let parentMessageId: number = 100;
+
+    CometChat.subscribeToThread(parentMessageId).then(
+      (response: string) => {
+        // The server has accepted it — flip your toggle here.
+        console.log("Subscribed to thread:", response);
+      },
+      (error: CometChat.CometChatException) => {
+        console.log("Failed to subscribe:", error);
+      }
+    );
+    ```
+  </Tab>
+  <Tab title="JavaScript">
+    ```javascript
+    let parentMessageId = 100;
+
+    CometChat.subscribeToThread(parentMessageId).then(
+      (response) => {
+        // The server has accepted it — flip your toggle here.
+        console.log("Subscribed to thread:", response);
+      },
+      (error) => {
+        console.log("Failed to subscribe:", error);
+      }
+    );
+    ```
+  </Tab>
+</Tabs>
+
+## Unsubscribe from a Thread
+
+Use `unsubscribeFromThread()`. This is idempotent too — unsubscribing from a thread the user does not follow succeeds silently.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```typescript
+    CometChat.unsubscribeFromThread(100).then(
+      (response: string) => {
+        console.log("Unsubscribed from thread:", response);
+      },
+      (error: CometChat.CometChatException) => {
+        console.log("Failed to unsubscribe:", error);
+      }
+    );
+    ```
+  </Tab>
+  <Tab title="JavaScript">
+    ```javascript
+    CometChat.unsubscribeFromThread(100).then(
+      (response) => {
+        console.log("Unsubscribed from thread:", response);
+      },
+      (error) => {
+        console.log("Failed to unsubscribe:", error);
+      }
+    );
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+  Unsubscribing is **not sticky**. If the user replies in the thread again, or is
+  @-mentioned in it, the server re-subscribes them. Do not promise users that they
+  will never hear about the thread again.
+</Warning>
+
+Unsubscribing hard-deletes the subscription server-side, so a thread you are showing in a "following" list should be removed from that list when the call resolves.
+
+## Read the Subscription State
+
+The state rides the **parent message**. Read it with `isThreadSubscribed()`:
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```typescript
+    if (parentMessage.isThreadSubscribed()) {
+      // Show the "Unfollow" affordance
+    } else {
+      // Show the "Follow" affordance
+    }
+    ```
+  </Tab>
+  <Tab title="JavaScript">
+    ```javascript
+    if (parentMessage.isThreadSubscribed()) {
+      // Show the "Unfollow" affordance
+    } else {
+      // Show the "Follow" affordance
+    }
+    ```
+  </Tab>
+</Tabs>
+
+Every message fetch the SDK makes asks the server for this flag, so any message you obtained from `MessagesRequest` or `getMessageDetails()` carries it.
+
+<Note>
+  A message delivered over the **socket** carries no flag and therefore reads
+  `false`. That is not a claim that the user is unsubscribed — it means nobody
+  asked. When you need certainty for a thread you have not fetched (a deep link,
+  for instance), fetch the parent message with `CometChat.getMessageDetails()` and
+  read the flag off the result.
+</Note>
+
+### You are subscribed to your own messages
+
+Sending a message subscribes you to the thread it may later grow — there is nothing to call. The message comes back with `threadSubscribed: true`, both in the send response and on later fetches, and **only for you**: the flag is per-viewer, so the same message reads `false` for everybody else until they subscribe themselves.
+
+That default is what makes the flag meaningful on your own messages. Since it starts out `true`, a `false` on a message **you sent** — read from a fetch, not the socket — is not silence. It means you unsubscribed, and nothing should quietly put you back.
+
+This only holds for a message you sent and obtained from a fetch. On anyone else's message, or on anything socket-delivered, `false` still just means the server was not asked.
+
+### Keeping your own copies in sync
+
+The same thread can be represented by several message objects at once — a row in the message list, the header of an open thread view, an entry in a thread inbox. Because the SDK caches nothing, use `setThreadSubscribed()` to align the copies you hold once you know the answer:
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```typescript
+    await CometChat.subscribeToThread(100);
+
+    // The server accepted it — bring the objects you are rendering into line.
+    parentMessage.setThreadSubscribed(true);
+    ```
+  </Tab>
+  <Tab title="JavaScript">
+    ```javascript
+    await CometChat.subscribeToThread(100);
+
+    // The server accepted it — bring the objects you are rendering into line.
+    parentMessage.setThreadSubscribed(true);
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+  `setThreadSubscribed()` is **local only** — it changes the object in memory and
+  sends nothing to the server. Use `subscribeToThread()` /
+  `unsubscribeFromThread()` to change the actual subscription.
+</Warning>
+
+## Reacting to Replies
+
+A thread reply is an **ordinary message** with `parentMessageId` set, delivered through the standard `MessageListener` like any other message. There is no separate thread listener.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```typescript
+    CometChat.addMessageListener(
+      "UNIQUE_LISTENER_ID",
+      new CometChat.MessageListener({
+        onTextMessageReceived: (message: CometChat.TextMessage) => {
+          const parentMessageId = message.getParentMessageId();
+          if (parentMessageId) {
+            // A reply landed in a thread — bump your thread row here.
+          }
+        },
+      })
+    );
+    ```
+  </Tab>
+  <Tab title="JavaScript">
+    ```javascript
+    CometChat.addMessageListener(
+      "UNIQUE_LISTENER_ID",
+      new CometChat.MessageListener({
+        onTextMessageReceived: (message) => {
+          const parentMessageId = message.getParentMessageId();
+          if (parentMessageId) {
+            // A reply landed in a thread — bump your thread row here.
+          }
+        },
+      })
+    );
+    ```
+  </Tab>
+</Tabs>
+
+Using `MessageListener` also gets you `onMessageEdited` and `onMessageDeleted` for replies, which a thread-only channel would not.
+
+Your own replies do not arrive on a listener — bump your thread row from the `sendMessage()` promise instead.
+
+## Fetch the Threads a User Participates In
+
+Use `ThreadsRequest` to build a thread inbox. Every returned thread is one the logged-in user is subscribed to.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```typescript
+    let threadsRequest: CometChat.ThreadsRequest =
+      new CometChat.ThreadsRequestBuilder()
+        .setParticipatedByMe(true)
+        .setLimit(30)
+        .build();
+
+    threadsRequest.fetchNext().then(
+      (threads: CometChat.MessageThread[]) => {
+        console.log("Threads fetched:", threads);
+      },
+      (error: CometChat.CometChatException) => {
+        console.log("Failed to fetch threads:", error);
+      }
+    );
+    ```
+  </Tab>
+  <Tab title="JavaScript">
+    ```javascript
+    let threadsRequest = new CometChat.ThreadsRequestBuilder()
+      .setParticipatedByMe(true)
+      .setLimit(30)
+      .build();
+
+    threadsRequest.fetchNext().then(
+      (threads) => {
+        console.log("Threads fetched:", threads);
+      },
+      (error) => {
+        console.log("Failed to fetch threads:", error);
+      }
+    );
+    ```
+  </Tab>
+</Tabs>
+
+Call `fetchNext()` repeatedly on the same object to page through the list, using `hasMore()` as the loop condition. Scope the list to one conversation with `setUid()` or `setGuid()` — the two are mutually exclusive.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```typescript
+    const threads: CometChat.MessageThread[] = [];
+
+    while (threadsRequest.hasMore()) {
+      threads.push(...(await threadsRequest.fetchNext()));
+    }
+    ```
+  </Tab>
+  <Tab title="JavaScript">
+    ```javascript
+    const threads = [];
+
+    while (threadsRequest.hasMore()) {
+      threads.push(...(await threadsRequest.fetchNext()));
+    }
+    ```
+  </Tab>
+</Tabs>
+
+`hasMore()` is what tells you the list has ended — page on it rather than on the size of the last result, which can be shorter than the limit without meaning you have reached the end.
+
+| Method                      | Description                                                         |
+| --------------------------- | ------------------------------------------------------------------- |
+| `setLimit(number)`          | Threads per page. Accepts 1–1000.                                     |
+| `setParticipatedByMe(bool)` | Restrict the list to threads the logged-in user participates in.      |
+| `setUid(string)`            | Only threads in the one-on-one conversation with this user.           |
+| `setGuid(string)`           | Only threads in this group.                                           |
+
+### The MessageThread Model
+
+Each row is a `MessageThread`:
+
+| Method                    | Returns                                                           |
+| ------------------------- | ----------------------------------------------------------------- |
+| `getParentMessageId()`    | The thread's identifier — the parent message's ID.                 |
+| `getParentMessage()`      | The parent `BaseMessage`, or `null` if it could not be parsed.     |
+| `getReplyCount()`         | Number of replies in the thread.                                   |
+| `getLastReply()`          | The most recent reply, or `null`.                                  |
+| `getUnreadReplyCount()`   | Unread replies, or `null` when the server did not send a count.    |
+| `isSubscribed()`          | Whether the user follows this thread. Always `true` for list rows. |
+| `getUpdatedAt()`          | When the thread last changed.                                      |
+| `getConversationId()`     | The conversation the thread belongs to.                            |
+| `getReceiverType()`       | `"user"` or `"group"`.                                             |
+| `getReceiverId()`         | The peer's UID or the group's GUID.                                |
+
+<Note>
+  Sort a thread inbox on `getLastReply()?.getSentAt()` falling back to the parent
+  message's `sentAt` — a thread with no replies has no last reply.
+</Note>
+
+## Notification Preferences
+
+The notification preference for replies carries a value that pairs with this feature, so a user can be notified only about the threads they follow: `SUBSCRIBE_TO_SUBSCRIBED_THREADS` in the `RepliesOptions` enum.
+
+| Value | Behavior |
+| --- | --- |
+| `DONT_SUBSCRIBE` | No notifications for thread replies. |
+| `SUBSCRIBE_TO_ALL` | Notifications for all thread replies. |
+| `SUBSCRIBE_TO_MENTIONS` | Notifications only for replies that mention the user. |
+| `SUBSCRIBE_TO_SUBSCRIBED_THREADS` | Notifications for replies in threads the user is subscribed to. |
+
+Threads exist in one-on-one conversations as well as groups, so set it on whichever preferences you are updating:
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```typescript
+    const updatedPreferences = new CometChatNotifications.NotificationPreferences();
+
+    const groupPreferences = new CometChatNotifications.GroupPreferences();
+    groupPreferences.setRepliesPreference(
+      CometChatNotifications.RepliesOptions.SUBSCRIBE_TO_SUBSCRIBED_THREADS
+    );
+    updatedPreferences.setGroupPreferences(groupPreferences);
+
+    const oneOnOnePreferences = new CometChatNotifications.OneOnOnePreferences();
+    oneOnOnePreferences.setRepliesPreference(
+      CometChatNotifications.RepliesOptions.SUBSCRIBE_TO_SUBSCRIBED_THREADS
+    );
+    updatedPreferences.setOneOnOnePreferences(oneOnOnePreferences);
+
+    const preferences = await CometChatNotifications.updatePreferences(
+      updatedPreferences
+    );
+    ```
+  </Tab>
+  <Tab title="JavaScript">
+    ```javascript
+    const updatedPreferences = new CometChatNotifications.NotificationPreferences();
+
+    const groupPreferences = new CometChatNotifications.GroupPreferences();
+    groupPreferences.setRepliesPreference(
+      CometChatNotifications.RepliesOptions.SUBSCRIBE_TO_SUBSCRIBED_THREADS
+    );
+    updatedPreferences.setGroupPreferences(groupPreferences);
+
+    const oneOnOnePreferences = new CometChatNotifications.OneOnOnePreferences();
+    oneOnOnePreferences.setRepliesPreference(
+      CometChatNotifications.RepliesOptions.SUBSCRIBE_TO_SUBSCRIBED_THREADS
+    );
+    updatedPreferences.setOneOnOnePreferences(oneOnOnePreferences);
+
+    const preferences = await CometChatNotifications.updatePreferences(
+      updatedPreferences
+    );
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+`updatePreferences()` merges what you set, so sending only the fields you changed is enough.
+</Note>
+
+<Warning>
+A **threaded reply** (a message posted into a thread) and a **quoted reply** (a reply to one specific message) are configured through two different enums — `RepliesOptions` and `QuotedRepliesOptions` — and their fourth values differ, so the raw number `4` means something different on each. Pass a `QuotedRepliesOptions` value to `setQuotedRepliesPreference()`, never a `RepliesOptions` one.
+</Warning>
+
+See [Notification Preferences](/notifications/preferences) for reading and updating a user's preferences, and for the full `QuotedRepliesOptions` list.
+
+## Error Handling
+
+Both `subscribeToThread()` and `unsubscribeFromThread()` reject with a `CometChatException`. The most common client-side failure is an invalid parent message ID.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```typescript
+    CometChat.subscribeToThread(0).then(
+      (response: string) => {
+        console.log("Subscribed:", response);
+      },
+      (error: CometChat.CometChatException) => {
+        // code: "INVALID_PARENT_MESSAGE_ID"
+        console.log(error.code, error.message);
+      }
+    );
+    ```
+  </Tab>
+  <Tab title="JavaScript">
+    ```javascript
+    CometChat.subscribeToThread(0).then(
+      (response) => {
+        console.log("Subscribed:", response);
+      },
+      (error) => {
+        // code: "INVALID_PARENT_MESSAGE_ID"
+        console.log(error.code, error.message);
+      }
+    );
+    ```
+  </Tab>
+</Tabs>
+
+
+## Offline Behaviour
+
+With [offline support](/sdk/javascript/v5/offline-cached-data) enabled, `fetchNext()` on a `ThreadsRequest` accepts a `ThreadFetchListener`: it delivers a cached page first (`onCachedThreads`, even when empty) and then the server list (`onServerThreads`). Offline, the read ends with `onError` with code `FAILED_TO_FETCH` after the cached page. With `setParticipatedByMe(true)` (the default), `onCachedThreads` holds the user's cached participated threads, in the same sort order; with `false`, it replays the last page fetched online for this request. `setUid()` / `setGuid()` scope that list to one conversation. A second `fetchNext()` started while one is running ends with `onError` with code `REQUEST_IN_PROGRESS`.
+
+| Builder method | Offline |
+| --- | --- |
+| `setParticipatedByMe()` | Cached (`true`: your participated threads; `false`: the last page fetched online) |
+| `setUid()` / `setGuid()` | Cached (scope) |
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | `@cometchat/chat-sdk-javascript` · `import { CometChat, CometChatNotifications } from "@cometchat/chat-sdk-javascript";` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/javascript-v5.json) |
+| Methods | `CometChat.addMessageListener` — `static addMessageListener(name: string, messageListener: MessageListener): void` |
+|  | `CometChat.getMessageDetails` — `static getMessageDetails(messageId: string \| any): Promise<TextMessage \| MediaMessage \| CustomMessage \| InteractiveMessage \| BaseMessage>` |
+|  | `CometChat.getMessageDetails` — `static getMessageDetails(messageId: string \| any, listener: MessageDetailsListener): Promise<TextMessage \| MediaMessage \| CustomMessage \| InteractiveMessage \| BaseMessage>` |
+|  | `CometChat.subscribeToThread` — `static subscribeToThread(parentMessageId: number): Promise<string>` |
+|  | `CometChat.unsubscribeFromThread` — `static unsubscribeFromThread(parentMessageId: number): Promise<string>` |
+|  | `CometChatNotifications.updatePreferences` — `static updatePreferences(notificationPreferences: NotificationPreferences): Promise<NotificationPreferences>` |
+|  | `ThreadsRequest.fetchNext` — `fetchNext(): Promise<MessageThread[]>` |
+|  | `ThreadsRequest.fetchNext` — `fetchNext(listener: ThreadFetchListener): Promise<MessageThread[]>` |
+|  | `ThreadsRequest.hasMore` — `hasMore(): boolean` |
+|  | `ThreadsRequestBuilder.build` — `build(): ThreadsRequest` |
+|  | `ThreadsRequestBuilder.setGuid` — `setGuid(guid: string): this` |
+|  | `ThreadsRequestBuilder.setLimit` — `setLimit(limit: number): this` |
+|  | `ThreadsRequestBuilder.setParticipatedByMe` — `setParticipatedByMe(participatedByMe: boolean): this` |
+|  | `ThreadsRequestBuilder.setUid` — `setUid(uid: string): this` |
+| Returns | `CometChat.addMessageListener()`: Void. Registration and removal are local; nothing is returned.<br/><br/>`CometChat.getMessageDetails()`: Promise resolving the declared type; Listener overloads can deliver cached and server callbacks and onError while still returning the Promise; cached data is not the server result.<br/><br/>`CometChat.subscribeToThread()` · `CometChat.unsubscribeFromThread()`: Promise resolving string: the endpoint's acknowledgement.<br/><br/>`CometChatNotifications.updatePreferences()`: Promise of NotificationPreferences from the response; without data, an empty instance.<br/><br/>`ThreadsRequest.fetchNext()`: Promise resolving the declared array.<br/><br/>`ThreadsRequest.hasMore()`: Sync boolean: true until a fetch reaches the end of the list.<br/><br/>`ThreadsRequestBuilder.build()`: Sync instance of the class the signature names.<br/><br/>`ThreadsRequestBuilder.setGuid()` · `ThreadsRequestBuilder.setLimit()` · `ThreadsRequestBuilder.setParticipatedByMe()` · `ThreadsRequestBuilder.setUid()`: Builder, for chaining. |
+| Prerequisites | `CometChat.addMessageListener()`: For registration, a listener object and registration ID; for removal, the registered ID. Listeners can register before `CometChat.init()` and login; events need a live session.<br/><br/>`CometChat.getMessageDetails()`: A valid ID (and type); signed-in user for the server phase; active offline support for the cached phase.<br/><br/>`CometChat.subscribeToThread()` · `CometChat.unsubscribeFromThread()` · `CometChatNotifications.updatePreferences()`: Signed-in user; arguments valid as the signature names them; the server checks permission.<br/><br/>`ThreadsRequest.fetchNext()`: A built request; signed-in user for the server phase.<br/><br/>`ThreadsRequest.hasMore()`: Call it on an instance of its class.<br/><br/>`ThreadsRequestBuilder.build()`: None: it only creates the object. Credentials matter when the request is fetched.<br/><br/>`ThreadsRequestBuilder.setGuid()` · `ThreadsRequestBuilder.setLimit()` · `ThreadsRequestBuilder.setParticipatedByMe()` · `ThreadsRequestBuilder.setUid()`: Pass the value the signature declares. The call only configures; nothing is fetched or sent. |
+| Errors | `CometChat.addMessageListener()`: Synchronous; a registration error is caught and logged.<br/><br/>`CometChat.getMessageDetails()`: Validation, server and cache errors reject. Listener overloads can deliver cached and server callbacks and onError while still returning the Promise; cached data is not the server result.<br/><br/>`CometChat.subscribeToThread()` · `CometChat.unsubscribeFromThread()`: Invalid arguments reject before the request; API failures reject.<br/><br/>`CometChatNotifications.updatePreferences()`: App-settings and API failures reject with a CometChatException; an empty response is not an error.<br/><br/>`ThreadsRequest.fetchNext()`: A call during an active request rejects REQUEST_IN_PROGRESS; API failures reject. Listener overloads can deliver cached and server callbacks and onError while still returning the Promise; cached data is not the server result.<br/><br/>`ThreadsRequest.hasMore()`: Synchronous; no rejection.<br/><br/>`ThreadsRequestBuilder.build()` · `ThreadsRequestBuilder.setGuid()` · `ThreadsRequestBuilder.setLimit()` · `ThreadsRequestBuilder.setParticipatedByMe()` · `ThreadsRequestBuilder.setUid()`: Synchronous. Incorrect configuration can surface when fetching the request or starting the SDK. |
+| Related | [SDK overview](/sdk/javascript/v5/overview) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card
+    title="Threaded messages"
+    icon="comments"
+    href="/sdk/javascript/v5/threaded-messages"
+  >
+    Send, receive and fetch messages inside a thread
+  </Card>
+  <Card
+    title="All real time listeners"
+    icon="tower-broadcast"
+    href="/sdk/javascript/v5/all-real-time-listeners"
+  >
+    Every listener the SDK exposes, in one place
+  </Card>
+  <Card title="Mentions" icon="at" href="/sdk/javascript/v5/mentions">
+    Mention users in messages and filter for your own mentions
+  </Card>
+  <Card
+    title="Filter messages"
+    icon="filter"
+    href="/sdk/javascript/v5/message-filtering"
+  >
+    Filter messages by thread, type, tags and more
+  </Card>
+</CardGroup>
