@@ -9,8 +9,9 @@
 //   node scripts/llms/check-full-corpus.mjs --base <preview> --wait-for llms.txt [--timeout 900]
 //       first waits until <base>/llms.txt equals the local llms.txt, so the deployment under test
 //       is this commit's, then checks <base>/llms-full.txt
-//       Preview files are fetched with a unique query string: a branch's preview keeps its address, and its
-//       cache served the previous push's platform files for an hour (seen on b9f4762e).
+//       Seen on 25 Dec 2026 (b9f4762e, b1f2370a): a branch's preview kept the platform files of its first push,
+//       although its pages and its root llms.txt were updated. It wasn't a cache: last-modified was the first push.
+//       The check then fails although the repository files are right.
 //       A platform file that does not match yet is fetched again every 20 s until --timeout, then fails.
 //   node scripts/llms/check-full-corpus.mjs --file <corpus.txt>   check a local copy (tests); no platform files
 //   --root <dir>                                                   read the platform files from another checkout
@@ -77,12 +78,11 @@ async function main() {
   } else {
     const base = (arg('--base') ?? config.baseUrl).replace(/\/$/, '');
     const waitFor = arg('--wait-for');
-    const fresh = (url) => (waitFor ? `${url}?check=${Date.now()}` : url);
     const deadline = Date.now() + Number(arg('--timeout') ?? 900) * 1000;
     if (waitFor) {
       const want = fs.readFileSync(path.resolve(root, waitFor), 'utf8');
       for (;;) {
-        const r = await get(fresh(`${base}/llms.txt`)).catch((e) => ({ status: 0, text: String(e) }));
+        const r = await get(`${base}/llms.txt`).catch((e) => ({ status: 0, text: String(e) }));
         if (r.status === 200 && r.text === want) break;
         if (Date.now() > deadline) {
           console.error(`error: ${base}/llms.txt never matched the local ${waitFor} (last status ${r.status}); the deployment of this commit was not found`);
@@ -97,7 +97,7 @@ async function main() {
     // deployment, keep retrying until the same deadline; a production run fails at once.
     let r;
     for (;;) {
-      r = await get(fresh(`${base}/llms-full.txt`)).catch((e) => ({ status: 0, text: String(e) }));
+      r = await get(`${base}/llms-full.txt`).catch((e) => ({ status: 0, text: String(e) }));
       if (r.status === 200 || !waitFor || Date.now() > deadline) break;
       console.log(`${base}/llms-full.txt returned ${r.status}; retrying`);
       await new Promise((ok) => setTimeout(ok, 20000));
@@ -111,7 +111,7 @@ async function main() {
       const expected = fs.existsSync(file) ? fs.readFileSync(file) : null;
       let found;
       for (;;) {
-        const served = await getBytes(fresh(`${base}/${name}`)).catch((e) => ({ status: `no answer (${e.message})`, contentType: null, body: Buffer.alloc(0) }));
+        const served = await getBytes(`${base}/${name}`).catch((e) => ({ status: `no answer (${e.message})`, contentType: null, body: Buffer.alloc(0) }));
         found = checkServedFile(name, served, expected);
         if (!found.length || expected === null || Date.now() >= deadline) break;
         console.log(`${base}/${name} does not match yet (${found[0]}; ${served.cache || 'no cache headers'}); retrying`);
