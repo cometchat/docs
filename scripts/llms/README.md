@@ -142,7 +142,61 @@ page is no longer eligible, or when the eligible set changes (a page added, remo
 the file as `stale:` (exit 2) and a plain run leaves it untouched and says so; the pages must be selected again.
 `fullFileState(root, config, name)` says whether a committed file is current, out of date, or has a stale record. A
 pure reorder of the navigation keeps the record valid: the file is rewritten in the new order. While a record exists,
-CI can warn about the file but cannot refresh it.
+CI can warn about the file but cannot refresh it. A file that is not rewritten is still served, so its links are still
+checked as committed (see Links below): a page it holds that is removed, or moved behind a redirect, is an error
+(exit 1) until its pages are selected again.
+
+## Links
+
+`generate-llms.mjs` checks every docs link of `<folder>llms-full.txt` outside code (fences, also inside a blockquote
+or list, and inline code are skipped): each `Source:` line, the index line and every Markdown link target under
+`baseUrl`. A target must be a page that `docs.json` does not redirect (a redirect source is an error even when it
+still has a page file), a registered llms file, or a file in the repository. Nothing is followed through a
+redirect. The error names the file and the target (`platform/llms-full.txt links /kit/after, which has no page`),
+and exits 1, which wins over any `stale:` line. The scan runs on the text a run writes and, when the file's record
+is stale and the file is kept, on the committed file; that file's bytes are not changed.
+
+## Registered files and the root index
+
+- Mintlify serves an `llms.txt` or `llms-full.txt` from any folder as `text/plain`. Below the root, only the files
+  a `platformFiles` entry produces may be committed (`registeredOutputs(config)`: `<folder>llms.txt` and
+  `<folder>llms-full.txt`); any other one is an error naming its path. The root `llms.txt` is generated; a root
+  `llms-full.txt` is still refused.
+- A link in `llms-index.mdx` or an index page to a nested `llms.txt` or `llms-full.txt` must name a registered file.
+- A trail with a `platformFiles` entry and no `indexes` entry is indexed by its platform file: its line in the root
+  `llms.txt` and the "Index for this section" link in `llms-pages.mdx` point to `<baseUrl>/<folder>llms.txt`, and
+  its `extraIndexes` stay beside it. That URL must be listed in `llms-index.mdx`. A trail in both maps keeps its
+  `indexes` page.
+- An `llms-*.mdx` index page that `docs.json` redirects is retired: it is not required in `indexes` or
+  `llms-index.mdx` and not listed under "Product indexes", and its links are not checked. Wiring it in `indexes` or
+  `extraIndexes`, or linking it from `llms-index.mdx`, is an error: link the destination.
+
+## Deployed check
+
+`check-full-corpus.mjs` checks Mintlify's root `/llms-full.txt` corpus, then every registered platform file on the
+deployed site: status 200, a `content-type` starting `text/plain`, and bytes equal to the repository file. Each
+failure is an `error:` naming the file and what differs (status, content type, or sizes and the first differing
+byte); exit 1. A file that does not match yet is fetched again every 20 s until `--timeout` (seconds, default 900).
+
+```bash
+node scripts/llms/check-full-corpus.mjs --base <preview> --wait-for llms.txt --timeout 300   # pull request preview
+node scripts/llms/check-full-corpus.mjs                                                       # production
+```
+
+`.github/workflows/llms-full-corpus.yml` runs it in one step: on the pull request's Mintlify preview, and nightly on
+production. `--file <corpus.txt>` checks a local corpus only.
+
+## Regeneration on main
+
+`.github/workflows/llms-regenerate.yml` runs `node scripts/llms/generate-llms.mjs` after a merge to `main` that
+touches a page, `docs.json`, a JSON config, a generated llms file or `scripts/llms/`, and opens one pull request
+from `docs/llms-regenerate` with `llms.txt`, `llms-pages.mdx`, `sdk/javascript/llms.txt` and
+`sdk/javascript/llms-full.txt`. The platform `llms.txt` is regenerated every time. The `llms-full.txt` is regenerated
+when it has no record or its record is still valid; otherwise the run exits 2, the step warns and the other files
+are still committed. Exit 1 (a structural error, including a broken link in a kept full-text file) fails the job.
+`.github/workflows/llms-check.yml` and `llms-full-corpus.yml` run on pull requests that change any `llms.txt` or
+`llms-full.txt`; the generator tests fail when a registered file is missing from those path filters or from
+`add-paths`.
 
 ## Conversion rules
 

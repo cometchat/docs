@@ -7,7 +7,12 @@
 // and scripts/llms/check-full-corpus.mjs checks the deployed corpus still holds page bodies.
 // A registered platform gets its own <folder>llms-full.txt: the full text of its index's pages, converted
 // from the MDX by full-text.mjs (README.md, "Full-text file"). scripts/llms/full-pages.json, when it
-// has an entry for the file, records the pages it includes.
+// has an entry for the file, records the pages it includes. Its docs links are checked like the index's,
+// in the text a run writes and, when its record is stale and the committed file is kept, in that file.
+// Mintlify serves an llms.txt or llms-full.txt from any folder, so a nested one that no platformFiles entry
+// produces is an error. A platform llms.txt is its trail's root index line when llms.config.json indexes has
+// no page for that trail. An llms-*.mdx index page that docs.json redirects is retired: it is no longer
+// required in indexes or llms-index.mdx, and wiring it is an error.
 // llms-pages.mdx is our expanded index: every current-version page with its description. It is an
 // unlisted page (not in docs.json navigation), served as Markdown at /llms-pages.md like the product
 // indexes: Mintlify serves .txt files only at the llms.txt/llms-full.txt names on our plan
@@ -15,7 +20,8 @@
 //
 //   node scripts/llms/generate-llms.mjs           write every configured output
 //   node scripts/llms/generate-llms.mjs --check   exit 2 if a file is only out of date; exit 1 if a link is broken,
-//                                                 or something would override Mintlify's llms-full.txt
+//                                                 an llms file is not registered, or something would override
+//                                                 Mintlify's llms-full.txt
 //   --root <dir> / --config <file>                 run against another checkout (used by the tests)
 //   node scripts/llms/generate-llms.mjs --full-pages <list> [--output <folder>llms-full.txt]
 //                                                 include only the pages in <list> (one path per line) in that
@@ -228,6 +234,34 @@ export function fullEligiblePages(root, trail) {
   return eligibleOf(selected.pages, meta, redirects);
 }
 
+/** The files the platformFiles entries produce: <folder>llms.txt and <folder>llms-full.txt for each. */
+export const registeredOutputs = (config) => Object.values(config.platformFiles ?? {})
+  .flatMap((spec) => ['llms.txt', 'llms-full.txt'].map((n) => path.posix.join(spec.folder, n)));
+
+/**
+ * The docs targets of a full-text file, outside code: each `Source:` line, the index line and every Markdown link
+ * target under `base`, as the path after it ('' for the site root). Fences may sit in a blockquote or a list.
+ */
+export function fullTextTargets(text, base) {
+  const site = base.replace(/\/$/, '');
+  const out = [];
+  const add = (url) => {
+    if (url === site || url.startsWith(`${site}/`) || url.startsWith(`${site}#`) || url.startsWith(`${site}?`)) out.push(url.slice(site.length));
+  };
+  let fence = null;
+  for (const line of text.split('\n')) {
+    const bare = line.replace(/^(\s*>\s?)+/, '').replace(/^\s+/, '');
+    const m = /^(`{3,})/.exec(bare);
+    if (m && (!fence || (/^`+$/.test(bare.trim()) && bare.trim().length >= fence))) { fence = fence ? null : m[1].length; continue; }
+    if (fence) continue;
+    const prose = line.replace(/(`+)[\s\S]*?\1/g, '');
+    const own = /^(?:Source|The index of every page): (\S+)$/.exec(prose);
+    if (own) add(own[1]);
+    for (const l of prose.matchAll(/\]\(([^)\s]+)/g)) add(l[1]);
+  }
+  return out;
+}
+
 const sha256 = (text) => `sha256:${crypto.createHash('sha256').update(text).digest('hex')}`;
 /** Digest of an eligible set: its page paths, sorted, one per line. */
 export const eligibleDigest = (pages) => sha256([...pages].sort().map((p) => `${p}\n`).join(''));
@@ -336,6 +370,34 @@ export function build(root, config, { select } = {}) {
     if (!redirects.has(p)) errors.push(`llms.config.json redirectedNavAllowed: /${p} is not redirected in docs.json: remove it`);
   }
   const fail = (m) => { if (!errors.includes(m)) errors.push(m); };
+  const registered = new Set(registeredOutputs(config));
+  // A docs target in a platform llms-full.txt must be a page that docs.json does not redirect, a registered llms
+  // file, or a file in the repository. Like the platform index, it is never followed through a redirect.
+  const checkFullTargets = (name, text) => {
+    for (const t of fullTextTargets(text, base)) {
+      let p;
+      try {
+        p = decodeURI(t.split(/[#?]/)[0]).replace(/^\//, '').replace(/\/$/, '');
+      } catch {
+        fail(`${name} links ${t}, which is not a valid URL`);
+        continue;
+      }
+      if (/\.[a-z][a-z0-9]*$/i.test(path.posix.basename(p)) && !/\.mdx?$/i.test(p)) {
+        const llmsFile = /(^|\/)llms(-full)?\.txt$/.test(p);
+        if (llmsFile && p.includes('/') && !registered.has(p)) fail(`${name} links /${p}, which is not a registered platform file`);
+        else if (!llmsFile && !fs.existsSync(path.join(root, p))) fail(`${name} links /${p}, which has no file`);
+        continue;
+      }
+      const page = p.replace(/\.mdx?$/i, '') || 'index';
+      if (redirects.has(page)) fail(`${name} links /${page}, which redirects to ${redirects.get(page)}`);
+      else if (!pageFile(root, page)) fail(`${name} links /${page}, which has no page`);
+    }
+  };
+  // A file that is not rewritten (its record is stale) is still served: its links are checked as committed.
+  const checkKept = (name) => {
+    const text = readRepoFile(root, name);
+    if (text !== null) checkFullTargets(name, text);
+  };
 
   // The page a nav entry actually serves: follows `url:` frontmatter and docs.json redirects
   // (Mintlify applies a redirect even when the source is also a page). null = leaves the docs site.
@@ -372,7 +434,10 @@ export function build(root, config, { select } = {}) {
   })).filter((s) => s.pages.length);
 
   const link = (page) => { linked.add(page); return md(base, page); };
-  const indexFor = (trail) => config.indexes[key(trail)];
+  // A trail's index: its indexes page, else its registered platform llms.txt. Returns the URL to link.
+  const platformIndex = (k) => (config.platformFiles?.[k] && !config.indexes[k]
+    ? `${base}/${path.posix.join(config.platformFiles[k].folder, 'llms.txt')}` : null);
+  const indexFor = (trail) => (config.indexes[key(trail)] ? link(config.indexes[key(trail)]) : platformIndex(key(trail)));
   const startHere = config.startHere.split(' > ');
 
   // Top-level groups (H2): products, except products listed in splitProducts, whose tabs become H2s.
@@ -484,6 +549,7 @@ export function build(root, config, { select } = {}) {
         && Object.keys(entryOf.pages ?? {}).every((p) => eligible.includes(p));
       if (!valid) {
         fullStale.push(`${fullName}: the eligible pages changed since its pages were recorded in ${FULL_PAGES}: select its pages again (node scripts/llms/generate-llms.mjs --full-pages <list>); the file is not rewritten until then`);
+        checkKept(fullName);
         continue;
       }
       pages = eligible.filter((p) => Object.hasOwn(entryOf.pages, p));
@@ -492,6 +558,7 @@ export function build(root, config, { select } = {}) {
     const digests = Object.fromEntries(pages.map((p) => [p, sourceDigest(root, meta(p).file)]));
     if (entryOf && !outputs && pages.some((p) => entryOf.pages[p] !== digests[p])) {
       fullStale.push(`${fullName}: a recorded page or a snippet it imports changed since its pages were recorded in ${FULL_PAGES}: select its pages again (node scripts/llms/generate-llms.mjs --full-pages <list>); the file is not rewritten until then`);
+      checkKept(fullName);
       continue;
     }
     const sections = [];
@@ -514,6 +581,7 @@ export function build(root, config, { select } = {}) {
         : `This file has ${pages.length} of the ${eligible.length} pages in the index. The other pages are not included here: read them from the index.`,
     ].join('\n');
     fullFiles[fullName] = [head, ...sections].join('\n\n---\n\n') + '\n';
+    checkFullTargets(fullName, fullFiles[fullName]);
   }
 
   // The summary names every product; docs.json's description (also the home page's) only names chat and calling.
@@ -534,7 +602,7 @@ export function build(root, config, { select } = {}) {
     const firstOf = (s) => served((s.pages.find(isPage) ?? s.pages[0]).page) ?? s.pages[0].page;
     // What a section is about: a config override, else its first page's description.
     const about = (s) => config.sectionAbout?.[key(s.trail)] ?? meta(firstOf(s)).description;
-    if (topIndex) lines.push(entry(`${top.name} index (all pages, current version)`, link(topIndex), about(top.sections[0])));
+    if (topIndex) lines.push(entry(`${top.name} index (all pages, current version)`, topIndex, about(top.sections[0])));
     const covered = []; // trails below the top level that have a tab-level index
     for (const s of top.sections) {
       if (startsWith(s.trail, startHere) || s.pages.every((p) => p.page === 'index')) continue;
@@ -543,7 +611,7 @@ export function build(root, config, { select } = {}) {
       const label = sectionLabel(s, top) + (s.version ? ` ${s.version}` : '');
       if (own && own !== topIndex) {
         covered.push(s.trail);
-        lines.push(entry(`${label} index`, link(own), about(s)));
+        lines.push(entry(`${label} index`, own, about(s)));
       } else {
         const first = firstOf(s);
         lines.push(entry(label, link(first), meta(first).description));
@@ -593,14 +661,14 @@ export function build(root, config, { select } = {}) {
   for (const top of tops) {
     F.push(`## ${top.name}`, '');
     const topIndex = indexFor(top.trail);
-    if (topIndex) F.push(item(`${top.name} index`, link(topIndex), ''), '');
+    if (topIndex) F.push(item(`${top.name} index`, topIndex, ''), '');
     for (const s of top.sections) {
       const pages = s.pages.filter(isPage).map((p) => ({ ...p, page: served(p.page) })).filter((p, i, a) => !seen.has(p.page) && a.findIndex((q) => q.page === p.page) === i);
       if (!pages.length) continue;
       const label = sectionLabel(s, top) + (s.version ? ` ${s.version}` : '');
       F.push(`### ${label}`, '');
       const own = indexFor(s.trail);
-      if (own && own !== topIndex) F.push(item('Index for this section', link(own), ''), '');
+      if (own && own !== topIndex) F.push(item('Index for this section', own, ''), '');
       // One heading per group. The nav interleaves a group's own pages with its subgroups, and
       // standalone pages with groups, so following it page by page repeated headings (up to four
       // "Other pages", three "Features › Extensions"). Each group's pages are gathered, in nav
@@ -645,7 +713,8 @@ export function build(root, config, { select } = {}) {
       }
     }
   }
-  const indexFiles = findIndexPages(root, ['llms-index.mdx', pagesFile]);
+  // An index page that docs.json redirects is retired: readers land on the destination, so it is left out.
+  const indexFiles = findIndexPages(root, ['llms-index.mdx', pagesFile]).filter((p) => !redirects.has(p));
   F.push('', '## Product indexes', '');
   for (const p of indexFiles) F.push(item(meta(p).title, link(p), meta(p).description));
 
@@ -658,6 +727,10 @@ export function build(root, config, { select } = {}) {
   // A committed llms-full.txt would replace Mintlify's generated full-text corpus with our file.
   for (const f of ['llms-full.txt', 'llms-full.md']) {
     if (fs.existsSync(path.join(root, f))) errors.push(`${f} at the repo root overrides Mintlify's full-text corpus (page bodies and code that agents fetch in one request): delete it; the page index is ${pagesFile} (served as ${pagesName})`);
+  }
+  // Mintlify serves these names from any folder as text/plain, so only a generated one may be committed.
+  for (const f of findNestedLlmsFiles(root)) {
+    if (!registered.has(f)) errors.push(`${f} is not produced by any platformFiles entry in llms.config.json: it would be served unchecked; delete it or register its folder`);
   }
   // The deployed-corpus check (check-full-corpus.mjs) looks for these lines; keep them true to the pages.
   for (const smp of config.fullCorpus?.samples ?? []) {
@@ -696,12 +769,20 @@ export function build(root, config, { select } = {}) {
   for (const p of indexFiles) {
     if (directory && !directoryText.includes(`${base}/${p}.md`)) errors.push(`${p} is not listed in llms-index.mdx`);
   }
+  for (const k of Object.keys(config.platformFiles ?? {})) {
+    const url = platformIndex(k);
+    if (url && directory && !directoryText.includes(url)) errors.push(`${url.slice(base.length + 1)} is the index of "${k}" but is not listed in llms-index.mdx`);
+  }
   const linkRe = new RegExp(`\\]\\((?:${base.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')})?(\\/[^)\\s#?]*)`, 'g');
   for (const p of [...indexFiles, 'llms-index']) {
     const f = pageFile(root, p);
     if (!f) continue;
     for (const m of fs.readFileSync(f, 'utf8').matchAll(linkRe)) {
       const target = m[1].replace(/^\//, '').replace(/^docs\//, '').replace(/\.md$/, '').replace(/\/$/, '');
+      if (/.\/llms(-full)?\.txt$/.test(target)) {
+        if (!registered.has(target)) errors.push(`${path.relative(root, f)} links ${m[1]}, which is not a registered platform file`);
+        continue;
+      }
       if (!target || /\.(txt|json|png|svg|jpe?g|gif)$/.test(target)) continue;
       if (pageFile(root, target) && !redirects.has(target)) continue;
       errors.push(redirects.has(target)
@@ -713,17 +794,32 @@ export function build(root, config, { select } = {}) {
   return { pagesFile, pagesName, platformFiles, fullFiles, fullStale, fullRecord, warnings: [...new Set(warnings)], llms: L.join('\n').replace(/\n{3,}/g, '\n\n') + '\n', full: F.join('\n').replace(/\n{3,}/g, '\n\n') + '\n', errors };
 }
 
-export function findIndexPages(root, skip = ['llms-index.mdx', 'llms-pages.mdx']) {
-  const out = [];
+function walkRepo(root, visit) {
   const walk = (dir) => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       if (e.name.startsWith('.') || e.name === 'node_modules') continue;
       const p = path.join(dir, e.name);
       if (e.isDirectory()) walk(p);
-      else if (/^llms-.+\.mdx?$/.test(e.name) && !(dir === root && skip.includes(e.name))) out.push(path.relative(root, p).replace(/\.mdx?$/, '').split(path.sep).join('/'));
+      else visit(dir, e.name, path.relative(root, p).split(path.sep).join('/'));
     }
   };
   walk(root);
+}
+
+export function findIndexPages(root, skip = ['llms-index.mdx', 'llms-pages.mdx']) {
+  const out = [];
+  walkRepo(root, (dir, name, rel) => {
+    if (/^llms-.+\.mdx?$/.test(name) && !(dir === root && skip.includes(name))) out.push(rel.replace(/\.mdx?$/, ''));
+  });
+  return out.sort();
+}
+
+/** Every llms.txt and llms-full.txt below the repository root (the root files have rules of their own). */
+export function findNestedLlmsFiles(root) {
+  const out = [];
+  walkRepo(root, (dir, name, rel) => {
+    if (dir !== root && (name === 'llms.txt' || name === 'llms-full.txt')) out.push(rel);
+  });
   return out.sort();
 }
 

@@ -2,12 +2,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { parseFrontmatter, collectSections, oneLine, build, fullFileState } from './generate-llms.mjs';
-import { checkCorpus } from './check-full-corpus.mjs';
+import { parseFrontmatter, collectSections, oneLine, build, fullFileState, registeredOutputs } from './generate-llms.mjs';
+import { checkCorpus, checkServedFile } from './check-full-corpus.mjs';
 import { validateFacts, formatFact } from './facts.mjs';
 
 const SCRIPT = fileURLToPath(new URL('./generate-llms.mjs', import.meta.url));
@@ -645,7 +647,7 @@ test('real JavaScript index matches an independent navigation fixture in exact o
   assert.match(rules, /When docs and installed typings disagree, check `node_modules\//);
   const jsRules = config.platformFiles['Chat & Messaging > SDKs > JavaScript'].rules;
   assert.equal(jsRules.filter((r) => /\.d\.ts/.test(r)).length, 1);
-  // The hand-written index points to these rules instead of repeating them; skipped once the page is retired.
+  // The hand-written index points to these rules instead of repeating them. Retired by a redirect, the page stays.
   const oldIndex = path.join(root, 'sdk/javascript/llms-javascript-v4.mdx');
   if (fs.existsSync(oldIndex)) {
     const indexText = fs.readFileSync(oldIndex, 'utf8');
@@ -1037,4 +1039,245 @@ test('fullFileState: current, out of date (a run rewrites it), or a stale record
   assert.equal(r.status, 2, r.output);
   assert.match(r.output, STALE_RECORD);
   assert.doesNotMatch(r.output, /^error:/m);
+});
+
+// ---- registered llms files and the links in a full-text file ----
+
+test('a nested llms.txt or llms-full.txt that no platformFiles entry produces fails the check; the registered ones pass', () => {
+  for (const name of ['other/llms.txt', 'platform/sub/llms-full.txt']) {
+    const f = fullFixture();
+    assert.equal(f.run().status, 0);
+    assert.equal(f.run('--check').status, 0, 'the root llms.txt and both registered files are accepted');
+    fs.mkdirSync(path.dirname(path.join(f.root, name)), { recursive: true });
+    fs.writeFileSync(path.join(f.root, name), 'x');
+    const r = f.run('--check');
+    assert.equal(r.status, 1, name);
+    assert.match(r.output, new RegExp(`^error: ${name.replace(/[.]/g, '\\.')} is not produced by any platformFiles entry`, 'm'), name);
+  }
+  const { config } = fullFixture();
+  assert.deepEqual(registeredOutputs(config), ['platform/llms.txt', 'platform/llms-full.txt']);
+});
+
+test('a link in the full-text file to a missing page or a redirect source fails the run; links in code do not count', () => {
+  for (const [link, message] of [['/kit/nope', /error: platform\/llms-full\.txt links \/kit\/nope, which has no page/],
+    ['/old', /error: platform\/llms-full\.txt links \/old, which redirects to \/kit\/a/]]) {
+    const f = fullFixture();
+    f.page('kit/after.mdx', 'title: After', `After body, see [the page](${link}).\n\n\`\`\`md\n[x](https://x.test/docs/kit/in-fence)\n\`\`\`\n\nInline \`[y](https://x.test/docs/kit/in-code)\`.`);
+    const r = f.run('--check');
+    assert.equal(r.status, 1, 'a broken link exits 1, even though every file is also missing (stale)');
+    assert.match(r.output, message);
+    assert.match(r.output, /^stale: /m);
+    assert.doesNotMatch(r.output, /in-fence|in-code/);
+    assert.equal(f.run().status, 1);
+    assert.equal(f.read(FULL), null, 'nothing is written');
+  }
+});
+
+test('a kept full-text file whose record is stale is still checked: a page removed, or moved behind a redirect', () => {
+  const change = {
+    removed: (docs, f) => { fs.unlinkSync(path.join(f.root, 'kit/after.mdx')); },
+    redirected: (docs) => { docs.redirects.push({ source: '/kit/after', destination: '/kit/a' }); },
+  };
+  for (const [what, edit] of Object.entries(change)) {
+    const f = fullFixture();
+    assert.equal(f.run('--full-pages', f.list('kit/a', 'kit/after')).status, 0);
+    const before = fs.readFileSync(path.join(f.root, FULL));
+    assert.ok(f.sources(before.toString()).includes('kit/after'));
+    const docs = JSON.parse(f.read('docs.json'));
+    const g = docs.navigation.products[1].tabs[0].dropdowns[0].versions[1].groups[0];
+    g.pages = g.pages.filter((p) => p !== 'kit/after');
+    f.page('kit/internal.mdx', 'title: Internal\nurl: /kit/a'); // the index no longer reaches the page either
+    edit(docs, f);
+    fs.writeFileSync(path.join(f.root, 'docs.json'), JSON.stringify(docs));
+    for (const args of [['--check'], []]) {
+      const r = f.run(...args);
+      assert.equal(r.status, 1, `${what} ${args}: ${r.output}`);
+      assert.match(r.output, what === 'removed'
+        ? /^error: platform\/llms-full\.txt links \/kit\/after, which has no page$/m
+        : /^error: platform\/llms-full\.txt links \/kit\/after, which redirects to \/kit\/a$/m, what);
+      assert.match(r.output, STALE_RECORD, `${what}: the stale: line is still printed`);
+      assert.equal(r.output.split('\n').filter((l) => /^error:/.test(l)).length, 1, `${what}: only the kept file's link`);
+      assert.deepEqual(fs.readFileSync(path.join(f.root, FULL)), before, `${what}: the file is not rewritten`);
+    }
+  }
+});
+
+// ---- a platform llms.txt as its trail's index, and a retired index page ----
+
+function platformIndexFixture() {
+  const f = fullFixture();
+  const docs = JSON.parse(f.read('docs.json'));
+  docs.redirects.push({ source: '/kit/llms-react-v2', destination: '/platform/llms.txt' });
+  fs.writeFileSync(path.join(f.root, 'docs.json'), JSON.stringify(docs));
+  f.page('kit/v1/llms-react-v1.mdx', 'title: React v1 index', '- [Old](/kit/v1/a)');
+  f.page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/platform/llms.txt)\n- [React v1](https://x.test/docs/kit/v1/llms-react-v1.md)');
+  const config = {
+    ...f.config, indexes: {},
+    extraIndexes: { 'Chat > Kits > React': [{ page: 'kit/v1/llms-react-v1', version: 'v1', label: 'legacy' }] },
+  };
+  return { ...f, docs, config };
+}
+
+test('a trail with only a platform file is indexed by its llms.txt, with its extraIndexes beside it', () => {
+  const { root, config } = platformIndexFixture();
+  const { llms, full, errors } = build(root, config);
+  assert.deepEqual(errors, []);
+  assert.match(llms, /\n- \[Kits › React v2 index\]\(https:\/\/x\.test\/docs\/platform\/llms\.txt\)[^\n]*\n- \[Kits › React v1 \(legacy\) index\]\(https:\/\/x\.test\/docs\/kit\/v1\/llms-react-v1\.md\)/);
+  assert.match(full, /### Kits › React v2\n\n- \[Index for this section\]\(https:\/\/x\.test\/docs\/platform\/llms\.txt\)\n/);
+  const indexes = full.split('## Product indexes')[1];
+  assert.doesNotMatch(indexes, /llms-react-v2/, 'a retired index page is not listed');
+  assert.match(indexes, /kit\/v1\/llms-react-v1\.md/);
+  assert.doesNotMatch(llms + full, /kit\/llms-react-v2/, 'the retired page is not linked');
+});
+
+test('a trail in both maps keeps its indexes page and raises no error', () => {
+  const { root, config } = platformFixture();
+  assert.ok(config.indexes['Chat > Kits > React'] && config.platformFiles['Chat > Kits > React']);
+  const { llms, errors } = build(root, config);
+  assert.deepEqual(errors, []);
+  assert.match(llms, /- \[Kits › React v2 index\]\(https:\/\/x\.test\/docs\/kit\/llms-react-v2\.md\)/);
+  assert.doesNotMatch(llms, /platform\/llms\.txt/);
+});
+
+test('a platform llms.txt that is its trail\'s index must be listed in llms-index.mdx', () => {
+  const { root, page, config } = platformIndexFixture();
+  page('llms-index.mdx', 'title: Indexes', '- [React v1](https://x.test/docs/kit/v1/llms-react-v1.md)');
+  const { errors } = build(root, config);
+  assert.deepEqual(errors, ['platform/llms.txt is the index of "Chat > Kits > React" but is not listed in llms-index.mdx']);
+});
+
+test('a retired index page raises no "not wired" or "not listed" error; wiring or linking it still fails', () => {
+  const { root, page, config } = platformIndexFixture();
+  assert.deepEqual(build(root, config).errors, []);
+  const wired = build(root, { ...config, indexes: { 'Chat > Kits > React': 'kit/llms-react-v2' } }).errors;
+  assert.ok(wired.includes('llms.txt links /kit/llms-react-v2, which redirects to /platform/llms.txt'), wired.join('\n'));
+  assert.ok(!wired.some((e) => /not wired|not listed/.test(e)), wired.join('\n'));
+  page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/platform/llms.txt)\n- [React v1](https://x.test/docs/kit/v1/llms-react-v1.md)\n- [Old](https://x.test/docs/kit/llms-react-v2.md)');
+  assert.deepEqual(build(root, config).errors, ['llms-index.mdx links /kit/llms-react-v2.md, which redirects to /platform/llms.txt: link the destination']);
+});
+
+test('an index page or llms-index.mdx may link a nested llms file only when it is registered', () => {
+  const { root, page, config } = platformFixture();
+  page('llms-index.mdx', 'title: Indexes', '- [React](https://x.test/docs/kit/llms-react-v2.md)\n- [Platform](https://x.test/docs/platform/llms.txt)\n- [Other](https://x.test/docs/other/llms.txt)');
+  page('kit/llms-react-v2.mdx', 'title: React v2 index\ndescription: idx', '- [A](/kit/a)\n- [Full](/platform/llms-full.txt)\n- [Other full](/other/llms-full.txt)');
+  assert.deepEqual(build(root, config).errors.sort(), [
+    'kit/llms-react-v2.mdx links /other/llms-full.txt, which is not a registered platform file',
+    'llms-index.mdx links /other/llms.txt, which is not a registered platform file',
+  ]);
+});
+
+// ---- the deployed platform files (check-full-corpus.mjs) ----
+
+const CHECK = fileURLToPath(new URL('./check-full-corpus.mjs', import.meta.url));
+
+test('checkServedFile requires 200, text/plain and the repository bytes', () => {
+  const body = Buffer.from('index\nline\n');
+  const ok = { status: 200, contentType: 'text/plain; charset=utf-8', body };
+  assert.deepEqual(checkServedFile('p/llms.txt', ok, body), []);
+  assert.deepEqual(checkServedFile('p/llms.txt', { ...ok, contentType: 'text/html; charset=utf-8' }, body), ['p/llms.txt is served as text/html; charset=utf-8, not text/plain']);
+  assert.deepEqual(checkServedFile('p/llms.txt', { ...ok, contentType: null }, body), ['p/llms.txt is served as no content type, not text/plain']);
+  assert.deepEqual(checkServedFile('p/llms.txt', { ...ok, body: Buffer.from('index\nlinE\n') }, body), ['p/llms.txt differs from the repository file: 11 bytes served, 11 in the repository, first difference at byte 9']);
+  assert.deepEqual(checkServedFile('p/llms.txt', { ...ok, body: Buffer.from('index\n') }, body), ['p/llms.txt differs from the repository file: 6 bytes served, 11 in the repository, first difference at byte 6']);
+  assert.deepEqual(checkServedFile('p/llms.txt', { status: 404, contentType: 'text/html', body: Buffer.from('nope') }, body), ['p/llms.txt returned 404']);
+  assert.match(checkServedFile('p/llms.txt', ok, null)[0], /registered but not in the repository/);
+});
+
+test('check-full-corpus.mjs compares every registered platform file served by a site with the repository', async () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'served-')));
+  const cfg = path.join(dir, 'cfg.json');
+  fs.writeFileSync(cfg, JSON.stringify({
+    baseUrl: 'https://x.test', fullCorpus: { minBytes: 20, samples: [{ page: 'a', text: 'body line A' }] },
+    platformFiles: { 'Chat > Kits > React': { folder: 'platform/' } },
+  }));
+  fs.mkdirSync(path.join(dir, 'platform'));
+  const files = { '/platform/llms.txt': 'index\n', '/platform/llms-full.txt': 'full text\n' };
+  for (const [p, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, p), text);
+  let routes;
+  const server = http.createServer((req, res) => {
+    const r = routes[req.url];
+    if (!r) { res.writeHead(404, { 'content-type': 'text/html' }); res.end('missing'); return; }
+    res.writeHead(r.status ?? 200, { 'content-type': r.type ?? 'text/plain; charset=utf-8' });
+    res.end(r.body);
+  });
+  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const run = async () => {
+    try {
+      await promisify(execFile)('node', [CHECK, '--root', dir, '--config', cfg, '--base', base, '--timeout', '0']);
+      return { status: 0, output: '' };
+    } catch (e) {
+      return { status: e.code, output: `${e.stdout}${e.stderr}` };
+    }
+  };
+  const served = () => ({
+    '/llms-full.txt': { body: 'y'.repeat(30) + '\nbody line A\n' },
+    ...Object.fromEntries(Object.entries(files).map(([p, body]) => [p, { body }])),
+  });
+  try {
+    routes = served();
+    assert.deepEqual(await run(), { status: 0, output: '' });
+    routes = served();
+    routes['/platform/llms.txt'].type = 'text/html; charset=utf-8';
+    let r = await run();
+    assert.equal(r.status, 1);
+    assert.match(r.output, /error: platform\/llms\.txt is served as text\/html; charset=utf-8, not text\/plain/);
+    routes = served();
+    routes['/platform/llms-full.txt'].body = 'full texT\n';
+    r = await run();
+    assert.equal(r.status, 1);
+    assert.match(r.output, /error: platform\/llms-full\.txt differs from the repository file: 10 bytes served, 10 in the repository, first difference at byte 8/);
+    routes = served();
+    delete routes['/platform/llms-full.txt'];
+    r = await run();
+    assert.equal(r.status, 1);
+    assert.match(r.output, /error: platform\/llms-full\.txt returned 404/);
+    assert.doesNotMatch(r.output, /error: platform\/llms\.txt/, 'only the failing file is named');
+  } finally {
+    server.close();
+  }
+});
+
+// ---- the workflows that check and regenerate the generated files ----
+
+const workflow = (name) => fs.readFileSync(new URL(`../../.github/workflows/${name}`, import.meta.url), 'utf8');
+/** The `paths:` list under an event (`pull_request`, `push`) of a workflow. */
+function eventPaths(text, event) {
+  const lines = text.split('\n');
+  const at = lines.findIndex((l) => l === `  ${event}:`);
+  assert.ok(at >= 0, `no ${event} event`);
+  const start = lines.findIndex((l, i) => i > at && l === '    paths:');
+  const out = [];
+  for (let i = start + 1; i < lines.length && /^      - /.test(lines[i]); i++) out.push(lines[i].replace(/^      - /, '').replace(/^'(.*)'$/, '$1'));
+  return out;
+}
+// GitHub's path filter globs: ** matches across folders (and **/ matches none), * and ? within one.
+const globRe = (pattern) => new RegExp(`^${pattern.split(/(\*\*\/|\*\*|\*|\?)/).map((part) => ({ '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' })[part]
+  ?? part.replace(/[.+^${}()|[\]\\]/g, '\\$&')).join('')}$`);
+const realConfig = () => JSON.parse(fs.readFileSync(new URL('./llms.config.json', import.meta.url), 'utf8'));
+
+test('the check and corpus workflows run when a registered platform file changes', () => {
+  assert.ok(globRe('**/llms.txt').test('sdk/javascript/llms.txt') && globRe('**/llms.txt').test('llms.txt'));
+  assert.ok(!globRe('*.json').test('scripts/llms/llms.config.json') && !globRe('**/llms.txt').test('sdk/llms-full.txt'));
+  const outputs = registeredOutputs(realConfig());
+  assert.deepEqual(outputs, ['sdk/javascript/llms.txt', 'sdk/javascript/llms-full.txt']);
+  for (const name of ['llms-check.yml', 'llms-full-corpus.yml']) {
+    const paths = eventPaths(workflow(name), 'pull_request');
+    for (const pattern of ['**/llms.txt', '**/llms-full.txt']) assert.ok(paths.includes(pattern), `${name}: ${pattern}`);
+    for (const output of outputs) assert.ok(paths.some((p) => globRe(p).test(output)), `${name} does not run when ${output} changes`);
+  }
+});
+
+test('the regenerate workflow regenerates and commits every registered platform file; exit 2 only warns', () => {
+  const text = workflow('llms-regenerate.yml');
+  const outputs = registeredOutputs(realConfig());
+  for (const output of outputs) assert.ok(eventPaths(text, 'push').some((p) => globRe(p).test(output)), `push.paths misses ${output}`);
+  const lines = text.split('\n');
+  const at = lines.findIndex((l) => /^\s+add-paths: \|$/.test(l));
+  const indent = lines[at].search(/\S/);
+  const addPaths = [];
+  for (let i = at + 1; i < lines.length && lines[i].search(/\S/) > indent; i++) addPaths.push(lines[i].trim());
+  assert.deepEqual(addPaths, ['llms.txt', 'llms-pages.mdx', ...outputs]);
+  for (const output of outputs) assert.ok(addPaths.includes(output), `add-paths misses ${output}`);
+  const step = text.split('- name: Regenerate the generated llms files')[1].split('- name:')[0];
+  assert.match(step, /node scripts\/llms\/generate-llms\.mjs\n\s+code=\$\?\n\s+if \[ "\$code" = 2 \]; then\n\s+echo "::warning::[^\n]+"\n\s+exit 0\n\s+fi\n\s+exit "\$code"/);
 });
