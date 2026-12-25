@@ -1,0 +1,150 @@
+---
+title: "Thread subscription"
+description: "Follow and unfollow message threads, read whether a user follows one, and list the threads a user takes part in."
+---
+
+A user who follows a thread is notified of its replies. The server makes a user follow a thread when they start it, reply in it or are mentioned in it. They can also follow or unfollow any thread themselves.
+
+## Follow and unfollow
+
+```swift
+try await CometChat.subscribeToThread(parentMessageId: message.id)
+try await CometChat.unsubscribeFromThread(parentMessageId: message.id)
+```
+
+Both succeed if there is nothing to change. A message without replies can be followed too.
+
+Unfollowing isn't permanent. If the user replies again or is mentioned, they follow the thread again.
+
+## Read the state
+
+The parent message says whether the logged-in user follows its thread:
+
+```swift
+let parent = try await CometChat.getMessageDetails(messageId: 148)
+print(parent.threadSubscribed ? "Following" : "Not following")
+```
+
+- The value is correct on messages you **fetched**. A message from the live stream doesn't carry it and reads `false`, which means "not known". Fetch the message when you need to be sure.
+- A user follows their own messages from the start.
+- There is no event for a change made on another device. The next fetch shows it.
+
+Change the copy you hold after a successful call. This is local and sends nothing:
+
+```swift
+var parent = try await CometChat.getMessageDetails(messageId: 148)
+try await CometChat.subscribeToThread(parentMessageId: parent.id)
+parent.threadSubscribed = true
+replace(parent)
+```
+
+## List a user's threads
+
+```swift
+let request = ThreadsRequest.ThreadsRequestBuilder()
+    .set(limit: 30)
+    .build()
+
+while await request.hasMore() {
+    for thread in try await request.fetchNext() {
+        print(thread.parentMessageId, thread.replyCount)
+    }
+}
+```
+
+| Setter | What it does |
+| --- | --- |
+| `set(limit:)` | Threads for each page |
+| `set(uid:)`, `set(guid:)` | Only threads in one conversation. Use one of the two |
+| `set(participatedByMe:)` | `true` by default: only threads the user follows. `false` lists all threads of the conversation |
+
+The list only goes forward. To refresh it, build a new request.
+
+| Property | Type | Description |
+| --- | --- | --- |
+| `parentMessageId` | `Int` | The id of the message that starts the thread. |
+| `replyCount` | `Int` | Replies in the thread. |
+| `updatedAt` | `Int` | When the thread last changed; `0` = unknown. |
+| `conversationId` | `String` | The conversation the thread is in. |
+| `receiverType` | `String` | `"user"` or `"group"`. |
+| `receiverUid` | `String` | The UID or GUID the thread's conversation is with. |
+| `isSubscribed` | `Bool` | `true` when the logged-in user follows the thread. |
+| `unreadReplyCount` | `Int?` | Reserved. `nil` means that the number isn't known. |
+| `rawData` | `[String : JSONValue]` | The thread object as the server sent it. |
+| `parentMessage` | `(any BaseMessage)?` | The message that starts the thread, as a value copy. |
+| `lastReply` | `(any BaseMessage)?` | The newest reply, as a value copy. |
+
+Sort your rows by `lastReply?.sentAt`, and by `parentMessage?.sentAt` for a thread without replies. `updatedAt` is there for paging and isn't exact enough to sort by.
+
+## Keep the list live
+
+There is no thread event. A reply arrives as a message with `parentMessageId` set. Update the row it belongs to:
+
+```swift
+for await event in CometChat.messageEvents() {
+    if case .messageReceived(let reply) = event, reply.parentMessageId != 0 { replace(reply) }
+    if case .textMessageReceived(let reply) = event, reply.parentMessageId != 0 { replace(reply) }
+    if case .messageSent(let reply, _) = event, reply.parentMessageId != 0 { replace(reply) }
+}
+```
+
+## Notifications for threads
+
+Users choose which replies they are notified about. To follow this list, set the replies preference to subscribed threads:
+
+```swift
+var groups = CometChatNotifications.GroupPreferences()
+groups.set(repliesPreference: .SUBSCRIBE_TO_SUBSCRIBED_THREADS)
+var preferences = CometChatNotifications.NotificationPreferences()
+preferences.set(groupPreferences: groups)
+_ = try await CometChatNotifications.updatePreferences(preferences)
+```
+
+See [Notification preferences](/sdk/ios/v5/notifications#notification-preferences).
+
+## Errors
+
+| Code | Meaning |
+| --- | --- |
+| `ERR_MESSAGE_NO_ACCESS` | The user can't see this conversation any more. Remove the row |
+| `ERR_MESSAGE_ID_NOT_FOUND` | The parent message doesn't exist |
+| `.invalidThreadScope` | Both a UID and a GUID were set on a `ThreadsRequest` |
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Methods | `CometChat.subscribeToThread(parentMessageId:)`: `static func subscribeToThread(parentMessageId: Int) async throws` |
+|  | `CometChat.unsubscribeFromThread(parentMessageId:)`: `static func unsubscribeFromThread(parentMessageId: Int) async throws` |
+|  | `ThreadsRequest.fetchNext()`: `func fetchNext() async throws -> [MessageThread]` |
+|  | `ThreadsRequest.hasMore()`: `func hasMore() async -> Bool` |
+|  | `ThreadsRequest.ThreadsRequestBuilder.set(participatedByMe:)`: `func set(participatedByMe: Bool) -> Self` |
+|  | `ThreadsRequest.ThreadsRequestBuilder.build()`: `func build() -> ThreadsRequest` |
+| Returns | `CometChat.subscribeToThread(parentMessageId:)`: nothing. Subscribes the logged-in user to the thread under `parentMessageId`.<br/><br/>`CometChat.unsubscribeFromThread(parentMessageId:)`: nothing. Ends the thread subscription.<br/><br/>`ThreadsRequest.fetchNext()`: `[MessageThread]`. The next page of threads; `[]` once there are no more.<br/><br/>`ThreadsRequest.hasMore()`: `Bool`.<br/><br/>`ThreadsRequest.ThreadsRequestBuilder.set(participatedByMe:)`: `Self`. Only threads the logged-in user took part in (default `true`).<br/><br/>`ThreadsRequest.ThreadsRequestBuilder.build()`: `ThreadsRequest`. The request. |
+| Prerequisites | A logged-in user who can see the parent message. |
+| Errors | A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](/sdk/ios/v5/error-codes). |
+| Related | [Threaded messages](/sdk/ios/v5/threaded-messages) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Threaded messages" icon="reply" href="/sdk/ios/v5/threaded-messages">
+    Send and load replies
+  </Card>
+  <Card title="Notifications" icon="bell" href="/sdk/ios/v5/notifications">
+    Preferences for replies
+  </Card>
+  <Card title="Mentions" icon="at" href="/sdk/ios/v5/mentions">
+    A mention makes a user follow a thread
+  </Card>
+  <Card title="All real-time events" icon="tower-broadcast" href="/sdk/ios/v5/all-real-time-events">
+    Every message event
+  </Card>
+</CardGroup>
