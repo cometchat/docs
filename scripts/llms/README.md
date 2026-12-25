@@ -184,7 +184,8 @@ is stale and the file is kept, on the committed file; that file's bytes are not 
 `check-full-corpus.mjs` checks Mintlify's root `/llms-full.txt` corpus, then every registered platform file on the
 deployed site: status 200, a `content-type` starting `text/plain`, and bytes equal to the repository file. Each
 failure is an `error:` naming the file and what differs (status, content type, or sizes and the first differing
-byte); exit 1. A file that does not match yet is fetched again every 20 s until `--timeout` (seconds, default 900).
+byte); exit 1. With `--wait-for` (a preview), different bytes are only a `::warning::`, because Mintlify can keep the
+files of the branch's first push. A file that does not match yet is fetched again every 20 s until `--timeout` (seconds, default 900).
 
 ```bash
 node scripts/llms/check-full-corpus.mjs --base <preview> --wait-for llms.txt --timeout 300   # pull request preview

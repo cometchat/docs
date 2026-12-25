@@ -1312,10 +1312,10 @@ test('check-full-corpus.mjs compares every registered platform file served by a 
   });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const run = async () => {
+  const run = async (...args) => {
     try {
-      await promisify(execFile)('node', [CHECK, '--root', dir, '--config', cfg, '--base', base, '--timeout', '0']);
-      return { status: 0, output: '' };
+      const { stdout } = await promisify(execFile)('node', [CHECK, '--root', dir, '--config', cfg, '--base', base, '--timeout', '0', ...args]);
+      return { status: 0, output: stdout };
     } catch (e) {
       return { status: e.code, output: `${e.stdout}${e.stderr}` };
     }
@@ -1326,10 +1326,12 @@ test('check-full-corpus.mjs compares every registered platform file served by a 
   });
   try {
     routes = served();
-    assert.deepEqual(await run(), { status: 0, output: '' });
+    let r = await run();
+    assert.equal(r.status, 0);
+    assert.doesNotMatch(r.output, /warning|error/);
     routes = served();
     routes['/platform/llms.txt'].type = 'text/html; charset=utf-8';
-    let r = await run();
+    r = await run();
     assert.equal(r.status, 1);
     assert.match(r.output, /error: platform\/llms\.txt is served as text\/html; charset=utf-8, not text\/plain/);
     routes = served();
@@ -1337,6 +1339,16 @@ test('check-full-corpus.mjs compares every registered platform file served by a 
     r = await run();
     assert.equal(r.status, 1);
     assert.match(r.output, /error: platform\/llms-full\.txt differs from the repository file: 10 bytes served, 10 in the repository, first difference at byte 8/);
+    // A preview can keep the files of the branch's first push: there, other bytes only warn.
+    fs.writeFileSync(path.join(dir, 'llms.txt'), 'root index\n');
+    routes['/llms.txt'] = { body: 'root index\n' };
+    r = await run('--wait-for', 'llms.txt');
+    assert.equal(r.status, 0, r.output);
+    assert.match(r.output, /^::warning::platform\/llms-full\.txt differs from the repository file/m);
+    routes['/platform/llms-full.txt'].type = 'text/html';
+    r = await run('--wait-for', 'llms.txt');
+    assert.equal(r.status, 1);
+    assert.match(r.output, /error: platform\/llms-full\.txt is served as text\/html/);
     routes = served();
     delete routes['/platform/llms-full.txt'];
     r = await run();
