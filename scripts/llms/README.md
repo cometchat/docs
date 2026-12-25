@@ -1,7 +1,8 @@
 # Snippet extractor
 
-`extract-snippets.mjs` is the only code-fence parser in `scripts/`. The snippet check and the `llms-full.txt`
-generator both import it, so they see the same code. Neither may parse fences on its own.
+`extract-snippets.mjs` is the only code-fence parser in `scripts/`. The `llms-full.txt` generator imports it. A snippet
+check, which compiles the code blocks, is planned and isn't in this repository yet: it has to import it too, so that
+both see the same code. Neither may parse fences on its own.
 
 It is one dependency-free ES module for Node 20. It does no I/O when imported. It uses line rules only, not an
 MDX parser.
@@ -32,7 +33,7 @@ const toCheck = selectCheckBlocks(blocks);
 
 `folded[]` entries are `{ pagePath, line, endLine, language }`. `errors[]` entries are `{ pagePath, line, message }`.
 
-`selectCheckBlocks(blocks)` returns the blocks the snippet check compiles: languages in `CHECK_LANGUAGES`, which
+`selectCheckBlocks(blocks)` returns the blocks for the planned snippet check to compile: languages in `CHECK_LANGUAGES`, which
 are `js`, `javascript`, `jsx`, `ts`, `typescript` and `tsx`. Fragments are included. Every other language
 (`bash`, `json` …) stays in `blocks` for the generator and never reaches the check.
 
@@ -73,8 +74,8 @@ console.log(currentUser);
 - The block is returned with `fragment: true` and `fixture: 'loggedIn'`. The marker line stays in `code`.
 - Without a marker, `fragment` is `false` and `fixture` is `null`.
 - Any other spelling (`// Fixture: x`, `// fixture: 1x`), or a marker below the first line, is an error.
-- The extractor only reads the marker. The snippet check defines each fixture (here, a logged-in user in
-  `currentUser`), resolves the name and rejects an unknown one. A marker never hides a diagnostic.
+- The extractor only reads the marker. The planned snippet check defines each fixture (here, a logged-in user
+  in `currentUser`), resolves the name and rejects an unknown one. A marker never hides a diagnostic.
 - Other languages ignore the marker.
 
 ## Tests and counts
@@ -175,6 +176,8 @@ is stale and the file is kept, on the committed file; that file's bytes are not 
   `llms-index.mdx`, and a `platformFiles` trail with no line of its own in the root index is an error.
 - An entry with a `version` holds that version's pages instead of the current one's, for a beta that isn't the default
   yet. Its files are linked on that version's `extraIndexes` line.
+- `omitFromDescriptions` lists phrases that most of a platform's page descriptions repeat. Its `llms.txt` leaves them
+  out, to stay under the 20,000-byte limit; the pages and every other file keep them.
 - An `llms-*.mdx` index page that `docs.json` redirects is retired: it is not required in `indexes` or
   `llms-index.mdx` and not listed under "Product indexes", and its links are not checked. Wiring it in `indexes` or
   `extraIndexes`, or linking it from `llms-index.mdx`, is an error: link the destination.
@@ -184,7 +187,8 @@ is stale and the file is kept, on the committed file; that file's bytes are not 
 `check-full-corpus.mjs` checks Mintlify's root `/llms-full.txt` corpus, then every registered platform file on the
 deployed site: status 200, a `content-type` starting `text/plain`, and bytes equal to the repository file. Each
 failure is an `error:` naming the file and what differs (status, content type, or sizes and the first differing
-byte); exit 1. A file that does not match yet is fetched again every 20 s until `--timeout` (seconds, default 900).
+byte); exit 1. With `--wait-for` (a preview), different bytes are only a `::warning::`, because Mintlify can keep the
+files of the branch's first push. A file that does not match yet is fetched again every 20 s until `--timeout` (seconds, default 900).
 
 ```bash
 node scripts/llms/check-full-corpus.mjs --base <preview> --wait-for llms.txt --timeout 300   # pull request preview

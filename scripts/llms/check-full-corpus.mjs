@@ -11,8 +11,8 @@
 //       is this commit's, then checks <base>/llms-full.txt
 //       Seen on 25 Dec 2026 (b9f4762e, b1f2370a): a branch's preview kept the platform files of its first push,
 //       although its pages and its root llms.txt were updated. It wasn't a cache: last-modified was the first push.
-//       The check then fails although the repository files are right.
-//       A platform file that does not match yet is fetched again every 20 s until --timeout, then fails.
+//       So with --wait-for, other bytes than the repository's only warn. A wrong status or content type still fails.
+//       A platform file that does not match yet is fetched again every 20 s until --timeout.
 //   node scripts/llms/check-full-corpus.mjs --file <corpus.txt>   check a local copy (tests); no platform files
 //   --root <dir>                                                   read the platform files from another checkout
 //
@@ -53,6 +53,9 @@ export function checkServedFile(name, served, expected) {
   }
   return problems;
 }
+
+/** Whether a problem from checkServedFile is only that the served bytes are not the repository's. */
+export const isByteDifference = (problem) => / differs from the repository file: /.test(problem);
 
 async function get(url) {
   const res = await fetch(url, { redirect: 'follow', headers: { 'cache-control': 'no-cache' } });
@@ -121,7 +124,12 @@ async function main() {
       console.log(`${name}: ${found.length ? 'does not match' : `200 text/plain, ${expected.length} bytes, equal to the repository file`}`);
     }
   }
-  const problems = [...checkCorpus(text, config.fullCorpus), ...platform];
+  // A preview can keep the platform files of its branch's first push (see the top), so there a byte difference only
+  // warns. Production has to serve the repository's files.
+  const preview = arg('--wait-for') !== undefined;
+  const warnings = platform.filter((p) => preview && isByteDifference(p));
+  const problems = [...checkCorpus(text, config.fullCorpus), ...platform.filter((p) => !warnings.includes(p))];
+  for (const w of warnings) console.log(`::warning::${w} (a preview can keep the files of the branch's first push; the run on production fails on this)`);
   for (const p of problems) console.error(`error: ${p}`);
   console.log(`llms-full.txt: ${Buffer.byteLength(text, 'utf8')} bytes, ${(config.fullCorpus?.samples ?? []).length} sample pages checked; ${registeredOutputs(config).length && !arg('--file') ? `${registeredOutputs(config).length} platform file(s) checked; ` : ''}${problems.length} problem(s)`);
   process.exit(problems.length ? 1 : 0);

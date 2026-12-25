@@ -5,10 +5,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { parseFrontmatter, collectSections, collectPlatformPages, oneLine, build, fullFileState, registeredOutputs } from './generate-llms.mjs';
+import { parseFrontmatter, collectSections, collectPlatformPages, oneLine, withoutPhrases, build, fullFileState, registeredOutputs } from './generate-llms.mjs';
 import { checkCorpus, checkServedFile } from './check-full-corpus.mjs';
 import { validateFacts, formatFact } from './facts.mjs';
 
@@ -426,7 +426,7 @@ test('JavaScript contract facts preserve names, rejection branches and typing di
     method: 'getLoggedinUser()', resolves: ['User', null], missingUser: { resolves: null },
     asynchronousStorageReadFailure: { resolves: null },
     synchronousStorageAccessException: { rejects: 'CometChatException' },
-    inFlightOfflineStartChain: { forwardsRejection: true }, internalMethod: 'getLoggedInUser',
+    inFlightOfflineStartChain: { forwardsRejection: true },
   });
   assert.deepEqual(value('receipts.receiver'), { model: 'MessageReceipt', getter: 'getReceiver()', absentGetter: 'getReceiverId()' });
   assert.deepEqual(value('groups.memberScopes'), { accepted: ['admin', 'moderator', 'participant', 'member'], treatedAs: { member: 'participant' } });
@@ -657,7 +657,15 @@ test('real JavaScript index matches an independent navigation fixture in exact o
     for (const p of expected) assert.ok(indexText.includes(`(/${p})`), `the hand-written index misses ${p}`);
   }
   assert.doesNotMatch(text, /```/);
-  assert.equal(fs.readFileSync(path.join(root, 'sdk/javascript/v5/llms.txt'), 'utf8'), text);
+  assertCurrentOrStale(root, 'sdk/javascript/v5/llms.txt', text);
+});
+
+test('omitFromDescriptions cuts a phrase only where a clause ends', () => {
+  const phrases = ['with the X SDK'];
+  assert.equal(withoutPhrases('Edit messages with the X SDK.', phrases), 'Edit messages.');
+  assert.equal(withoutPhrases('Send with the X SDK, and wait.', phrases), 'Send, and wait.');
+  assert.equal(withoutPhrases('Learn with the X SDK docs.', phrases), 'Learn with the X SDK docs.');
+  assert.equal(withoutPhrases('Edit messages with the X SDK.'), 'Edit messages with the X SDK.');
 });
 
 // ---- registered platform full-text file ----
@@ -874,6 +882,17 @@ test('a conversion error in an included page fails the run with its file and lin
   assert.equal(f.read(FULL), null);
 });
 
+// ---- the committed generated files ----
+
+/** A committed generated file equals what a run writes, or --check warns that it is out of date (exit 2). A page
+ * edit moves the pages past the committed files, and that must never fail a pull request. */
+function assertCurrentOrStale(root, name, text) {
+  if (fs.readFileSync(path.join(root, name), 'utf8') === text) return;
+  const r = spawnSync('node', [SCRIPT, '--check'], { encoding: 'utf8' });
+  assert.equal(r.status, 2, r.stderr);
+  assert.ok(r.stderr.split('\n').some((l) => l.startsWith(`stale: ${name}`)), r.stderr);
+}
+
 // ---- the real JavaScript full-text file ----
 
 /** What the generator writes for the real file now. A committed file the pages have moved past only warns: that
@@ -950,7 +969,7 @@ test('real JavaScript full-text file: the recorded pages in navigation order, ma
   }
   // A list of the pages that are not included appears nowhere: the only page list is the record of included pages.
   assert.deepEqual(Object.keys(config).filter((k) => /exclu|skip|omit|left/i.test(k)), []);
-  for (const spec of Object.values(config.platformFiles)) assert.deepEqual(Object.keys(spec).sort(), ['facts', 'folder', 'rules', 'summary', 'title', 'version']);
+  for (const spec of Object.values(config.platformFiles)) assert.deepEqual(Object.keys(spec).sort(), ['facts', 'folder', 'omitFromDescriptions', 'rules', 'summary', 'title', 'version']);
 });
 
 test('real JavaScript full-text file: known lines sit in their own page sections', (t) => {
@@ -983,7 +1002,8 @@ test('real JavaScript full-text file: a run from a git export with the file dele
   const tree = path.join(dir, 'tree');
   fs.mkdirSync(tree);
   execFileSync('tar', ['-xf', tar, '-C', tree]);
-  const committed = fs.readFileSync(path.join(tree, name));
+  // What a run writes for these pages: the committed file, unless the pages have moved past it.
+  const expected = build(tree, JSON.parse(fs.readFileSync(path.join(tree, 'scripts/llms/llms.config.json'), 'utf8'))).fullFiles[name];
   fs.unlinkSync(path.join(tree, name));
   const script = path.join(tree, 'scripts/llms/generate-llms.mjs');
   let stderr = '';
@@ -997,7 +1017,7 @@ test('real JavaScript full-text file: a run from a git export with the file dele
     fs.rmSync(dir, { recursive: true, force: true });
     return t.skip('the committed record is stale: the run warns and leaves the file to a new selection');
   }
-  assert.deepEqual(fs.readFileSync(path.join(tree, name)), committed);
+  assert.equal(fs.readFileSync(path.join(tree, name), 'utf8'), expected);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1249,12 +1269,12 @@ test('real llms.txt: the JavaScript v5 line links both platform files once, buil
   // Other platforms can be registered too: this is about JavaScript's two files.
   const urls = registeredOutputs(config).filter((f) => f.startsWith('sdk/javascript/')).map((f) => `${config.baseUrl}/${f}`);
   assert.deepEqual(urls, ['https://www.cometchat.com/docs/sdk/javascript/v5/llms.txt', 'https://www.cometchat.com/docs/sdk/javascript/v5/llms-full.txt']);
-  const committed = fs.readFileSync(path.join(root, 'llms.txt'), 'utf8');
-  assert.equal(build(root, config).llms, committed);
-  const line = rootLine(committed, 'SDKs › JavaScript v5 (beta) index');
+  const { llms } = build(root, config);
+  assertCurrentOrStale(root, 'llms.txt', llms);
+  const line = rootLine(llms, 'SDKs › JavaScript v5 (beta) index');
   for (const u of urls) assert.equal(line.split(`(${u})`).length, 2, u);
   assert.ok(line.indexOf(urls[0]) < line.indexOf(urls[1]));
-  const others = committed.split('\n').filter((l) => l !== line);
+  const others = llms.split('\n').filter((l) => l !== line);
   assert.ok(!others.some((l) => urls.some((u) => l.includes(u))));
 });
 
@@ -1300,10 +1320,10 @@ test('check-full-corpus.mjs compares every registered platform file served by a 
   });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const run = async () => {
+  const run = async (...args) => {
     try {
-      await promisify(execFile)('node', [CHECK, '--root', dir, '--config', cfg, '--base', base, '--timeout', '0']);
-      return { status: 0, output: '' };
+      const { stdout } = await promisify(execFile)('node', [CHECK, '--root', dir, '--config', cfg, '--base', base, '--timeout', '0', ...args]);
+      return { status: 0, output: stdout };
     } catch (e) {
       return { status: e.code, output: `${e.stdout}${e.stderr}` };
     }
@@ -1314,10 +1334,12 @@ test('check-full-corpus.mjs compares every registered platform file served by a 
   });
   try {
     routes = served();
-    assert.deepEqual(await run(), { status: 0, output: '' });
+    let r = await run();
+    assert.equal(r.status, 0);
+    assert.doesNotMatch(r.output, /warning|error/);
     routes = served();
     routes['/platform/llms.txt'].type = 'text/html; charset=utf-8';
-    let r = await run();
+    r = await run();
     assert.equal(r.status, 1);
     assert.match(r.output, /error: platform\/llms\.txt is served as text\/html; charset=utf-8, not text\/plain/);
     routes = served();
@@ -1325,6 +1347,16 @@ test('check-full-corpus.mjs compares every registered platform file served by a 
     r = await run();
     assert.equal(r.status, 1);
     assert.match(r.output, /error: platform\/llms-full\.txt differs from the repository file: 10 bytes served, 10 in the repository, first difference at byte 8/);
+    // A preview can keep the files of the branch's first push: there, other bytes only warn.
+    fs.writeFileSync(path.join(dir, 'llms.txt'), 'root index\n');
+    routes['/llms.txt'] = { body: 'root index\n' };
+    r = await run('--wait-for', 'llms.txt');
+    assert.equal(r.status, 0, r.output);
+    assert.match(r.output, /^::warning::platform\/llms-full\.txt differs from the repository file/m);
+    routes['/platform/llms-full.txt'].type = 'text/html';
+    r = await run('--wait-for', 'llms.txt');
+    assert.equal(r.status, 1);
+    assert.match(r.output, /error: platform\/llms-full\.txt is served as text\/html/);
     routes = served();
     delete routes['/platform/llms-full.txt'];
     r = await run();
@@ -1378,6 +1410,8 @@ test('the regenerate workflow regenerates and commits every registered platform 
   // Patterns, so a newly registered platform needs no change here.
   assert.deepEqual(addPaths, ['llms.txt', 'llms-pages.mdx', '**/llms.txt', '**/llms-full.txt']);
   for (const output of outputs) assert.ok(addPaths.some((p) => globRe(p).test(output)), `add-paths misses ${output}`);
+  // The tests read the committed files, so they run on the regenerated ones.
+  assert.ok(text.indexOf('- name: Regenerate the generated llms files') < text.indexOf('- name: Generator tests'));
   const step = text.split('- name: Regenerate the generated llms files')[1].split('- name:')[0];
   assert.match(step, /node scripts\/llms\/generate-llms\.mjs\n\s+code=\$\?\n\s+if \[ "\$code" = 2 \]; then\n\s+echo "::warning::[^\n]+"\n\s+exit 0\n\s+fi\n\s+exit "\$code"/);
 });
