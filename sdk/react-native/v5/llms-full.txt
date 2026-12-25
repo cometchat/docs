@@ -37,6 +37,8 @@ For Claude, Cursor, VS Code, Windsurf and other agents, see [Connect from your a
 npm install @cometchat/chat-sdk-react-native@next @react-native-async-storage/async-storage react-native-get-random-values
 ```
 
+On React Native below 0.81, install `react-native-get-random-values@1.11.0` instead: 2.x needs React Native 0.81.
+
 ```javascript
 import "react-native-get-random-values"; // first, in your app's entry file
 import { CometChat } from "@cometchat/chat-sdk-react-native";
@@ -738,13 +740,15 @@ Before calling `login()`, check whether the device already has a session, and wh
 **TypeScript**
 
 ```typescript
+import { CometChat } from "@cometchat/chat-sdk-react-native";
+
 let ending = 0; // how many logouts are under way
 
 /**
  * Ends the session on this device. Don't wait for it: without an answer from the server, logout()
  * takes 30 seconds. The next login() waits for it.
  */
-function endSession(): void {
+export function endSession(): void {
   ending++;
   CometChat.logout()
     .catch(() => {})
@@ -754,7 +758,7 @@ function endSession(): void {
 }
 
 /** Logs `uid` in, or returns their session if this device already has it. */
-async function openSession(
+export async function openSession(
   uid: string,
   logIn: () => Promise<CometChat.User>
 ): Promise<CometChat.User> {
@@ -779,13 +783,15 @@ async function openSession(
 **JavaScript**
 
 ```javascript
+import { CometChat } from "@cometchat/chat-sdk-react-native";
+
 let ending = 0; // how many logouts are under way
 
 /**
  * Ends the session on this device. Don't wait for it: without an answer from the server, logout()
  * takes 30 seconds. The next login() waits for it.
  */
-function endSession() {
+export function endSession() {
   ending++;
   CometChat.logout()
     .catch(() => {})
@@ -795,7 +801,7 @@ function endSession() {
 }
 
 /** Logs `uid` in, or returns their session if this device already has it. */
-async function openSession(uid, logIn) {
+export async function openSession(uid, logIn) {
   const belongsToUid = (user) => user.getUid().toLowerCase() === uid.toLowerCase(); // CometChat stores UIDs in lowercase
 
   let user = await CometChat.getLoggedinUser();
@@ -813,7 +819,7 @@ async function openSession(uid, logIn) {
 }
 ```
 
-Call `openSession()` after `CometChat.init()`, on every launch and after every sign-in to your app. The login examples below use it.
+Put this code in its own module, for example `chat-session.js`, and import `openSession()` and `endSession()` where you need them. Call `openSession()` after `CometChat.init()`, on every launch and after every sign-in to your app. The login examples below use it.
 
 - **Wait for it before you show anything.** Register listeners, fetch conversations and render the chat only with the `User` it returns, so that a restored session and a fresh login take the same path.
 - **Sign out with `endSession()`.** `getLoggedinUser()` can still return the user until the logout is done, so `openSession()` has to know that one is under way.
@@ -1016,6 +1022,11 @@ try {
 ```javascript
 const UID = "cometchat-uid-1";
 const authKey = "AUTH_KEY";
+
+function onLoggedIn(user) {
+  // Register listeners, fetch conversations, render chat
+  console.log("Logged in as:", user.getUid());
+}
 
 onLoggedIn(await openSession(UID, () => CometChat.login(UID, authKey)));
 ```
@@ -2115,7 +2126,7 @@ The Chat SDK no longer starts, answers or shows calls. Use the [Calls SDK](https
 | `CometChat.initiateCall(call)` | `CometChatCalls.initiateCall(receiver, options)`. It returns `{ data, error }` and doesn't throw |
 | `CometChat.acceptCall(sessionId)` | The user answers on the native call screen. Listen with `CometChatVoipNotifications.onCallAccepted()`, then show `<CometChatCalls.Component />` |
 | `CometChat.rejectCall(sessionId, status)` | `CometChatVoipNotifications.declineCall(sessionId)`, or `CometChatCalls.endCall(sessionId, "rejected")`, with `"busy"` or `"cancelled"` for the other cases |
-| `CometChat.endCall(sessionId)` | `CometChatCalls.leaveSession()` |
+| `CometChat.endCall(sessionId)` | `CometChatCalls.getActiveSession()?.leave()` |
 | `CometChat.getActiveCall()` | `CometChatCalls.getActiveSession()` |
 | `CometChat.clearActiveCall()` | Nothing: the Calls SDK keeps its own session |
 | `CometChat.getCallParticipantCount(sessionId, type)` | `CometChatCalls.getParticipants()`. It lists the other people in the call, not you |
@@ -2163,15 +2174,47 @@ const stopAccepted = CometChatVoipNotifications.onCallAccepted((info) => {
 ### Show the call
 
 ```tsx
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CometChatCalls } from "@cometchat/calls-sdk-react-native";
 
-export function CallScreen({ sessionId, onClose }) {
-  useEffect(() => CometChatCalls.addEventListener("onSessionLeft", onClose), [onClose]);
+type CallScreenProps = { sessionId: string; onClose: () => void };
 
-  return <CometChatCalls.Component sessionId={sessionId} sessionSettings={{ sessionType: "VIDEO" }} />;
+export function CallScreen({ sessionId, onClose }: CallScreenProps) {
+  const [callToken, setCallToken] = useState<string | null>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+
+  useEffect(() => {
+    let active = true;
+    let stopListening: Array<() => void> = [];
+
+    CometChatCalls.connect(sessionId, { sessionType: "VIDEO" }).then(
+      (session) => {
+        if (!active) return;
+        stopListening = [
+          session.addEventListener("onSessionLeft", () => close.current()),
+          session.addEventListener("onConnectionClosed", () => close.current()),
+        ];
+        setCallToken(session.callToken);
+      },
+      (error) => {
+        console.log("Could not join the call:", error);
+        if (active) close.current();
+      }
+    );
+
+    return () => {
+      active = false;
+      stopListening.forEach((stop) => stop());
+    };
+  }, [sessionId]);
+
+  if (!callToken) return null; // still connecting
+  return <CometChatCalls.Component callToken={callToken} />;
 }
 ```
+
+The component takes no event props: the end of the call comes from the session. See [Ringing](https://www.cometchat.com/docs/calls/react-native/ringing) for the full flow.
 
 ### What stays in this SDK
 
@@ -3695,7 +3738,7 @@ const tiles = items.map((item) => ({
 
 `localCopyPath` is the SDK's own copy of the file, as a `file://` URI. It is there only with offline support on.
 
-## Remove, retry & clear
+## Remove, retry and clear
 
 **TypeScript**
 
@@ -3978,10 +4021,10 @@ Every error delivered to `onFileError` / `onFileFailure` (and rejections from `s
 |  | `UploadFileRequest.setParentMessageId` — `setParentMessageId(messageId: string \| number): UploadFileRequest` |
 |  | `UploadFileRequest.uploadAttachment` — `uploadAttachment(fileId: string, file: FileInput, listener: UploadFileListener): void` |
 |  | `UploadFileRequest.uploadAttachments` — `uploadAttachments(files: { fileId: string; file: FileInput; }[], listener: UploadFileListener): void` |
-| Returns | `CometChat.createUploadFileRequest()`: Sync UploadFileRequest; creating it uploads and sends nothing.<br/><br/>`CometChat.getExistingUploadFileRequest()`: Promise of UploadFileRequest or null; null when no stored batch matches and whenever offline support is off.<br/><br/>`CometChat.getMaxAttachmentCount()`: Promise of a number: the configured attachment count, or the SDK's fallback.<br/><br/>`CometChat.logout()`: Promise resolving Object: the API payload, or an empty object after a handled authentication error.<br/><br/>`CometChat.sendMediaMessage()`: Promise resolving the declared message union, also from the listener overload; success resolves the accepted message.<br/><br/>`UploadFileRequest.addUploadListener()`: Void. The request holds its own listener; a later registration replaces the earlier listener.<br/><br/>`UploadFileRequest.clearAll()` · `UploadFileRequest.removeAttachment()` · `UploadFileRequest.retryAttachment()` · `UploadFileRequest.uploadAttachment()` · `UploadFileRequest.uploadAttachments()`: Void; a batch action, not a send acknowledgement.<br/><br/>`UploadFileRequest.getAttachment()`: Sync Attachment or null; null for an unknown file ID and for a file that is not uploaded yet.<br/><br/>`UploadFileRequest.getAttachmentCount()`: Sync number: every file in this request's batch, in any state.<br/><br/>`UploadFileRequest.getAttachments()` · `UploadFileRequest.getAttachmentsByType()`: Sync Attachment[]: the uploaded files of this batch, or of the given type.<br/><br/>`UploadFileRequest.getBatchId()`: Sync string: the ID of the batch the request acts on.<br/><br/>`UploadFileRequest.getFileBytes()`: Promise resolving Blob or null; missing batch, file or durable copy, inactive offline support, and caught byte-read failures resolve null.<br/><br/>`UploadFileRequest.getFiles()` · `UploadFileRequest.getItems()`: Sync UploadFileInfo[]: one entry per file of this request's batch.<br/><br/>`UploadFileRequest.getStatus()`: Sync UploadStatus: in progress while a file is queued, requesting its URL or uploading; idle otherwise, also for an empty batch.<br/><br/>`UploadFileRequest.removeUploadListener()`: Void; removes the listener this request added.<br/><br/>`UploadFileRequest.setBatchId()`: Returns the request. An empty ID or a call after uploading has started changes nothing.<br/><br/>`UploadFileRequest.setConcurrency()`: The same request; a value that is not a positive number is ignored.<br/><br/>`UploadFileRequest.setParentMessageId()`: Request, for chaining. |
-| Prerequisites | `CometChat.createUploadFileRequest()`: The receiver ID and type of the batch to come.<br/><br/>`CometChat.getExistingUploadFileRequest()`: The earlier batch's receiver ID and type (and parent message ID, when used); active offline support for a non-null result.<br/><br/>`CometChat.getMaxAttachmentCount()`: Initialize the SDK and log in before reading app settings. Without a signed-in user, the count can be the default, 10.<br/><br/>`CometChat.logout()`: A session to end.<br/><br/>`CometChat.sendMediaMessage()`: Signed-in user; a valid message of the declared class. Offline queuing also needs active offline support and a MessageSentListener.<br/><br/>`UploadFileRequest.addUploadListener()`: A request and an UploadFileListener; it can be added before the first upload.<br/><br/>`UploadFileRequest.clearAll()` · `UploadFileRequest.removeAttachment()` · `UploadFileRequest.retryAttachment()` · `UploadFileRequest.uploadAttachment()` · `UploadFileRequest.uploadAttachments()`: A request, and the files or file IDs the call names.<br/><br/>`UploadFileRequest.getAttachment()` · `UploadFileRequest.getAttachmentCount()` · `UploadFileRequest.getAttachments()` · `UploadFileRequest.getAttachmentsByType()` · `UploadFileRequest.getFiles()` · `UploadFileRequest.getItems()`: A request with a batch; pending and failed files are not attachments yet.<br/><br/>`UploadFileRequest.getBatchId()` · `UploadFileRequest.getStatus()` · `UploadFileRequest.removeUploadListener()`: Call it on an instance of its class.<br/><br/>`UploadFileRequest.getFileBytes()`: A request batch and a file ID from its file listing; active offline support for durable bytes. Revoke any object URL the caller creates.<br/><br/>`UploadFileRequest.setBatchId()`: A non-empty ID, set before uploading starts.<br/><br/>`UploadFileRequest.setConcurrency()`: A positive number, set before uploading starts.<br/><br/>`UploadFileRequest.setParentMessageId()`: The parent message ID when the batch belongs to a thread; this setter stores the value for the batch. |
+| Returns | `CometChat.createUploadFileRequest()`: Sync UploadFileRequest; creating it uploads and sends nothing.<br/><br/>`CometChat.getExistingUploadFileRequest()`: Promise of UploadFileRequest or null; null when no stored batch matches and whenever offline support is off.<br/><br/>`CometChat.getMaxAttachmentCount()`: Promise of a number: the configured attachment count, or the SDK's fallback.<br/><br/>`CometChat.logout()`: Promise resolving Object: the API payload, or an empty object after a handled authentication error.<br/><br/>`CometChat.sendMediaMessage()`: Promise resolving the declared message union, also from the listener overload; success resolves the accepted message.<br/><br/>`UploadFileRequest.addUploadListener()`: Void. The request holds its own listener; a later registration replaces the earlier listener.<br/><br/>`UploadFileRequest.clearAll()` · `UploadFileRequest.removeAttachment()` · `UploadFileRequest.retryAttachment()` · `UploadFileRequest.uploadAttachment()` · `UploadFileRequest.uploadAttachments()`: Void; a batch action, not a send acknowledgement.<br/><br/>`UploadFileRequest.getAttachment()`: Sync Attachment or null; null for an unknown file ID and for a file that is not uploaded yet.<br/><br/>`UploadFileRequest.getAttachmentCount()`: Sync number: every file in this request's batch, in any state.<br/><br/>`UploadFileRequest.getAttachments()` · `UploadFileRequest.getAttachmentsByType()`: Sync Attachment[]: the uploaded files of this batch, or of the given type.<br/><br/>`UploadFileRequest.getBatchId()`: Sync string: the ID of the batch the request acts on.<br/><br/>`UploadFileRequest.getItems()`: Sync UploadFileInfo[]: one entry per file of this request's batch.<br/><br/>`UploadFileRequest.getStatus()`: Sync UploadStatus: in progress while a file is queued, requesting its URL or uploading; idle otherwise, also for an empty batch.<br/><br/>`UploadFileRequest.removeUploadListener()`: Void; removes the listener this request added.<br/><br/>`UploadFileRequest.setBatchId()`: Returns the request. An empty ID or a call after uploading has started changes nothing.<br/><br/>`UploadFileRequest.setConcurrency()`: The same request; a value that is not a positive number is ignored.<br/><br/>`UploadFileRequest.setParentMessageId()`: Request, for chaining. |
+| Prerequisites | `CometChat.createUploadFileRequest()`: The receiver ID and type of the batch to come.<br/><br/>`CometChat.getExistingUploadFileRequest()`: The earlier batch's receiver ID and type (and parent message ID, when used); active offline support for a non-null result.<br/><br/>`CometChat.getMaxAttachmentCount()`: Initialize the SDK and log in before reading app settings. Without a signed-in user, the count can be the default, 10.<br/><br/>`CometChat.logout()`: A session to end.<br/><br/>`CometChat.sendMediaMessage()`: Signed-in user; a valid message of the declared class. Offline queuing also needs active offline support and a MessageSentListener.<br/><br/>`UploadFileRequest.addUploadListener()`: A request and an UploadFileListener; it can be added before the first upload.<br/><br/>`UploadFileRequest.clearAll()` · `UploadFileRequest.removeAttachment()` · `UploadFileRequest.retryAttachment()` · `UploadFileRequest.uploadAttachment()` · `UploadFileRequest.uploadAttachments()`: A request, and the files or file IDs the call names.<br/><br/>`UploadFileRequest.getAttachment()` · `UploadFileRequest.getAttachmentCount()` · `UploadFileRequest.getAttachments()` · `UploadFileRequest.getAttachmentsByType()` · `UploadFileRequest.getItems()`: A request with a batch; pending and failed files are not attachments yet.<br/><br/>`UploadFileRequest.getBatchId()` · `UploadFileRequest.getStatus()` · `UploadFileRequest.removeUploadListener()`: Call it on an instance of its class.<br/><br/>`UploadFileRequest.setBatchId()`: A non-empty ID, set before uploading starts.<br/><br/>`UploadFileRequest.setConcurrency()`: A positive number, set before uploading starts.<br/><br/>`UploadFileRequest.setParentMessageId()`: The parent message ID when the batch belongs to a thread; this setter stores the value for the batch. |
 | Limits and defaults | Attachments per media message: default 10, from `file.count.max`. File size: default 100 MB, from `file.size.max`. |
-| Errors | `CometChat.createUploadFileRequest()` · `UploadFileRequest.addUploadListener()` · `UploadFileRequest.getAttachment()` · `UploadFileRequest.getAttachmentCount()` · `UploadFileRequest.getAttachments()` · `UploadFileRequest.getAttachmentsByType()` · `UploadFileRequest.getBatchId()` · `UploadFileRequest.getFiles()` · `UploadFileRequest.getItems()` · `UploadFileRequest.getStatus()` · `UploadFileRequest.removeUploadListener()` · `UploadFileRequest.setBatchId()` · `UploadFileRequest.setParentMessageId()`: Synchronous; no rejection.<br/><br/>`CometChat.getExistingUploadFileRequest()`: A missing batch is not an error (it resolves null); a failed store read can reject.<br/><br/>`CometChat.getMaxAttachmentCount()`: A failed settings read falls back to the SDK value; nothing rejects.<br/><br/>`CometChat.logout()`: A failed local clear and unhandled API errors reject.<br/><br/>`CometChat.sendMediaMessage()`: The number of attachments isn't checked before sending; send and API failures reject.<br/><br/>`UploadFileRequest.clearAll()` · `UploadFileRequest.removeAttachment()` · `UploadFileRequest.retryAttachment()` · `UploadFileRequest.uploadAttachment()` · `UploadFileRequest.uploadAttachments()`: Synchronous; outcomes arrive on the UploadFileListener.<br/><br/>`UploadFileRequest.getFileBytes()`: Failures are logged and swallowed; the Promise does not reject.<br/><br/>`UploadFileRequest.setConcurrency()`: Synchronous. Incorrect configuration can surface when fetching the request or starting the SDK. |
+| Errors | `CometChat.createUploadFileRequest()` · `UploadFileRequest.addUploadListener()` · `UploadFileRequest.getAttachment()` · `UploadFileRequest.getAttachmentCount()` · `UploadFileRequest.getAttachments()` · `UploadFileRequest.getAttachmentsByType()` · `UploadFileRequest.getBatchId()` · `UploadFileRequest.getItems()` · `UploadFileRequest.getStatus()` · `UploadFileRequest.removeUploadListener()` · `UploadFileRequest.setBatchId()` · `UploadFileRequest.setParentMessageId()`: Synchronous; no rejection.<br/><br/>`CometChat.getExistingUploadFileRequest()`: A missing batch is not an error (it resolves null); a failed store read can reject.<br/><br/>`CometChat.getMaxAttachmentCount()`: A failed settings read falls back to the SDK value; nothing rejects.<br/><br/>`CometChat.logout()`: A failed local clear and unhandled API errors reject.<br/><br/>`CometChat.sendMediaMessage()`: The number of attachments isn't checked before sending; send and API failures reject.<br/><br/>`UploadFileRequest.clearAll()` · `UploadFileRequest.removeAttachment()` · `UploadFileRequest.retryAttachment()` · `UploadFileRequest.uploadAttachment()` · `UploadFileRequest.uploadAttachments()`: Synchronous; outcomes arrive on the UploadFileListener.<br/><br/>`UploadFileRequest.setConcurrency()`: Synchronous. Incorrect configuration can surface when fetching the request or starting the SDK. |
 | Related | [Send a message](https://www.cometchat.com/docs/sdk/react-native/v5/send-message) · [Receive a message](https://www.cometchat.com/docs/sdk/react-native/v5/receive-message) · [Threaded messages](https://www.cometchat.com/docs/sdk/react-native/v5/threaded-messages) · [Error codes](https://www.cometchat.com/docs/sdk/react-native/v5/error-codes) |
 
 ## Next Steps
@@ -4637,11 +4680,13 @@ Call messages track call events with types `audio` or `video`. The `status` prop
 | ------------ | ----------------------------- |
 | `initiated`  | Call started                  |
 | `ongoing`    | Call accepted and in progress |
-| `canceled`   | Caller canceled               |
+| `cancelled`  | Caller cancelled              |
 | `rejected`   | Receiver rejected             |
 | `unanswered` | No answer                     |
 | `busy`       | Receiver on another call      |
 | `ended`      | Call completed                |
+
+Compare the status with the `CometChat.CALL_STATUS` constants, such as `CometChat.CALL_STATUS.CANCELLED`, not with a string you type.
 
 See the [Calls SDK overview](https://www.cometchat.com/docs/calls/react-native/overview) for implementation.
 
@@ -4711,7 +4756,7 @@ With offline support enabled, `fetchPrevious()` / `fetchNext()` accept a `Messag
 
 `setPinnedOnly` and `setSavedOnly` are served from separate pinned and saved lists, not the message cache, so the other filters in this table do not apply to a pinned or saved read.
 
-`setMessageId`, `setUpdatedAfter`, `setLimit`, `setUID` and `setGUID` are scope and paging inputs, not filters, and do not change what the cache can answer. Setting both `setUID` and `setGUID` together (one sender's messages in a group) is answered by the server only. A read with no UID, GUID or parent message id (a cross-conversation read) is answered from the cache only when it also uses `setUnread`, `hasAttachments`, `hasMentions`, `setAttachmentTypes`, mentions of only the logged-in user, or only the `call` and `custom` categories.
+`setMessageId`, `setUpdatedAfter`, `setLimit`, `setUID` and `setGUID` are scope and paging inputs, not filters, and do not change what the cache can answer. Setting both `setUID` and `setGUID` outside a thread is answered by the server only. A read with no UID, GUID or parent message id (a cross-conversation read) is answered from the cache only when it also uses `setUnread`, `hasAttachments`, `hasMentions`, `setAttachmentTypes`, mentions of only the logged-in user, or only the `call` and `custom` categories.
 
 ## Cancel a fetch
 
@@ -6599,7 +6644,7 @@ The response is an array of [`BaseMessage`](https://www.cometchat.com/docs/sdk/r
 
 ## Offline Behaviour
 
-With offline support enabled, thread fetches (`setParentMessageId()` on a `MessagesRequest`) run in two phases: `onCachedMessages` delivers the cached thread page first (even when empty), then `onServerMessages` delivers the reconciled server copy. Offline, the read ends with `onError` with code `FAILED_TO_FETCH` after the cached page. Setting both `setUID` and `setGUID` on a thread read makes it server-only, as for any other message read. See [Show cached data](https://www.cometchat.com/docs/sdk/react-native/v5/offline-cached-data).
+With offline support enabled, thread fetches (`setParentMessageId()` on a `MessagesRequest`) run in two phases: `onCachedMessages` delivers the cached thread page first (even when empty), then `onServerMessages` delivers the reconciled server copy. Offline, the read ends with `onError` with code `FAILED_TO_FETCH` after the cached page. Setting `setUID` and `setGUID` together, which makes other message reads server-only, does not affect a thread read. See [Show cached data](https://www.cometchat.com/docs/sdk/react-native/v5/offline-cached-data).
 
 | Builder method | Offline behaviour |
 | --- | --- |
@@ -6857,7 +6902,7 @@ Your own replies do not arrive on a listener — bump your thread row from the `
 
 ## Fetch the Threads a User Participates In
 
-Use `ThreadsRequest` to build a thread inbox. Every returned thread is one the logged-in user is subscribed to.
+Use `ThreadsRequest` to build a thread inbox. By default it returns the threads the logged-in user is subscribed to.
 
 **TypeScript**
 
@@ -6923,7 +6968,7 @@ while (threadsRequest.hasMore()) {
 | Method                      | Description                                                         |
 | --------------------------- | ------------------------------------------------------------------- |
 | `setLimit(number)`          | Threads per page. Accepts 1–1000.                                     |
-| `setParticipatedByMe(bool)` | Restrict the list to threads the logged-in user participates in.      |
+| `setParticipatedByMe(bool)` | Restrict the list to threads the logged-in user participates in. Default `true`. |
 | `setUid(string)`            | Only threads in the one-on-one conversation with this user.           |
 | `setGuid(string)`           | Only threads in this group.                                           |
 
@@ -6938,7 +6983,7 @@ Each row is a `MessageThread`:
 | `getReplyCount()`         | Number of replies in the thread.                                   |
 | `getLastReply()`          | The most recent reply, or `null`.                                  |
 | `getUnreadReplyCount()`   | Unread replies, or `null` when the server did not send a count.    |
-| `isSubscribed()`          | Whether the user follows this thread. Always `true` for list rows. |
+| `isSubscribed()`          | Whether the user follows this thread. `true` for the rows of a list with the default `setParticipatedByMe(true)`. |
 | `getUpdatedAt()`          | When the thread last changed.                                      |
 | `getConversationId()`     | The conversation the thread belongs to.                            |
 | `getReceiverType()`       | `"user"` or `"group"`.                                             |
@@ -7433,7 +7478,7 @@ Relevant fields to access on the returned message:
 | deletedAt | `getDeletedAt()` | `number`    | Timestamp when the message was deleted  |
 | deletedBy | `getDeletedBy()` | `string`    | UID of the user who deleted the message |
 
-Message editing in CometChat is controlled by -
+Message deletion is controlled as follows:
 
 | User            | Conversation Type       | Deletion Capabilities          |
 | --------------- | ----------------------- | ------------------------------ |
@@ -8029,16 +8074,16 @@ CometChat.sendMessage(textMessage).then(
 
 ## Mentioned Messages
 
-By default, the SDK will fetch all the messages irrespective of the fact that the logged-in user is mentioned or not in the message. The SDK has other optional filters such as tags and blocked relationships.
+A message request returns every message, whether it mentions someone or not. The two settings below don't filter that list: they add details to the mentioned users of the messages it returns. To fetch only messages with mentions, use [`hasMentions(true)`](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-content#messages-with-mentions).
 
-| Setting                                | Description                                                                                                                                                                    |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| mentionsWithTagInfo(boolean value)     | If set to `true`, SDK will fetch a list of messages where users are mentioned & will also fetch the tags of the mentioned users. **Default value = false.**                    |
-| mentionsWithBlockedInfo(boolean value) | If set to `true`, SDK will fetch a list of messages where users are mentioned & will also fetch their blocked relationship with the logged-in user. **Default value = false.** |
+| Setting | Description |
+| --- | --- |
+| `mentionsWithTagInfo(boolean)` | If `true`, each mentioned user also has their tags. **Default value = false.** |
+| `mentionsWithBlockedInfo(boolean)` | If `true`, each mentioned user also has their blocked relationship with the logged-in user. **Default value = false.** |
 
 ## Mentions With Tag Info
 
-To get a list of messages in a conversation where users are mentioned along with the user tags of the mentioned users.
+Use `mentionsWithTagInfo(true)` to get the tags of the users that the fetched messages mention.
 
 **TypeScript (User)**
 
@@ -8159,7 +8204,7 @@ Relevant fields to access on returned messages and their mentioned users:
 
 ## Mentions With Blocked Info
 
-To get a list of messages in a conversation where users are mentioned along with the blocked relationship of the mentioned users with the logged-in user.
+Use `mentionsWithBlockedInfo(true)` to get the blocked relationship between the logged-in user and the users that the fetched messages mention.
 
 Relevant fields to access on returned messages and their mentioned users:
 
@@ -8940,9 +8985,9 @@ async function onReportSubmit(messageId, selectedReasonId, remark) {
 | Package and import | `@cometchat/chat-sdk-react-native` · `import { CometChat } from "@cometchat/chat-sdk-react-native";` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/react-native-v5.json) |
 | Methods | `CometChat.flagMessage` — `static flagMessage(messageId: string, payload: { reasonId: string; remark?: string; }): Promise<FlagMessageResponse>` |
 |  | `CometChat.getFlagReasons` — `static getFlagReasons(): Promise<FlagReason[]>` |
-| Returns | `CometChat.flagMessage()`: Declared as a Promise of a success-and-message object; at runtime resolves response data. An empty reason ID leaves the Promise unsettled.<br/><br/>`CometChat.getFlagReasons()`: Promise of FlagReason[]; empty when the app has no list. |
+| Returns | `CometChat.flagMessage()`: Declared as a Promise of a success-and-message object; at runtime resolves response data.<br/><br/>`CometChat.getFlagReasons()`: Promise of FlagReason[]; empty when the app has no list. |
 | Prerequisites | `CometChat.flagMessage()`: Signed-in user; a valid message ID and a reason ID returned by `CometChat.getFlagReasons()`.<br/><br/>`CometChat.getFlagReasons()`: Initialize the SDK and log in before reading app settings. Without a signed-in user, the call can reject. |
-| Errors | `CometChat.flagMessage()`: A missing message ID, an unknown reasonId, lookup and API errors reject. An empty reasonId neither resolves nor rejects.<br/><br/>`CometChat.getFlagReasons()`: A failed settings read rejects. |
+| Errors | `CometChat.flagMessage()`: An empty message ID or reasonId rejects with `PARAMETER_MISSING`; an unknown reasonId, lookup and API errors reject too.<br/><br/>`CometChat.getFlagReasons()`: A failed settings read rejects. |
 | Related | [SDK overview](https://www.cometchat.com/docs/sdk/react-native/v5/overview) |
 
 ***
@@ -9096,11 +9141,11 @@ Every `BaseMessage` carries its pin state. The presence of `pinnedAt` *is* the b
 **TypeScript**
 
 ```typescript
-if (message.isPinned()) {
+if (message.getPinnedAt() !== undefined) {
   console.log("Pinned at:", message.getPinnedAt());
   console.log("Pinned by:", message.getPinnedBy());
 
-  if (message.isSystemPinned()) {
+  if (message.getPinnedBy() === "app_system") {
     // Pinned globally by an admin from the Dashboard,
     // not by a member of the conversation
   }
@@ -9110,11 +9155,11 @@ if (message.isPinned()) {
 **JavaScript**
 
 ```javascript
-if (message.isPinned()) {
+if (message.getPinnedAt() !== undefined) {
   console.log("Pinned at:", message.getPinnedAt());
   console.log("Pinned by:", message.getPinnedBy());
 
-  if (message.isSystemPinned()) {
+  if (message.getPinnedBy() === "app_system") {
     // Pinned globally by an admin from the Dashboard,
     // not by a member of the conversation
   }
@@ -9123,10 +9168,8 @@ if (message.isPinned()) {
 
 | Method              | Returns                                                                    |
 | ------------------- | -------------------------------------------------------------------------- |
-| `isPinned()`        | `true` when the message is pinned.                                          |
-| `getPinnedAt()`     | The pin timestamp, or `undefined`.                                          |
-| `getPinnedBy()`     | The UID of the most recent pinner, or `undefined`.                          |
-| `isSystemPinned()`  | `true` for an admin/global pin. Render it as a system pin, not as a user.   |
+| `getPinnedAt()`     | The pin timestamp, or `undefined` when the message is not pinned.           |
+| `getPinnedBy()`     | The UID of the most recent pinner, `"app_system"` for an admin/global pin, or `undefined`. Render `"app_system"` as a system pin, not as a user. |
 
 ## Real-time Pin Events
 
@@ -9458,7 +9501,7 @@ The presence of `savedAt` *is* the boolean — an unsaved message simply has no 
 **TypeScript**
 
 ```typescript
-if (message.isSaved()) {
+if (message.getSavedAt() !== undefined) {
   console.log("Saved at:", message.getSavedAt());
 }
 ```
@@ -9466,15 +9509,14 @@ if (message.isSaved()) {
 **JavaScript**
 
 ```javascript
-if (message.isSaved()) {
+if (message.getSavedAt() !== undefined) {
   console.log("Saved at:", message.getSavedAt());
 }
 ```
 
 | Method           | Returns                                    |
 | ---------------- | ------------------------------------------ |
-| `isSaved()`      | `true` when the logged-in user saved it.   |
-| `getSavedAt()`   | The save timestamp, or `undefined`.        |
+| `getSavedAt()`   | The save timestamp, or `undefined` when the logged-in user has not saved it. |
 
 ## Real-time Save Events
 
@@ -9787,7 +9829,7 @@ To fetch the list of conversations, you can use the `ConversationsRequest` class
 
 Fetching using this builder will return [`Conversation`](https://www.cometchat.com/docs/sdk/react-native/v5/reference/entities#conversation) objects.
 
-The `ConversationsRequestBuilder` to fetch conversations with various filters.
+Use the `ConversationsRequestBuilder` to fetch conversations with various filters.
 
 ### Set Limit
 
@@ -10790,8 +10832,8 @@ conversationsRequest.fetchNext().then(
 
 | Token                     | Meaning                                              |
 | ------------------------- | ---------------------------------------------------- |
-| `CometChat.PINNED_BY.ME`      | Conversations the logged-in user pinned themselves.  |
-| `CometChat.PINNED_BY.SYSTEM`  | Conversations pinned globally by an admin.           |
+| `"me"`                    | Conversations the logged-in user pinned themselves.  |
+| `"system"`                | Conversations pinned globally by an admin.           |
 
 Passing an empty array is the same as not calling `setPinnedBy()` at all — you get the default, pin-ordered list.
 
@@ -10802,7 +10844,7 @@ With [offline support](https://www.cometchat.com/docs/sdk/react-native/v5/offlin
 **TypeScript**
 
 ```typescript
-if (conversation.isPinned()) {
+if (conversation.getPinnedAt() !== undefined) {
   console.log("Pinned at:", conversation.getPinnedAt());
   console.log("Pinned by:", conversation.getPinnedBy());
 }
@@ -10811,7 +10853,7 @@ if (conversation.isPinned()) {
 **JavaScript**
 
 ```javascript
-if (conversation.isPinned()) {
+if (conversation.getPinnedAt() !== undefined) {
   console.log("Pinned at:", conversation.getPinnedAt());
   console.log("Pinned by:", conversation.getPinnedBy());
 }
@@ -10901,7 +10943,7 @@ Both resolve to `null` when the app settings carry no value. `getSystemPinConver
 | `ERR_UID_NOT_FOUND` / `ERR_GUID_NOT_FOUND` | The peer named by `conversationWith` does not exist (HTTP 404). |
 | `ERR_SYSTEM_PINNED_CONVERSATION` | The conversation is **system-pinned** (admin-global), which a user may never unpin. |
 
-Pins are per-user, so pinning a conversation never affects anyone else's list. Check `conversation.isSystemPinned()` and hide the unpin control rather than letting the call fail.
+Pins are per-user, so pinning a conversation never affects anyone else's list. Check `conversation.getPinnedBy() === "app_system"` and hide the unpin control rather than letting the call fail.
 
 Both calls are idempotent: unpinning a conversation that was never pinned succeeds rather than erroring.
 
@@ -12003,6 +12045,7 @@ Receive events when the WebSocket connection state changes.
 | `onConnected()`        | SDK has an active connection to CometChat servers.           |
 | `inConnecting()`       | SDK is attempting to establish or re-establish a connection. |
 | `onDisconnected()`     | SDK is disconnected due to network issues or other errors.   |
+| `onConnectionError()`  | The connection closed because of an error. `onDisconnected()` follows if the SDK was connected. |
 
 **TypeScript**
 
@@ -12019,6 +12062,9 @@ const unsubscribe = CometChat.subscribeConnectionListener(
     },
     onDisconnected: () => {
       console.log("ConnectionListener :: disconnected");
+    },
+    onConnectionError: () => {
+      console.log("ConnectionListener :: connection error");
     }
   })
 );
@@ -12039,6 +12085,9 @@ const unsubscribe = CometChat.subscribeConnectionListener(
     },
     onDisconnected: () => {
       console.log("ConnectionListener :: disconnected");
+    },
+    onConnectionError: () => {
+      console.log("ConnectionListener :: connection error");
     }
   })
 );
@@ -12950,13 +12999,6 @@ When fetching messages, each message object includes `deliveredAt` and `readAt` 
 let deliveredAt = message.getDeliveredAt();
 let readAt = message.getReadAt();
 ```
-
-> **Note**
->
-> The following features require **Enhanced Messaging Status** to be enabled for
-> your app: - `onMessagesDeliveredToAll` event - `onMessagesReadByAll` event -
-> `deliveredAt` field in group messages - `readAt` field in group messages -
-> `markMessageAsUnread()` method
 
 ## Mark as Unread
 
@@ -14334,7 +14376,7 @@ loadPages().catch((error) => console.error("Page fetch failed:", error));
 
 > **Note**
 >
-> With offline support on, this filter is answered by the server only; `onCachedUsers` does not fire.
+> With offline support on, this filter is answered by the server only; `onCachedUsers` fires with an empty list.
 
 Filters blocked users by a search string.
 
@@ -14459,7 +14501,7 @@ Relevant fields to access on returned users:
 
 ## Offline Behaviour
 
-With offline support enabled, `BlockedUsersRequest.fetchNext()` accepts a `UserFetchListener` and first delivers `onCachedUsers` from the SDK's own blocked-users list, which it refreshes on login and on reconnect and updates when you call `blockUsers()` or `unblockUsers()`. Then `onServerUsers` delivers the live page to reconcile by `uid`; the server page is not saved to the device. The cached page is empty when no users are blocked. When `setSearchKeyword()` is set, the cached phase is skipped, so `onCachedUsers` does not fire. Offline, the read ends with `onError` with code `FAILED_TO_FETCH` after the cached page, or with `onError` alone when the cached phase is skipped. See [Show cached data](https://www.cometchat.com/docs/sdk/react-native/v5/offline-cached-data).
+With offline support enabled, `BlockedUsersRequest.fetchNext()` accepts a `UserFetchListener` and first delivers `onCachedUsers` from the SDK's own blocked-users list, which it refreshes on login and on reconnect and updates when you call `blockUsers()` or `unblockUsers()`. Then `onServerUsers` delivers the live page to reconcile by `uid`; the server page is not saved to the device. The cached page is empty when no users are blocked. It is also empty when `setSearchKeyword()` is set, because only the server can answer a search. Offline, the read ends with `onError` with code `FAILED_TO_FETCH` after the cached page, or with `onError` alone when the cached phase is skipped. See [Show cached data](https://www.cometchat.com/docs/sdk/react-native/v5/offline-cached-data).
 
 ## Method reference
 
@@ -15143,9 +15185,8 @@ Use `updateGroup()` to modify group details. Pass a [`Group`](https://www.cometc
 ```typescript
 const GUID: string = "GUID";
 const groupName: string = "Hello Group!";
-const groupType: string = CometChat.GROUP_TYPE.PUBLIC;
 
-const group: CometChat.Group = new CometChat.Group(GUID, groupName, groupType);
+const group: CometChat.Group = new CometChat.Group(GUID, groupName);
 
 CometChat.updateGroup(group).then(
 (group: CometChat.Group) => {
@@ -15162,8 +15203,7 @@ console.log("Group details update failed with exception:", error);
 ```javascript
 const GUID = "GUID";
 const groupName = "Hello Group!";
-const groupType = CometChat.GROUP_TYPE.PUBLIC;
-const group = new CometChat.Group(GUID, groupName, groupType);
+const group = new CometChat.Group(GUID, groupName);
 
 CometChat.updateGroup(group).then(
 group => {
@@ -15177,6 +15217,8 @@ group => {
 | Parameter | Description                                                                       |
 | --------- | --------------------------------------------------------------------------------- |
 | `group`   | An instance of [`Group`](https://www.cometchat.com/docs/sdk/react-native/v5/reference/entities#group) class with updated values |
+
+Set only what you want to change. The group type is changed too when you set one, so leave it out unless you mean to change it. Pass a `CometChat.Group` instance: a plain object without a `type` is sent as a public group.
 
 On success, returns a [`Group`](https://www.cometchat.com/docs/sdk/react-native/v5/reference/entities#group) object with the updated details.
 
@@ -15464,7 +15506,7 @@ Source: https://www.cometchat.com/docs/sdk/react-native/v5/delete-group
 
 Use `deleteGroup()` with the group's GUID.
 
-Deleting a group needs a connection. With offline support enabled, `deleteGroup()` is **not** queued for later. After it succeeds, the group's conversation and cached messages are removed from the on-device cache at the next catch-up sync, and any messages still queued to it then fail with reason `DISCARDED`. See [Send while offline](https://www.cometchat.com/docs/sdk/react-native/v5/offline-send).
+Deleting a group needs a connection. With offline support enabled, `deleteGroup()` is **not** queued for later. As soon as it succeeds, the SDK removes the group's conversation and cached messages from the device, and any messages still queued to the group fail with reason `DISCARDED`. See [Send while offline](https://www.cometchat.com/docs/sdk/react-native/v5/offline-send).
 
 **TypeScript**
 
@@ -15877,7 +15919,7 @@ The method returns a response object where each key is a UID and the value is ei
 > When a group member is added by another member, this event is triggered. When
 > a user joins a group on their own, the joined event is triggered.
 
-Implement `onMemberAddedToGroup()` in `GroupListener` to receive real-time notifications when members are added.
+Implement `onGroupMemberAddedToGroup()` in `GroupListener` to receive real-time notifications when members are added.
 
 **TypeScript**
 
@@ -16276,6 +16318,7 @@ let GUID: string = "GUID";
 let scopes: Array<String> = ["admin", "moderator"];
 let bannedGroupMembersRequest: CometChat.BannedMembersRequest = new CometChat.BannedMembersRequestBuilder(GUID)
   .setScopes(scopes)
+  .setLimit(30)
   .build();
 ```
 
@@ -16286,6 +16329,7 @@ let GUID = "GUID";
 let scopes = ["admin", "moderator"];
 let bannedGroupMembersRequest = new CometChat.BannedMembersRequestBuilder(GUID)
   .setScopes(scopes)
+  .setLimit(30)
   .build();
 ```
 
@@ -16384,7 +16428,7 @@ When fetching previous messages, kick/ban/unban actions appear as [Action](https
 
 ## Offline Behaviour
 
-With offline support enabled, `BannedMembersRequest.fetchNext()` accepts a `BannedMemberFetchListener` and first delivers `onCachedBannedGroupMembers` from the device (empty when nothing was recorded), then `onServerBannedGroupMembers` with the live page to reconcile by `uid`. Offline, the read ends with `onError` with code `FAILED_TO_FETCH` after the cached page. A request that uses a server-only filter records nothing, so its cached page is always empty. See [Show cached data](https://www.cometchat.com/docs/sdk/react-native/v5/offline-cached-data).
+With offline support enabled, `BannedMembersRequest.fetchNext()` accepts a `BannedGroupMemberFetchListener` and first delivers `onCachedBannedGroupMembers` from the device (empty when nothing was recorded), then `onServerBannedGroupMembers` with the live page to reconcile by `uid`. Offline, the read ends with `onError` with code `FAILED_TO_FETCH` after the cached page. A request that uses a server-only filter records nothing, so its cached page is always empty. See [Show cached data](https://www.cometchat.com/docs/sdk/react-native/v5/offline-cached-data).
 
 | Builder method | Offline |
 |---|---|
@@ -16895,7 +16939,10 @@ These come from the native packages, not from the SDK. Check them against your o
 - **Android storage permission.** `react-native-fs` 2.20.0 adds `WRITE_EXTERNAL_STORAGE` to your app. The SDK doesn't need it. If your app doesn't either, remove it in `AndroidManifest.xml`:
 
 ```xml
-<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" tools:node="remove" />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          xmlns:tools="http://schemas.android.com/tools">
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" tools:node="remove" />
+</manifest>
 ```
 
 ## Method reference
@@ -16979,7 +17026,7 @@ request.fetchPrevious({
   onError: (error: CometChat.CometChatException) => {
     console.log("Fetch failed:", error.code);
   },
-});
+}).catch(() => {}); // onError has already reported it
 ```
 
 **JavaScript**
@@ -17000,7 +17047,7 @@ request.fetchPrevious({
   onError: (error) => {
     console.log("Fetch failed:", error.code);
   },
-});
+}).catch(() => {}); // onError has already reported it
 ```
 
 ## Read conversations
@@ -17024,7 +17071,7 @@ request.fetchNext({
   onError: (error: CometChat.CometChatException) => {
     console.log("Fetch failed:", error.code);
   },
-});
+}).catch(() => {}); // onError has already reported it
 ```
 
 **JavaScript**
@@ -17044,7 +17091,7 @@ request.fetchNext({
   onError: (error) => {
     console.log("Fetch failed:", error.code);
   },
-});
+}).catch(() => {}); // onError has already reported it
 ```
 
 ## Read the other lists
@@ -17077,7 +17124,7 @@ request.fetchNext({
   onCachedUsers: (users: CometChat.User[]) => { /* render */ },
   onServerUsers: (users: CometChat.User[]) => { /* reconcile, keyed by uid */ },
   onError: (error: CometChat.CometChatException) => console.log(error.code),
-});
+}).catch(() => {}); // onError has already reported it
 ```
 
 **JavaScript**
@@ -17091,7 +17138,7 @@ request.fetchNext({
   onCachedUsers: (users) => { /* render */ },
   onServerUsers: (users) => { /* reconcile, keyed by uid */ },
   onError: (error) => console.log(error.code),
-});
+}).catch(() => {}); // onError has already reported it
 ```
 
 > **Note**
@@ -17115,13 +17162,13 @@ CometChat.getConversation("UID", CometChat.RECEIVER_TYPE.USER, {
   onError: (error: CometChat.CometChatException) => {
     console.log("Lookup failed:", error.code);
   },
-});
+}).catch(() => {}); // onError has already reported it
 
 CometChat.getMessageDetails(messageId, {
   onCachedMessage: (message?: CometChat.BaseMessage) => { /* cache hit only */ },
   onServerMessage: (message: CometChat.BaseMessage) => { /* server copy */ },
   onError: (error: CometChat.CometChatException) => console.log(error.code),
-});
+}).catch(() => {}); // onError has already reported it
 ```
 
 **JavaScript**
@@ -17137,13 +17184,13 @@ CometChat.getConversation("UID", CometChat.RECEIVER_TYPE.USER, {
   onError: (error) => {
     console.log("Lookup failed:", error.code);
   },
-});
+}).catch(() => {}); // onError has already reported it
 
 CometChat.getMessageDetails(messageId, {
   onCachedMessage: (message) => { /* cache hit only */ },
   onServerMessage: (message) => { /* server copy */ },
   onError: (error) => console.log(error.code),
-});
+}).catch(() => {}); // onError has already reported it
 ```
 
 The single-conversation listener is `ConversationDetailsListener`; the single-message listener is `MessageDetailsListener`.
@@ -17160,7 +17207,7 @@ The server phase **replaces the same slice** — it is a reconcile, not a second
 
 The cache answers a read **only if every filter on it is locally computable**. A single server-only filter makes the entire cached phase return an empty list — with no error and no warning — while the server phase still answers in full. The guiding rule is *better empty than wrong*.
 
-The most common server-only filter is `searchKeyword`, which blanks the cached phase on any request that carries a search keyword (threads, reactions and the notification feed have none). Other examples on `MessagesRequest` are `hasLinks`, `updatesOnly`, `interactionGoalCompletedOnly`, and setting both `UID` and `GUID` outside a thread (one sender's messages in a group). Also, `hideMessagesFromBlockedUsers` returns an empty cached page until the blocked-users list has been fetched from the server once. Presence filters such as `status` on the user and member lists also fall back to the server.
+The most common server-only filter is `searchKeyword`, which blanks the cached phase on any request that carries a search keyword (threads, reactions and the notification feed have none). Other examples on `MessagesRequest` are `hasLinks`, `updatesOnly`, `interactionGoalCompletedOnly`, and setting both `UID` and `GUID` outside a thread. Also, `hideMessagesFromBlockedUsers` returns an empty cached page until the blocked-users list has been fetched from the server once. Presence filters such as `status` on the user and member lists also fall back to the server.
 
 > **Warning**
 >
@@ -17242,7 +17289,7 @@ CometChat.sendMessage(textMessage, {
     // reason == null: queued, not failed. Otherwise a real failure.
     console.log("Send error:", error.code, reason);
   },
-});
+}).catch(() => {}); // onError has already reported it
 ```
 
 **JavaScript**
@@ -17267,16 +17314,16 @@ CometChat.sendMessage(textMessage, {
     // reason == null: queued, not failed. Otherwise a real failure.
     console.log("Send error:", error.code, reason);
   },
-});
+}).catch(() => {}); // onError has already reported it
 ```
 
 The same `MessageSentListener` is accepted by all four send methods:
 
 ```typescript
-CometChat.sendMessage(textMessage, listener);                  // TextMessage
-CometChat.sendMediaMessage(mediaMessage, listener);            // MediaMessage
-CometChat.sendCustomMessage(customMessage, listener);          // CustomMessage
-CometChat.sendInteractiveMessage(interactiveMessage, listener); // InteractiveMessage
+CometChat.sendMessage(textMessage, listener).catch(() => {});                   // TextMessage
+CometChat.sendMediaMessage(mediaMessage, listener).catch(() => {});             // MediaMessage
+CometChat.sendCustomMessage(customMessage, listener).catch(() => {});           // CustomMessage
+CometChat.sendInteractiveMessage(interactiveMessage, listener).catch(() => {}); // InteractiveMessage
 ```
 
 > **Note**
@@ -17568,7 +17615,7 @@ When the device comes back online, the SDK runs a **catch-up sync**: it refreshe
 
 > **Note**
 >
-> Everything on this page is a no-op unless offline support is active for the logged-in user (`CometChat.isOfflineEnabled()` is `true`). See [Enable offline support](https://www.cometchat.com/docs/sdk/react-native/v5/offline-enable). The message catch-up depends on the server's `updatedAt` message changelog; against a server without it, each sweep returns nothing and missed edits, deletes and reactions are not synced.
+> Catch-up sync requires offline support to be active for the logged-in user (`CometChat.isOfflineEnabled()` is `true`). You can register the sync and cache-reset listeners before login and while offline support is off. `forceSyncNow()` rejects with `ERROR_OFFLINE_DISABLED` when a user is logged in and offline support is not active. See [Enable offline support](https://www.cometchat.com/docs/sdk/react-native/v5/offline-enable). The message catch-up depends on the server's `updatedAt` message changelog; against a server without it, each sweep returns nothing and missed edits, deletes and reactions are not synced.
 
 ## How catch-up works
 
@@ -17874,7 +17921,12 @@ Source: https://www.cometchat.com/docs/sdk/react-native/v5/offline-media-caching
 
 ```javascript
 const attachment = mediaMessage.getAttachment();
-const source = { uri: attachment.getLocalPath() ?? attachment.getUrl() };
+const path = attachment.getLocalPath(); // a device path, or undefined when not cached
+const source = { uri: path ? toFileUri(path) : attachment.getUrl() };
+
+function toFileUri(path) {
+  return path.startsWith("file://") ? path : `file://${path}`;
+}
 ```
 
 With offline support on, the SDK can cache attachment bytes durably on the device so media stays viewable offline — even after the server's presigned URL has expired. This page covers the caching modes, what downloads automatically, how to read cached bytes, and how to download media on demand.
@@ -17924,8 +17976,11 @@ const attachment = mediaMessage.getAttachment();
 const localPath = attachment.getLocalPath(); // defined when bytes are cached
 if (localPath) {
   // Render directly from disk — no network fetch.
+  const source = { uri: localPath.startsWith("file://") ? localPath : `file://${localPath}` };
 }
 ```
+
+`getLocalPath()`, `getCachedMediaPath()`, `downloadMedia()` and the `localPath` in the callbacks give an absolute path on the device, not a URI. Add `file://` in front of it before you pass it to `<Image>` or a video player. The path already starts with `file://` only when [your own file module](https://www.cometchat.com/docs/sdk/react-native/v5/offline-media-caching#use-your-own-file-module) works with URIs, so check for it first.
 
 To look up the cached path explicitly, call `getCachedMediaPath`. It never downloads, and resolves `null` when the bytes are not cached (call `downloadMedia` to fetch them). It accepts a `MediaMessage` or a bare `Attachment`.
 
@@ -18394,7 +18449,7 @@ All enums are available on `CometChat` (for example `CometChat.MessageStatus.PEN
 | `BaseMessage.getMessageStatus()` | `MessageStatus` | Derived lifecycle status of the message. Not the same as `getStatus()`. |
 | `BaseMessage.getFailureReason()` | `MessageFailureReason \| undefined` | Why a queued send is `FAILED`; otherwise `undefined`. |
 | `BaseMessage.getSource()` | `MessageSource` | `SYNC` for a message delivered by a catch-up sync, otherwise `REALTIME`. |
-| `Attachment.getLocalPath()` | `string \| undefined` | Absolute device path to cached media bytes, or `undefined` when not cached. Never sent to the server. |
+| `Attachment.getLocalPath()` | `string \| undefined` | Absolute device path to cached media bytes, without `file://`, or `undefined` when not cached. Never sent to the server. |
 
 ## Error codes
 
@@ -18538,21 +18593,6 @@ async function registerForPush(token: string, providerId: string): Promise<void>
 }
 ```
 
-**TypeScript**
-
-```typescript
-import { CometChat, CometChatNotifications } from "@cometchat/chat-sdk-react-native";
-
-async function logOutOfChat(): Promise<void> {
-  try {
-    await CometChatNotifications.unregisterPushToken();
-  } catch (error) {
-    console.log("Push token unregistration failed:", error as CometChat.CometChatException);
-  }
-  await CometChat.logout();
-}
-```
-
 **JavaScript**
 
 ```javascript
@@ -18597,6 +18637,21 @@ The SDK also sends the device's current time zone with the token. When Firebase 
 ## Unregister the push token
 
 Call `unregisterPushToken()` when the user logs out, before `CometChat.logout()`. It unregisters the token of the current session, so it must run while the user is still logged in.
+
+**TypeScript**
+
+```typescript
+import { CometChat, CometChatNotifications } from "@cometchat/chat-sdk-react-native";
+
+async function logOutOfChat(): Promise<void> {
+  try {
+    await CometChatNotifications.unregisterPushToken();
+  } catch (error) {
+    console.log("Push token unregistration failed:", error as CometChat.CometChatException);
+  }
+  await CometChat.logout();
+}
+```
 
 **JavaScript**
 
@@ -18912,8 +18967,6 @@ When a user sends a text message to an Agent:
 
 Events are received via the **`onAIAssistantEventReceived`** method of the **`AIAssistantListener`** class as [`AIAssistantBaseEvent`](https://www.cometchat.com/docs/sdk/react-native/v5/reference/messages#aiassistantbaseevent) objects, in this general order:
 
-Events arrive via `onAIAssistantEventReceived` in this order:
-
 | Order | Event                | Description                              |
 | ----- | -------------------- | ---------------------------------------- |
 | 1     | Run Start            | A new run has begun                      |
@@ -18942,7 +18995,7 @@ Every event is an `AIAssistantBaseEvent` with these common properties:
 | `getType()`            | `string`    | Event type (e.g., `run_started`, `text_message_content`) |
 | `getConversationId()`  | `string`    | The conversation this event belongs to                   |
 | `getMessageId()`       | `string`    | The message ID associated with the event                 |
-| `getParentMessageId()` | `string`    | Parent message ID (for threaded messages)                |
+| `getParentId()`        | `string`    | Parent message ID (for threaded messages)                |
 | `getRunId()`           | `string`    | The run ID for this agent execution                      |
 | `getThreadId()`        | `string`    | The thread ID for this agent execution                   |
 | `getTimestamp()`       | `number`    | Timestamp of the event                                   |
@@ -18959,10 +19012,10 @@ Some events carry additional data:
 **TypeScript**
 
 ```ts
-        const listnerId: string = "unique_listener_id";
+        const listenerId: string = "unique_listener_id";
 
         // Adding the AIAssistantListener
-        const unsubscribe = CometChat.subscribeAIAssistantListener(listnerId, {
+        const unsubscribe = CometChat.subscribeAIAssistantListener(listenerId, {
             onAIAssistantEventReceived: (message: CometChat.AIAssistantBaseEvent) => {
                 console.log("AIAssistant event received successfully", message);
             }
@@ -18975,10 +19028,10 @@ Some events carry additional data:
 **JavaScript**
 
 ```js
-        const listnerId = "unique_listener_id";
+        const listenerId = "unique_listener_id";
 
         // Adding the AIAssistantListener
-        const unsubscribe = CometChat.subscribeAIAssistantListener(listnerId, {
+        const unsubscribe = CometChat.subscribeAIAssistantListener(listenerId, {
             onAIAssistantEventReceived: (message) => {
                 console.log("AIAssistant event received successfully", message);
             }
@@ -19039,10 +19092,10 @@ The `getToolCalls()` method on `AIToolArgumentMessage` returns an array of `AITo
 **TypeScript**
 
 ```ts
-const listnerId: string = "unique_listener_id";
+const listenerId: string = "unique_listener_id";
 
 // Adding the MessageListener
-const unsubscribe = CometChat.subscribeMessageListener(listnerId, {
+const unsubscribe = CometChat.subscribeMessageListener(listenerId, {
     onAIAssistantMessageReceived: (message: CometChat.AIAssistantMessage) => {
         console.log("AI Assistant message received successfully", message);
     },
@@ -19061,10 +19114,10 @@ unsubscribe();
 **JavaScript**
 
 ```js
-const listnerId = "unique_listener_id";
+const listenerId = "unique_listener_id";
 
 // Adding the MessageListener
-const unsubscribe = CometChat.subscribeMessageListener(listnerId, {
+const unsubscribe = CometChat.subscribeMessageListener(listenerId, {
     onAIAssistantMessageReceived: (message) => {
         console.log("AI Assistant message received successfully", message);
     },
@@ -20193,7 +20246,7 @@ CometChat.getNotificationFeedItem("item-id-123").then(
 
 ## Push Notification Tracking
 
-When a campaign push notification arrives via Web Push or FCM, use these methods to report delivery and click engagement.
+When a campaign push notification arrives via FCM or APNs, use these methods to report delivery and click engagement.
 
 ### Mark Push Notification as Delivered
 
@@ -20641,7 +20694,7 @@ See [the offline error codes](https://www.cometchat.com/docs/sdk/react-native/v5
 
 ## Media Upload Errors
 
-Raised by the [Upload files](https://www.cometchat.com/docs/sdk/react-native/v5/upload-files) flow — delivered through the `UploadFileListener` (`onFileError` / `onFileFailure`) — and by `sendMediaMessage()`. **Rejected** errors (`onFileError`) mean the input must change and are not retryable; **failed** errors (`onFileFailure`) are transient: [upload the file again](https://www.cometchat.com/docs/sdk/react-native/v5/upload-files#remove-retry-clear).
+Raised by the [Upload files](https://www.cometchat.com/docs/sdk/react-native/v5/upload-files) flow — delivered through the `UploadFileListener` (`onFileError` / `onFileFailure`) — and by `sendMediaMessage()`. **Rejected** errors (`onFileError`) mean the input must change and are not retryable; **failed** errors (`onFileFailure`) are transient: [upload the file again](https://www.cometchat.com/docs/sdk/react-native/v5/upload-files#remove-retry-and-clear).
 
 | Code | Surfaced via | Retryable | Message |
 |------|--------------|-----------|---------|
@@ -21486,7 +21539,6 @@ BaseMessage
 | replyCount | `getReplyCount()` | `number` | Number of replies to this message |
 | unreadRepliesCount | `getUnreadRepliesCount()` | `number` | Number of unread replies |
 | data | `getData()` | `Object` | Raw data payload of the message |
-| metadata | `getMetadata()` | `Object` | Custom metadata attached to the message |
 | rawMessage | `getRawMessage()` | `Object` | Raw JSON of the message as received from the server |
 
 ### Conditional Properties
@@ -21753,7 +21805,7 @@ The `type` field identifies the specific event (e.g., `"run_started"`, `"tool_ca
 | type | `getType()` | `string` | The event type identifier |
 | conversationId | `getConversationId()` | `string` | The conversation ID associated with the event |
 | messageId | `getMessageId()` | `string` | The message ID associated with the event |
-| parentMessageId | `getParentMessageId()` | `string` | The parent message ID (if in a thread) |
+| parentId | `getParentId()` | `string` | The parent message ID (if in a thread) |
 | data | `getData()` | `object` | Additional event-specific data |
 | data.timestamp | `getTimestamp()` | `number` | Timestamp of the event |
 | data.runId | `getRunId()` | `string` | The run ID of the agent execution |
@@ -21898,7 +21950,6 @@ These properties may or may not be populated depending on the method or request 
 | unreadMessageCount | `getUnreadMessageCount()` | `number` | Number of unread messages in the conversation |
 | unreadMentionsCount | `getUnreadMentionsCount()` | `number` | Number of unread mentions in the conversation |
 | lastReadMessageId | `getLastReadMessageId()` | `string` | ID of the last message read by the logged-in user |
-| latestMessageId | `getLatestMessageId()` | `string` | ID of the latest message in the conversation |
 | tags | `getTags()` | `string[]` | Tags associated with the conversation |
 
 ***
