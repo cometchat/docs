@@ -577,8 +577,9 @@ function units(md, { base, page, side }) {
     return u.href;
   };
   // Blockquote levels are presentation here (callouts, tabs, accordions and cards are all blockquotes on the served
-  // side): strip them, then read the fences with the shared extractor.
-  const lines = md.split('\n').map((l) => l.replace(/^(\s*>\s?)+/, ''));
+  // side): strip them from prose, then read the fences with the shared extractor.
+  const original = md.split('\n');
+  const lines = original.map((l) => l.replace(/^(\s*>\s?)+/, ''));
   const { blocks } = extractSnippets(lines.join('\n'), page);
   const out = [];
   const line = (s) => {
@@ -625,13 +626,27 @@ function units(md, { base, page, side }) {
     flush();
     return units;
   };
-  // Code keeps every character; only each line's indentation and trailing space, and blank lines, are presentation
-  // (the site drops a block's indentation in some tabs).
-  const code = (c) => c.split('\n').map((l) => l.trim()).filter(Boolean).join('\n');
+  // Code is compared byte for byte: indentation, blank lines and trailing space included (whitespace in a template
+  // string or heredoc is a runtime value); only line endings and one final newline are normalised. A code line loses only its container's prefix, the text before
+  // the opening fence's backticks (`> `, `   > `, an indent), never a `>` of its own.
+  const unprefix = (line, prefix) => {
+    let i = 0;
+    for (const c of prefix) {
+      if (line[i] === c) i++;
+      else if (c !== ' ' && c !== '\t') return line;
+    }
+    return line.slice(i);
+  };
+  const code = (b) => {
+    const opening = original[b.startLine - 1];
+    const prefix = opening.slice(0, opening.indexOf('`'));
+    // Byte for byte, except line endings and one final newline.
+    return original.slice(b.startLine, b.endLine - 1).map((l) => unprefix(l.replace(/\r$/, ''), prefix)).join('\n').replace(/\n$/, '');
+  };
   let li = 0;
   for (const b of blocks) {
     out.push(...prose(lines.slice(li, b.startLine - 1)));
-    out.push({ language: b.language, code: code(b.code) });
+    out.push({ language: b.language, code: code(b) });
     li = b.endLine;
   }
   out.push(...prose(lines.slice(li)));

@@ -408,13 +408,37 @@ test('compareMarkdown keeps inline code, spaces inside code and table cells as c
   assert.equal(cmp('Use `a || b` here.', 'Use `a || b` here.'), true);
   assert.equal(cmp('Use `"a  b"` here.', 'Use `"a b"` here.'), false, 'inline spacing');
   assert.equal(cmp('| `a || b` | x |', '| `a b` | x |'), false, 'inline code in a cell');
-  // Inside a block, spaces within a line are content; indentation and blank lines are presentation.
+  // Inside a block every character is content.
   assert.equal(cmp('```js\nconst s = "a  b";\n```', '```js\nconst s = "a b";\n```'), false, 'code string spacing');
   assert.equal(cmp('```js\nif (a || b) {}\n```', '```js\nif (a b) {}\n```'), false, 'code operator');
-  assert.equal(cmp('```js\nf({\n  a: 1,\n});\n```', '```js theme={null}\nf({\na: 1,\n});\n```'), true, 'indentation');
+  assert.equal(cmp('```js\nf({\n  a: 1,\n});\n```', '```js theme={null}\nf({\na: 1,\n});\n```'), false, 'indentation');
+  assert.equal(cmp('```js\nf({\n  a: 1,\n});\n```', '```js theme={null}\nf({\n  a: 1,\n});\n```'), true, 'fence options only');
   // Table cells keep their boundaries.
   assert.equal(cmp('| A | B |\n| --- | --- |\n| one two | three |', '| A | B |\n| - | - |\n| one | two three |'), false, 'moved between cells');
   assert.equal(cmp('| A | B |\n| --- | --- |\n| one | two |', '| A | B | C |\n| - | - | - |\n| one | two | |'), false, 'an added column');
   assert.equal(cmp('| A | B |\n| --- | --- |\n| one<br/>two | `x` |', '| A | B |\n| - | - |\n| one two | `x` |'), true, '<br/> and separators');
   assert.equal(cmp('| A |\n| --- |\n| [x](/a) |', '| A |\n| - |\n| [x](/a.md) |'), true, 'a link in a cell');
+});
+
+test('compareMarkdown keeps whitespace inside template strings and heredocs', () => {
+  const cmp = (a, b) => compareMarkdown(`# T\n\n${a}`, `# T\n\n${b}`, { base: BASE, page: PAGE }).equal;
+  const tpl = (body) => `\`\`\`js\nconst text = \`\n${body}\n\`;\n\`\`\``;
+  assert.equal(cmp(tpl('  A\n  B'), tpl('  A\n  B')), true);
+  assert.equal(cmp(tpl('  A\n  B'), tpl('A\nB')), false, 'template string indentation');
+  assert.equal(cmp(tpl('A\n\nB'), tpl('A\nB')), false, 'a blank line inside a template string');
+  assert.equal(cmp(tpl('A  '), tpl('A')), false, 'trailing space inside a template string');
+  // Only line endings and one final newline are normalised.
+  assert.equal(cmp('```js\r\nconst s = `\r\n  A\r\n`;\r\n```', '```js\nconst s = `\n  A\n`;\n```'), true, 'line endings');
+  assert.equal(cmp('```js\na();\n\n```', '```js\na();\n```'), true, 'one final newline');
+  assert.equal(cmp('```js\na();\n\n\n```', '```js\na();\n```'), false, 'two final newlines');
+  const heredoc = (body) => `\`\`\`bash\ncat <<EOF > notes.txt\n${body}\nEOF\n\`\`\``;
+  assert.equal(cmp(heredoc('    indented\nline'), heredoc('indented\nline')), false, 'heredoc indentation');
+  assert.equal(cmp(heredoc('one\n\ntwo'), heredoc('one\ntwo')), false, 'a blank line inside a heredoc');
+  assert.equal(cmp(heredoc('\tTab'), heredoc('Tab')), false, 'a tab inside a heredoc');
+  // A code line loses only its container's prefix: a callout's or tab's `> `, or a step's indent.
+  assert.equal(cmp('> **Note**\n>\n> ```js\n> const s = `\n>   A\n>\n> `;\n> ```', '> [!NOTE]\n>\n> ```js theme={null}\n> const s = `\n>   A\n>\n> `;\n> ```'), true, 'in a callout');
+  assert.equal(cmp('> **Note**\n>\n> ```js\n> const s = `\n>   A\n> `;\n> ```', '> [!NOTE]\n>\n> ```js theme={null}\n> const s = `\n> A\n> `;\n> ```'), false, 'indentation in a callout');
+  assert.equal(cmp('1. **S**\n\n   ```bash\n   cat <<EOF\n     two\n   EOF\n   ```', '**1. S**\n\n```bash theme={null}\ncat <<EOF\n  two\nEOF\n```'), true, 'in a step');
+  assert.equal(cmp('**T**\n\n```bash\necho\n> out.txt\n```', '> [tab] T\n>\n> ```bash theme={null}\n> echo\n> out.txt\n> ```'), false, 'a > of the code itself');
+  assert.equal(cmp('**T**\n\n```bash\necho\n> out.txt\n```', '> [tab] T\n>\n> ```bash theme={null}\n> echo\n> > out.txt\n> ```'), true, 'a > of the code inside a served tab');
 });

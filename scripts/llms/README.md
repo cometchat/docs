@@ -176,8 +176,11 @@ presentation only:
   hosting footer;
 - whitespace between words, blockquote markers, bullet markers (`-`, `*`), `**`/`__` and `*`/`_` emphasis, table
   separator rows, `<br/>`, backslash escapes outside code, a lone `:` (a card is served as its link, then its text);
-- in a code block, each line's indentation and trailing space, and blank lines (the site drops a block's indentation
-  in some tabs); every other character, spaces inside a line included, is compared;
+- in a code block, only the container's prefix on each line (the text before the opening fence's backticks: `> `,
+  an indent), the fence options, line endings and one final newline; the code is otherwise compared byte for byte,
+  indentation, blank lines and trailing space included, since whitespace in a template string or heredoc is a
+  runtime value. Where the site renders a block differently, the MDX is the reference: the difference is recorded
+  as a deviation when our output equals the source, and fixed in the converter when it does not;
 - the served wrappers `[tab]`, `[accordion]`, `[card]`, and `[!NOTE]`, `[!WARNING]`, `[!TIP]` against our
   `**Note**`, `**Warning**`, `**Tip**` (`<Info>` is served as `[!NOTE]`); a step served as `**1. Title**` against
   `1. **Title**`; `theme={null}` on served fences (not compared: fence options);
