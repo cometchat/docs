@@ -1,0 +1,173 @@
+---
+title: "Upload files"
+sidebarTitle: "Upload files"
+description: "Upload files with progress, remove and retry in the CometChat Flutter SDK, then send them as attachments."
+---
+
+Upload files before you send them, so that you can show progress per file and let the user remove or retry one.
+
+```dart
+class ComposerUploads extends UploadFileListener {
+  ComposerUploads(this.receiverUid)
+      : request = CometChat.createUploadFileRequest(
+            receiverUid, CometChatReceiverType.user);
+
+  final String receiverUid;
+  final UploadFileRequest request;
+
+  void addPhoto(String fileId, String path, int size) => request
+      .uploadAttachment(fileId, UploadFile.fromPath(path, size: size), this);
+
+  @override
+  void onFileProgress(String fileId, int loaded, int total, int percent) =>
+      debugPrint('$fileId: $percent%');
+
+  @override
+  void onFileUploaded(String fileId, Attachment attachment) =>
+      debugPrint('$fileId is ready');
+
+  Future<void> send() async {
+    await CometChatClient.sendMediaMessage(MediaMessage(
+      receiverUid: receiverUid,
+      receiverType: CometChatReceiverType.user,
+      type: CometChatMessageType.image,
+      attachments: request.getAttachments(),
+    ));
+    request.clearAll(); // release the batch
+  }
+}
+```
+
+A request belongs to one conversation and holds one batch. You choose each `fileId`, and every callback repeats it, so you can match it to a row in your UI. The send is quick, because the files are already uploaded.
+
+If you don't need progress, pass `file:` or `files:` to [`sendMediaMessage()`](/sdk/flutter/v6/send-message#media-message) instead.
+
+## Add files
+
+```dart
+request.uploadAttachments([
+  UploadAttachment('img1', UploadFile.fromPath('/path/one.jpg', size: 482113)),
+  UploadAttachment('img2', UploadFile.fromPath('/path/two.jpg', size: 512004)),
+], listener);
+```
+
+Call it again on the same request to add more files to the batch. On the web, or after a paste, build the file from bytes:
+
+```dart
+final file = UploadFile.fromBytes(bytes, name: 'photo.jpg', mimeType: 'image/jpeg');
+```
+
+<Warning>
+`size` must be right. Storage accepts a difference of at most 10%, and a file with no size is rejected.
+</Warning>
+
+Set these before the first upload. Later they throw.
+
+| Method | Default | What it does |
+| --- | --- | --- |
+| `setConcurrency(int)` | `1` | How many files upload at once |
+| `setBatchId(String)` | A new UUID | Uses your own batch ID |
+| `setParentMessageId(int)` | None | Marks the batch as a [thread](/sdk/flutter/v6/threaded-messages) reply |
+
+## Follow each file
+
+| Callback | Meaning | What to offer |
+| --- | --- | --- |
+| `onFileProgress(fileId, loaded, total, percent)` | Uploading | A progress bar |
+| `onFileUploaded(fileId, attachment)` | Done | Nothing |
+| `onFileError(fileId, error)` | Rejected. It will never succeed as it is. | Remove |
+| `onFileFailure(fileId, error)` | Failed for now | Retry or remove |
+| `onComplete(result)` | Nothing is uploading any more. `result` has `successful`, `rejected` and `failed`. | Enable Send |
+
+Override only the callbacks you need.
+
+## Retry, remove and clear
+
+```dart
+request.retryAttachment('img1'); // after onFileFailure
+request.removeAttachment('img2'); // in any state
+request.clearAll(); // the user closed the composer, or the message was sent
+```
+
+## Read the limits
+
+```dart
+final maxFiles = CometChat.getMaxAttachmentCount(); // 10 by default
+final maxBytes = CometChat.getMaxAttachmentSize(); // 100 MB by default
+```
+
+Limit your file picker with them, so that users don't choose files that are then refused.
+
+## Send a mix of files
+
+`type` decides how the receiving app shows the message. If the user picks photos and documents, send one message per kind.
+
+## Error codes
+
+| Code | Callback | Retry? | Meaning |
+| --- | --- | --- | --- |
+| `ERR_FILE_SIZE_EXCEEDED` | `onFileError` | No | The file is too large |
+| `ERR_FILE_COUNT_EXCEEDED` | `onFileError` | No | The batch is full |
+| `ERR_INVALID_FILE_OBJECT` | `onFileError` | No | No size, or the file can't be read |
+| `ERR_S3_UPLOAD_FAILED` | `onFileFailure` | Yes | Storage refused the upload |
+| `ERR_CONNECTION` | `onFileFailure` | Yes | The network failed |
+
+A file that makes no progress for 30 seconds fails, and can be retried.
+
+## Restore a batch after a restart
+
+With [offline support](/sdk/flutter/v6/offline-overview) on, the batch and its files are kept on the device. It never continues by itself:
+
+```dart
+final saved = await CometChatClient.getExistingUploadFileRequest(
+  'cometchat-uid-1',
+  CometChatReceiverType.user,
+);
+if (saved != null) {
+  saved.addUploadListener(listener);
+  for (final file in saved.getFiles()) {
+    if (file.state == UploadFileState.failed) saved.retryAttachment(file.fileId);
+  }
+}
+```
+
+It returns `null` when nothing was kept. Pass `parentMessageId:` for a thread's composer. Each file from `getFiles()` has `fileId`, `name`, `size`, `mimeType`, `state`, `attachment`, `errorMessage` and `localCopyPath`. After a restart, `state` is `uploaded` or `failed`.
+
+Without offline support, the batch is gone when the app closes.
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | `cometchat_sdk` · `import 'package:cometchat_sdk/cometchat_sdk.dart';` |
+| Methods | `CometChat.createUploadFileRequest(String receiverId, String receiverType, {int? parentMessageId})` → `UploadFileRequest` |
+|  | `CometChatClient.getExistingUploadFileRequest(String receiverId, String receiverType, {int? parentMessageId})` → `Future<UploadFileRequest?>` |
+|  | `CometChat.getMaxAttachmentCount()` → `int` |
+|  | `CometChat.getMaxAttachmentSize()` → `int` (bytes) |
+| Prerequisites | A logged-in user. |
+| Limits and defaults | 10 files and 100 MB per file by default, from the `file.count.max` and `file.size.max` settings. |
+| Errors | Upload errors reach `onFileError()` or `onFileFailure()`. |
+| Related | [Send a message](/sdk/flutter/v6/send-message#media-message) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Send a message" icon="paper-plane" href="/sdk/flutter/v6/send-message">
+    Send text, media, custom and interactive messages with the CometChat Flutter SDK
+  </Card>
+  <Card title="Threaded messages" icon="comments" href="/sdk/flutter/v6/threaded-messages">
+    Reply in a thread, load a thread and hide replies from the main chat with the CometChat Flutter SDK
+  </Card>
+  <Card title="Send while offline" icon="paper-plane" href="/sdk/flutter/v6/offline-send">
+    Queue messages without a connection, show their status, and retry or discard them with the CometChat Flutter SDK
+  </Card>
+  <Card title="Media caching" icon="image" href="/sdk/flutter/v6/offline-media-caching">
+    Keep photos and files on the device and download them on demand with the CometChat Flutter SDK
+  </Card>
+</CardGroup>

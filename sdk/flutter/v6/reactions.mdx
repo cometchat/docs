@@ -1,0 +1,186 @@
+---
+title: "Reactions"
+sidebarTitle: "Reactions"
+description: "Add and remove emoji reactions, list who reacted, and get reaction events with the CometChat Flutter SDK."
+---
+
+Add an emoji to a message, or take it away again:
+
+```dart
+Future<void> toggleReaction(BaseMessage message, String emoji) async {
+  final mine = message.reactions
+      .any((r) => r.reaction == emoji && r.reactedByMe == true);
+  final change = mine ? CometChat.removeReaction : CometChat.addReaction;
+
+  await change(
+    message.id,
+    emoji,
+    onSuccess: (updated) => debugPrint('${updated.reactions.length} emojis'),
+    onError: (e) => debugPrint('Not changed: ${e.code}'),
+  );
+}
+```
+
+`onSuccess` gets the message with its new reactions. Put it in your list in place of the old one.
+
+These calls are on `CometChat`, not on `CometChatClient`: they don't throw. When one fails, `onError` runs and the call returns `null`. Both need a connection, also with [offline support](/sdk/flutter/v6/offline-send#limits) on.
+
+## Show the reactions
+
+`message.reactions` has one `ReactionCount` for each emoji, and is empty when nobody reacted:
+
+```dart
+Widget reactionRow(BaseMessage message) => Wrap(
+      spacing: 8,
+      children: [
+        for (final r in message.reactions)
+          Text(
+            '${r.reaction} ${r.count}',
+            style: TextStyle(
+              fontWeight:
+                  r.reactedByMe == true ? FontWeight.bold : FontWeight.normal,
+            ),
+          ),
+      ],
+    );
+```
+
+## Get reaction events
+
+Reactions arrive in the [`MessageListener`](/sdk/flutter/v6/entity-listeners#message-events). `CometChatHelper.updateMessageWithReactionInfo()` applies one to the message in your list:
+
+```dart
+class ReactionEvents with MessageListener {
+  ReactionEvents(this.messages, this.onChanged);
+
+  final List<BaseMessage> messages; // the messages on screen
+  final VoidCallback onChanged; // for example, () => setState(() {})
+
+  @override
+  void onMessageReactionAdded(ReactionEvent reactionEvent) =>
+      _apply(reactionEvent, ReactionAction.reactionAdded);
+
+  @override
+  void onMessageReactionRemoved(ReactionEvent reactionEvent) =>
+      _apply(reactionEvent, ReactionAction.reactionRemoved);
+
+  Future<void> _apply(ReactionEvent event, String action) async {
+    final reaction = event.reaction;
+    if (reaction == null) return;
+    final i = messages.indexWhere((m) => m.id == reaction.messageId);
+    if (i == -1) return; // a message of another chat, or not loaded
+    await CometChatHelper.updateMessageWithReactionInfo(
+        messages[i], reaction, action);
+    onChanged();
+  }
+}
+
+void watchReactions(ReactionEvents events) =>
+    CometChat.addMessageListener('chat-reactions', events);
+
+void stopWatchingReactions() =>
+    CometChat.removeMessageListener('chat-reactions');
+```
+
+- Reactions made on this device don't arrive here. Use the message from `onSuccess`. Reactions that the same user makes on another device do arrive.
+- The helper changes the message you pass and adds or subtracts one. Call it **once per event**: with two listeners on the same list, each reaction counts twice.
+- Check that the screen is still open before `setState()`. See the [listener rules](/sdk/flutter/v6/all-real-time-listeners#rules).
+
+## List who reacted
+
+```dart
+final request = ReactionsRequestBuilder()
+    .setMessageId(103)
+    .setReaction('👍') // leave out for every emoji
+    .setLimit(30)
+    .build();
+
+final reactions = await request.fetchNext(
+  onSuccess: null,
+  onError: (e) => debugPrint('Not loaded: ${e.code}'),
+);
+for (final r in reactions) {
+  debugPrint('${r.reactedBy?.name}: ${r.reaction}');
+}
+```
+
+Call `fetchNext()` again on the same request for the next page. `fetchPrevious()` goes the other way.
+
+An empty list means that there are no more, **or that the call failed**. Only `onError` tells you which. This request has no `fetchNextPage()` or `streamNextPage()` yet.
+
+| Builder method | What it does |
+| --- | --- |
+| `setMessageId(int)` | The message. Required. |
+| `setReaction(String)` | Only this emoji |
+| `setLimit(int)` | Reactions per page: 10 by default, 1000 at most |
+
+### Show the cached page first
+
+With [offline support](/sdk/flutter/v6/offline-cached-data) on, pass a listener. It gets the page from the device and then the one from the server:
+
+```dart
+class WhoReacted extends ReactionFetchListener {
+  @override
+  void onCachedReactions(List<Reaction> reactions) =>
+      debugPrint('On the device: ${reactions.length}');
+
+  @override
+  void onServerReactions(List<Reaction> reactions) =>
+      debugPrint('From the server: ${reactions.length}');
+
+  @override
+  void onError(CometChatException error) =>
+      debugPrint('Not loaded: ${error.code}');
+}
+
+Future<void> loadReactions(int messageId) async {
+  await ReactionsRequestBuilder()
+      .setMessageId(messageId)
+      .build()
+      .fetchNext(onSuccess: null, onError: null, listener: WhoReacted());
+}
+```
+
+Use a separate request for each direction. One request caches only the direction it fetches first.
+
+## Find messages with reactions
+
+`setHasReactions(true)` on a `MessagesRequestBuilder` returns only messages that have a reaction. It is one of the [content filters](/sdk/flutter/v6/message-filtering-content).
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | `cometchat_sdk` · `import 'package:cometchat_sdk/cometchat_sdk.dart';` |
+| Methods | `CometChat.addReaction(int messageId, String reaction, {required onSuccess, required onError})` → `Future<BaseMessage?>` |
+|  | `CometChat.removeReaction(int messageId, String reaction, {required onSuccess, required onError})` → `Future<BaseMessage?>` |
+|  | `ReactionsRequest.fetchNext({required onSuccess, required onError, ReactionFetchListener? listener})` → `Future<List<Reaction>>`, and `fetchPrevious()` |
+|  | `CometChatHelper.updateMessageWithReactionInfo(BaseMessage baseMessage, Reaction messageReaction, String action)` → `Future<BaseMessage?>` |
+| Returns | The updated message, or `null` on a failure. The lists are empty on a failure. |
+| Prerequisites | A logged-in user. |
+| Limits and defaults | 10 reactions per page by default. A limit above 1000 becomes 1000. |
+| Errors | In `onError`: `ERROR_INVALID_MESSAGE_ID` without a message, `ERROR_NON_POSITIVE_LIMIT`, `ERROR_REQUEST_IN_PROGRESS` when a page is still loading, `ERR_CONNECTION`. |
+| Related | [Reaction classes](/sdk/flutter/v6/reference/auxiliary#reaction) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Mentions" icon="at" href="/sdk/flutter/v6/mentions">
+    Mention users in messages, and find messages with mentions, with the CometChat Flutter SDK
+  </Card>
+  <Card title="Receive messages" icon="inbox" href="/sdk/flutter/v6/receive-message">
+    Receive messages in real time and load message history with the CometChat Flutter SDK
+  </Card>
+  <Card title="Message, user and group listeners" icon="tower-broadcast" href="/sdk/flutter/v6/entity-listeners">
+    Callbacks for messages, conversations, users and groups in the CometChat Flutter SDK
+  </Card>
+  <Card title="Filter by content" icon="arrow-right" href="/sdk/flutter/v6/message-filtering-content">
+    Find messages with files, links or mentions with the CometChat Flutter SDK
+  </Card>
+</CardGroup>

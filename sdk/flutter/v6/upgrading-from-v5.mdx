@@ -1,0 +1,143 @@
+---
+title: "Upgrading from v5"
+sidebarTitle: "Upgrading from v5"
+description: "Move a Flutter app from CometChat Chat SDK v5 to v6 (beta): Android version, calls that throw, page methods, and members to replace."
+---
+
+v6 adds `CometChatClient`, whose methods throw instead of returning `null`. It raises the Android minimum to 7.0 and drops some members that v5 deprecated. Your v5 calls to `CometChat` mostly keep working, so you can move one screen at a time.
+
+```yaml pubspec.yaml
+dependencies:
+  cometchat_sdk: ^6.0.0-beta.1
+```
+
+<Warning>
+**Two things to check before you ship.** Android needs `minSdk` 24. And if your live app is on Chat SDK 5.0.5 or earlier, release a 5.1.x version first: see [how to avoid the one-time logout](#avoid-the-one-time-logout-on-android).
+</Warning>
+
+## If you use the UI Kit
+
+The [Flutter UI Kit](/ui-kit/flutter/overview) is built on Chat SDK v5. Stay on v5 until the kit's release notes say that it supports v6.
+
+## Android: `minSdk` 24
+
+| | v5 | v6 |
+| --- | --- | --- |
+| Android `minSdk` | 21 | 24 |
+| `flutter_secure_storage` | 10.1.0 or later | 11.1.0 or later |
+
+```kotlin android/app/build.gradle.kts
+android {
+    defaultConfig {
+        minSdk = 24
+    }
+}
+```
+
+An app that uses `flutter.minSdkVersion` needs no change. Phones on Android 5.0 to 6.0 can't install your v6 build.
+
+If your app uses `flutter_secure_storage` directly, read its [version 11 notes](https://pub.dev/packages/flutter_secure_storage/changelog): `encryptedSharedPreferences` and `sharedPreferencesName` are gone from `AndroidOptions`.
+
+### Avoid the one-time logout on Android
+
+An Android user who goes from a build with 5.0.5 or earlier straight to v6 is logged out once, because v6 can't read the old session format. No messages are lost. To avoid it, ship a build on 5.1.x, give users time to open it, and then move to v6. iOS isn't affected.
+
+## Calls that throw
+
+A v5 call returns `null` on failure and reports the error through `onError`. The `CometChatClient` method with the same name returns the result or throws.
+
+<Tabs>
+<Tab title="v6">
+```dart
+try {
+  final sent = await CometChatClient.sendMessage(message);
+  debugPrint('Sent ${sent.id}');
+} on CometChatException catch (e) {
+  debugPrint('Failed: ${e.code}');
+}
+```
+</Tab>
+<Tab title="v5">
+```dart
+final sent = await CometChat.sendMessage(
+  message,
+  onSuccess: (m) {},
+  onError: (e) => debugPrint('Failed: ${e.code}'),
+);
+if (sent == null) return;
+```
+</Tab>
+</Tabs>
+
+- `CometChatClient.getLoggedInUser()` still returns `null` when nobody is logged in.
+- `createGroupWithMembers()` returns the group and the result for each member together, as `({Group group, Map<String, String> members})`.
+- These stay on `CometChat`, with callbacks: `init()`, `logout()`, `deleteMessage()`, `leaveGroup()`, `deleteGroup()`, `deleteConversation()`, `markAsRead()`, `markAsDelivered()`, `sendTransientMessage()`, `addReaction()`, `removeReaction()`, `connect()`, `disconnect()`, `ping()`, all listener methods and the offline controls.
+
+<Warning>
+**Queued sends:** if your app passes a `listener:` to a send so that offline support queues it, keep passing it to `CometChatClient`. A send without a listener is never queued. With a listener, `ERR_CONNECTION` means the message is waiting: don't send it again. See [Send while offline](/sdk/flutter/v6/offline-send).
+</Warning>
+
+## Page methods
+
+Every list request has a method that throws, next to the v5 one.
+
+| v5 | v6, server page | v6, cached page first |
+| --- | --- | --- |
+| `fetchNext()` | `fetchNextPage()` | `streamNextPage()` |
+| `fetchPrevious()` | `fetchPreviousPage()` | `streamPreviousPage()` |
+
+The stream methods replace the `…FetchListener` classes when offline support is on. Each page says whether it came from the cache or the server. See [Show cached data](/sdk/flutter/v6/offline-cached-data). `NotificationCategoriesRequest` has `fetchNextPage()` only. [`ReactionsRequest`](/sdk/flutter/v6/reactions#list-who-reacted) has neither yet: keep `fetchNext()` and `fetchPrevious()`.
+
+## Members to replace
+
+| Stop using | Use instead |
+| --- | --- |
+| `CometChat.getSettingsAuthKey()` | Nothing. Keep the Auth Key out of the app. |
+| `CometChat.getConversationFromMessage(message)` | `CometChatClient.getConversationFromMessage(message)` |
+| `CometChat.sendMessageWithListener(message, listener: l)` | `sendMessage(message, listener: l)`, or the media, custom or interactive version |
+| `CometChat.loadPubspecYaml()` | `rootBundle.loadString('pubspec.yaml')` from `package:flutter/services.dart` |
+| `CometChat.initializetestmessageStream()`, `setPlatformParams()`, `joinedAtForSession()` | Delete the call. They did nothing useful. |
+| `CometChat.createUser(user, authKey)` | [Create the user](/rest-api/users/create) from your server. The method is deprecated and still works, but it needs a key in the app. |
+| `CometChat.updateUser(user, apiKey)` | `CometChatClient.updateCurrentUserDetails(user)` for the logged-in user. For anyone else, the [REST API](/rest-api/users/update) from your server. Deprecated and still works. |
+| `initiateCall()`, `acceptCall()`, `rejectCall()`, `endCall()` | The [Calls SDK](/sdk/flutter/v6/calling-overview). They are deprecated and still work. |
+
+## Changes the compiler won't show you
+
+- **`toJson()` writes seconds.** Dates in `toJson()` output of messages, users and groups are now Unix seconds, not milliseconds. If your app reads them, multiply by 1000. `fromMap()` still reads maps that older versions wrote.
+- **Region.** `init()` accepts any region that isn't empty. A mistyped region now fails when the SDK connects, not in `init()`.
+- **`setup_web` checks its downloads.** It stops when it has no checksum for your `drift` or `sqlite3` version. See [Platform setup](/sdk/flutter/v6/platform-setup#web).
+- **Extending `CometChat` or `CometChatHelper` is deprecated.** Call their methods instead. A later major version makes them final.
+
+## Test the upgrade
+
+1. Install your live build, log in, and update it to the v6 build. The user is still logged in.
+2. Send a text and a photo, and receive both on another device.
+3. Turn the network off, send a message, close the app, open it, and turn the network on. With offline support, the message is sent once.
+4. Send to a user who doesn't exist. Your error handling shows the failure.
+5. Scroll a long chat to its beginning. No page repeats and none is missing.
+6. Log out and log in as another user. Nothing of the first user is visible.
+7. Turn the network off and sign out of your app, so that the logout fails. Turn it on, restart, and sign in as another user. Only the second user's chats show.
+8. Build a release for every platform you ship, not only debug.
+
+## Coming from v4
+
+Move to v5 first with the [v4 to v5 guide](/sdk/flutter/upgrading-from-v4-guide), then follow this page.
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Setup" icon="gear" href="/sdk/flutter/v6/setup-sdk">
+    Install the CometChat Flutter SDK v6 (beta) and initialize it with your App ID and region
+  </Card>
+  <Card title="Error codes" icon="triangle-exclamation" href="/sdk/flutter/v6/error-codes">
+    The error codes of the CometChat Flutter SDK, what they mean, and what to do about them
+  </Card>
+  <Card title="Show cached data" icon="bolt" href="/sdk/flutter/v6/offline-cached-data">
+    Show the cached page at once and replace it with the server's page, with the CometChat Flutter SDK
+  </Card>
+  <Card title="Send a message" icon="paper-plane" href="/sdk/flutter/v6/send-message">
+    Send text, media, custom and interactive messages with the CometChat Flutter SDK
+  </Card>
+</CardGroup>

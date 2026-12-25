@@ -1,0 +1,167 @@
+---
+title: "Send while offline"
+sidebarTitle: "Send while offline"
+description: "Queue messages without a connection, show their status, and retry or discard them with the CometChat Flutter SDK."
+---
+
+Pass a `MessageSentListener` to the send. If there is no connection, the message waits on the device and goes out on reconnect, even after the app was closed.
+
+```dart
+class SendStatus extends MessageSentListener {
+  SendStatus(this.onChanged);
+  final void Function(BaseMessage message) onChanged;
+
+  @override
+  void onMessagePending(BaseMessage message) => onChanged(message);
+
+  @override
+  void onMessageSent(BaseMessage message) => onChanged(message);
+
+  @override
+  void onError(CometChatException e) => debugPrint('Send: ${e.code}');
+}
+
+Future<void> send(TextMessage message, SendStatus status) async {
+  try {
+    await CometChatClient.sendMessage(message, listener: status);
+  } on CometChatException catch (e) {
+    if (e.code == 'ERR_CONNECTION') return; // waiting: don't send it again
+    debugPrint('Not sent: ${e.code}');
+  }
+}
+```
+
+All four send methods take a `listener`. A send without one is never queued.
+
+<Warning>
+`ERR_CONNECTION` is not a failure here. The message is waiting and will be sent. If your app sends it again, the other person gets it twice.
+</Warning>
+
+## Show the status
+
+Match the message to its row by `localMessageId`. The SDK sets it before `onMessagePending` fires, and it never changes.
+
+| `status` | Show |
+| --- | --- |
+| `CometChatMessageStatus.pending`, `.sending` | A clock |
+| `CometChatMessageStatus.sent`, `.delivered`, `.read` | Ticks |
+| `CometChatMessageStatus.failed` | A retry button |
+
+Read the status from the message that a callback gives you. The object that you passed to the send isn't updated.
+
+## Watch the whole queue
+
+A send's own listener is gone after a restart. This one sees every queued message:
+
+```dart
+class OutboxWatcher extends OfflineMessageListener {
+  @override
+  void onOutboxMessagePending(BaseMessage message) {}
+
+  @override
+  void onOutboxMessageSent(BaseMessage message) =>
+      debugPrint('${message.localMessageId} is sent as ${message.id}');
+
+  @override
+  void onOutboxMessageFailed(BaseMessage message, MessageFailureReason reason) =>
+      debugPrint('${message.localMessageId} failed: $reason');
+}
+
+void watchOutbox() =>
+    CometChat.addOfflineMessageListener('outbox', OutboxWatcher());
+
+void stopWatchingOutbox() => CometChat.removeOfflineMessageListener('outbox');
+```
+
+Every real failure reaches `onOutboxMessageFailed`.
+
+| Reason | Meaning | Retry? |
+| --- | --- | --- |
+| `transient` | The server had a problem, or 5 reconnects brought no answer | Yes |
+| `permanent` | The server refused the message, or its file couldn't be copied or is gone | No |
+| `queueFull` | Too many messages are waiting, so this one wasn't accepted | Send it again later |
+| `queueOverflow` | It was removed to make room for a newer one | Send it again |
+| `byteOverflow` | Its file is larger than the whole media cache | No |
+| `discarded` | The chat was left or deleted, or the cache was cleared | No |
+
+## Load waiting messages
+
+After a restart, add the messages that weren't sent yet to the open chat:
+
+```dart
+final waiting = await CometChat.getPendingMessages();
+for (final m in waiting) {
+  debugPrint('${m.receiverUid}: ${m.status}');
+}
+```
+
+The list has pending, sending and failed messages of all chats.
+
+## Retry and discard
+
+A failed message stays on the device until the user decides.
+
+```dart
+await CometChat.retryMessage(localMessageId, listener: status);
+
+await CometChat.retryAllFailedMessages(); // only the transient failures
+
+await CometChat.discardLocalMessage(
+  localMessageId,
+  onSuccess: (_) => debugPrint('Discarded'),
+  onError: (e) => debugPrint('Not discarded: ${e.code}'),
+);
+```
+
+| Code | Meaning |
+| --- | --- |
+| `ERROR_OFFLINE_MESSAGE_IN_FLIGHT` | It is being sent right now |
+| `ERROR_OFFLINE_MESSAGE_NOT_FOUND` | It was sent already, or was never queued |
+| `ERROR_OFFLINE_MESSAGE_PERSIST_FAILED` | The cache was busy. Try again. |
+| `ERROR_OFFLINE_DISABLED` | Offline support isn't running |
+
+## Limits
+
+- 50 messages can wait by default. Then a new send is refused with `ERROR_OUTBOX_OVERFLOW`. Change `maxPendingMessages`, or set `pendingQueueOverflowPolicy` to `dropOldest` to drop the oldest one instead.
+- A refused message isn't kept anywhere, so keep its text on screen.
+- With `autoSendPendingOnReconnect: false`, nothing goes out by itself. A send without a connection fails as `transient`, and you call `retryMessage()`.
+- **Logging out deletes waiting messages.** Check `getPendingMessages()` and ask the user first.
+- Edits, deletes, reactions, pins and read marks are never queued.
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | `cometchat_sdk` · `import 'package:cometchat_sdk/cometchat_sdk.dart';` |
+| Methods | `CometChatClient.sendMessage(TextMessage message, {MessageSentListener? listener})` → `Future<TextMessage>`, and the media, custom and interactive versions |
+|  | `CometChat.getPendingMessages()` → `Future<List<BaseMessage>>` |
+|  | `CometChat.retryMessage(String localMessageId, {required MessageSentListener listener})` → `Future<void>` |
+|  | `CometChat.retryAllFailedMessages()` → `Future<void>` |
+|  | `CometChat.discardLocalMessage(String localMessageId, {required onSuccess, required onError})` → `Future<void>` |
+| Prerequisites | [Offline support](/sdk/flutter/v6/offline-enable) turned on, and a logged-in user. |
+| Limits and defaults | 50 waiting messages by default, 100 at most. |
+| Errors | `ERR_CONNECTION` means that the message is waiting. `ERROR_OUTBOX_OVERFLOW`, `ERROR_OUTBOX_BYTE_OVERFLOW` and `ERROR_OUTBOX_MEDIA_COPY_FAILED` mean that it wasn't accepted. |
+| Related | [Offline reference](/sdk/flutter/v6/offline-reference) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Send a message" icon="paper-plane" href="/sdk/flutter/v6/send-message">
+    Send text, media, custom and interactive messages with the CometChat Flutter SDK
+  </Card>
+  <Card title="Stay in sync" icon="rotate" href="/sdk/flutter/v6/offline-sync">
+    Follow the catch-up after a reconnect, start one yourself, and manage the cache with the CometChat Flutter SDK
+  </Card>
+  <Card title="Upload files" icon="cloud-arrow-up" href="/sdk/flutter/v6/upload-files">
+    Upload files with progress, remove and retry in the CometChat Flutter SDK, then send them as attachments
+  </Card>
+  <Card title="Offline reference" icon="book" href="/sdk/flutter/v6/offline-reference">
+    Every option, method, enum and error code of offline support in the CometChat Flutter SDK
+  </Card>
+</CardGroup>
