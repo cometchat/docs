@@ -176,6 +176,8 @@ is stale and the file is kept, on the committed file; that file's bytes are not 
   `llms-index.mdx`, and a `platformFiles` trail with no line of its own in the root index is an error.
 - An entry with a `version` holds that version's pages instead of the current one's, for a beta that isn't the default
   yet. Its files are linked on that version's `extraIndexes` line.
+- `omitFromDescriptions` lists phrases that most of a platform's page descriptions repeat. Its `llms.txt` leaves them
+  out, to stay under the 20,000-byte limit; the pages and every other file keep them.
 - An `llms-*.mdx` index page that `docs.json` redirects is retired: it is not required in `indexes` or
   `llms-index.mdx` and not listed under "Product indexes", and its links are not checked. Wiring it in `indexes` or
   `extraIndexes`, or linking it from `llms-index.mdx`, is an error: link the destination.

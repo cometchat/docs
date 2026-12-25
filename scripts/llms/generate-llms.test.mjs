@@ -8,7 +8,7 @@ import path from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { parseFrontmatter, collectSections, collectPlatformPages, oneLine, build, fullFileState, registeredOutputs } from './generate-llms.mjs';
+import { parseFrontmatter, collectSections, collectPlatformPages, oneLine, withoutPhrases, build, fullFileState, registeredOutputs } from './generate-llms.mjs';
 import { checkCorpus, checkServedFile } from './check-full-corpus.mjs';
 import { validateFacts, formatFact } from './facts.mjs';
 
@@ -660,6 +660,14 @@ test('real JavaScript index matches an independent navigation fixture in exact o
   assertCurrentOrStale(root, 'sdk/javascript/v5/llms.txt', text);
 });
 
+test('omitFromDescriptions cuts a phrase only where a clause ends', () => {
+  const phrases = ['with the X SDK'];
+  assert.equal(withoutPhrases('Edit messages with the X SDK.', phrases), 'Edit messages.');
+  assert.equal(withoutPhrases('Send with the X SDK, and wait.', phrases), 'Send, and wait.');
+  assert.equal(withoutPhrases('Learn with the X SDK docs.', phrases), 'Learn with the X SDK docs.');
+  assert.equal(withoutPhrases('Edit messages with the X SDK.'), 'Edit messages with the X SDK.');
+});
+
 // ---- registered platform full-text file ----
 
 const FULL = 'platform/llms-full.txt';
@@ -961,7 +969,7 @@ test('real JavaScript full-text file: the recorded pages in navigation order, ma
   }
   // A list of the pages that are not included appears nowhere: the only page list is the record of included pages.
   assert.deepEqual(Object.keys(config).filter((k) => /exclu|skip|omit|left/i.test(k)), []);
-  for (const spec of Object.values(config.platformFiles)) assert.deepEqual(Object.keys(spec).sort(), ['facts', 'folder', 'rules', 'summary', 'title', 'version']);
+  for (const spec of Object.values(config.platformFiles)) assert.deepEqual(Object.keys(spec).sort(), ['facts', 'folder', 'omitFromDescriptions', 'rules', 'summary', 'title', 'version']);
 });
 
 test('real JavaScript full-text file: known lines sit in their own page sections', (t) => {
