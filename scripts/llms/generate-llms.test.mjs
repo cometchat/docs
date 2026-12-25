@@ -654,6 +654,7 @@ test('real JavaScript index matches an independent navigation fixture in exact o
     const indexText = fs.readFileSync(oldIndex, 'utf8');
     assert.doesNotMatch(indexText, /never read a\s+package/i);
     assert.match(indexText, /never answer API(s| questions)\s+from memory/i);
+    for (const p of expected) assert.ok(indexText.includes(`(/${p})`), `the hand-written index misses ${p}`);
   }
   assert.doesNotMatch(text, /```/);
   assert.equal(fs.readFileSync(path.join(root, 'sdk/javascript/v5/llms.txt'), 'utf8'), text);
