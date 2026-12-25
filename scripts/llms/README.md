@@ -202,9 +202,8 @@ production. `--file <corpus.txt>` checks a local corpus only.
 
 `.github/workflows/llms-regenerate.yml` runs `node scripts/llms/generate-llms.mjs` after a merge to `main` that
 touches a page, `docs.json`, a JSON config, a generated llms file or `scripts/llms/`, and opens one pull request
-from `docs/llms-regenerate` with `llms.txt`, `llms-pages.mdx`, `sdk/javascript/v5/llms.txt` and
-`sdk/javascript/v5/llms-full.txt`. The platform `llms.txt` is regenerated every time. The `llms-full.txt` is regenerated
-when it has no record or its record is still valid; otherwise the run exits 2, the step warns and the other files
+from `docs/llms-regenerate` with `llms.txt`, `llms-pages.mdx` and each registered platform's `llms.txt` and
+`llms-full.txt`. A platform's `llms.txt` is regenerated every time. Its `llms-full.txt` is regenerated when it has no record or its record is still valid; otherwise the run exits 2, the step warns and the other files
 are still committed. Exit 1 (a structural error, including a broken link in a kept full-text file) fails the job.
 `.github/workflows/llms-check.yml` and `llms-full-corpus.yml` run on pull requests that change any `llms.txt` or
 `llms-full.txt`; the generator tests fail when a registered file is missing from those path filters or from

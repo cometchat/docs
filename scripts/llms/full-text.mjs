@@ -392,9 +392,8 @@ function convertBody(text, ctx) {
         if (closing) continue;
         if (typeof attrs.src !== 'string') fail(line, '<img> without src');
         const alt = typeof attrs.alt === 'string' ? attrs.alt : '';
-        flush();
+        // The text on the same line, such as a table row, stays on one line with the image.
         addText(line, `![${alt}](${resolve(attrs.src)})`);
-        flush();
         continue;
       }
     }
