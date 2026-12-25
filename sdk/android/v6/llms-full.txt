@@ -554,12 +554,17 @@ fun openSession(
 ) {
     fun isRightUser(user: User) = user.uid.equals(uid, ignoreCase = true) // UIDs are stored in lowercase
 
+    // The SDK always answers: without a connection, the session still ends on the device
+    fun logOut(then: () -> Unit) = CometChat.logout(object : CometChat.CallbackListener<String>() {
+        override fun onSuccess(result: String?) = then()
+        override fun onError(e: CometChatException) = then()
+    })
+
     fun logIn() = requestToken { authToken ->
         CometChat.login(authToken, object : CometChat.CallbackListener<User>() {
             override fun onSuccess(user: User) {
                 if (isRightUser(user)) return onReady(user)
-                CometChat.logout(ignoreResult)
-                onFailed("WRONG_USER")
+                logOut { onFailed("WRONG_USER") }
             }
 
             override fun onError(e: CometChatException) = onFailed(e.code)
@@ -570,17 +575,8 @@ fun openSession(
     when {
         restored == null -> logIn()
         isRightUser(restored) -> onReady(restored)
-        else -> CometChat.logout(object : CometChat.CallbackListener<String>() {
-            // Another account's session was left on this device
-            override fun onSuccess(result: String?) = logIn()
-            override fun onError(e: CometChatException) = logIn()
-        })
+        else -> logOut { logIn() } // another account's session was left on this device
     }
-}
-
-val ignoreResult = object : CometChat.CallbackListener<String>() {
-    override fun onSuccess(result: String?) {}
-    override fun onError(e: CometChatException) {}
 }
 ```
 
@@ -627,6 +623,7 @@ public final class ChatSession {
         }));
     }
 
+    // The SDK always answers: without a connection, the session still ends on the device
     private static void logOut(Runnable then) {
         CometChat.logout(new CometChat.CallbackListener<String>() {
             @Override
@@ -646,6 +643,7 @@ public final class ChatSession {
 - **Call it on every app start and after every login to your app,** once `init()` has succeeded.
 - **Wait for `onReady` before you show anything.** Add listeners, fetch conversations and open the chat only then.
 - **Take the `uid` from your app's own verified session,** not from a text field or an old setting.
+- **Don't call it while a logout is running.** Until `logout()` calls back, `getLoggedInUser()` still returns the old user, and a session that you open meanwhile can be ended by that logout.
 - If several screens can call it, share one running call for each user. A second `login()` at the same time fails with `ERROR_LOGIN_IN_PROGRESS`.
 
 ## Create the user first
@@ -705,7 +703,7 @@ Keep this call in a debug source set (`src/debug`), so that it can't reach a rel
 
 ## Log out
 
-Log out of CometChat when the user logs out of your app.
+Log out of CometChat when the user logs out of your app, and let the next user log in only after the callback:
 
 **Kotlin**
 
@@ -737,7 +735,7 @@ CometChat.logout(new CometChat.CallbackListener<String>() {
 });
 ```
 
-The session on the device ends even when the server can't be reached, and `onSuccess` is called. With offline support on, logging out also deletes the user's saved chats and unsent messages. If you use push notifications, [unregister the push token](https://www.cometchat.com/docs/sdk/android/v6/notifications#unregister-the-push-token) first.
+The session on the device ends even when the server can't be reached, and `onSuccess` is called. When the server doesn't answer, this can take 15 seconds or more, so show progress. With offline support on, logging out also deletes the user's saved chats and unsent messages. If you use push notifications, [unregister the push token](https://www.cometchat.com/docs/sdk/android/v6/notifications#unregister-the-push-token) first.
 
 ## Handle a session that ends by itself
 
@@ -1944,7 +1942,7 @@ The message types are `MESSAGE_TYPE_IMAGE`, `MESSAGE_TYPE_VIDEO`, `MESSAGE_TYPE_
 
 ### Send several files
 
-Pass a list of files. One message can carry up to 10 attachments by default. `CometChat.getMaxAttachmentCount()` returns the limit of your app. Above it, the message fails with `ERR_BAD_REQUEST`, as it does when a file is larger than `CometChat.getMaxFileSize()` bytes.
+Pass a list of files. One message can carry up to 10 attachments by default. `CometChat.getMaxAttachmentCount()` returns the limit of your app once a user is logged in, and 10 before that. Above it, the message fails with `ERR_BAD_REQUEST`, as it does when a file is larger than `CometChat.getMaxFileSize()` bytes.
 
 **Kotlin**
 
@@ -2676,7 +2674,7 @@ Two limits guard the flow, each read from your app settings (configured in the C
 | **Per-file size**           | `uploadAttachments()`                    | `file.size.max`  | 100 MB   | That file is rejected via `onFileError` with `ERR_FILE_SIZE_EXCEEDED`.    |
 | **Attachments per message** | `uploadAttachments()` and `sendMediaMessage()` | `file.count.max` | 10       | At upload time, files beyond the batch's remaining capacity are rejected via `onFileError` with `ERR_FILE_COUNT_EXCEEDED` (accepted in input order); at send time, `sendMediaMessage()` calls back `onError` with the same code if the message carries more attachments than allowed. |
 
-Read the current limits at runtime — useful for capping your picker's selection and pre-validating file sizes before uploading:
+Read the current limits at runtime, for example to limit your file picker. Read them after login: the SDK gets the app settings when a user logs in, and returns the defaults before that.
 
 **Kotlin**
 
@@ -5553,7 +5551,7 @@ if (limit != Settings.LIMIT_UNSPECIFIED && pinnedCount >= limit) {
 }
 ```
 
-Both are synchronous and never throw. They return `Settings.LIMIT_UNSPECIFIED` (`-1`) when the app settings carry no value or when they are called before `init()` completes — show generic copy in that case rather than guessing a number. `getSystemPinMessageLimit()` is the separate cap for admin/global pins: system pins do **not** consume a user's allowance, so the two budgets are enforced independently.
+Both are synchronous and never throw. They return `Settings.LIMIT_UNSPECIFIED` (`-1`) when the app settings carry no value or when they are called while no user is logged in — show generic copy in that case rather than guessing a number. `getSystemPinMessageLimit()` is the separate cap for admin/global pins: system pins do **not** consume a user's allowance, so the two budgets are enforced independently.
 
 When the limit is breached, the SDK surfaces the server error through `onError`, and the applicable limit is carried in the exception's `errorParams` so you can tell the user the actual number without a second call.
 
@@ -5894,7 +5892,7 @@ if (limit != Settings.LIMIT_UNSPECIFIED && savedCount >= limit) {
 }
 ```
 
-The call is synchronous and never throws. It returns `Settings.LIMIT_UNSPECIFIED` (`-1`) when the app settings carry no value or when it is called before `init()` completes — show generic copy in that case rather than guessing a number. Unlike pinning, saving has no separate system cap.
+The call is synchronous and never throws. It returns `Settings.LIMIT_UNSPECIFIED` (`-1`) when the app settings carry no value or when it is called while no user is logged in — show generic copy in that case rather than guessing a number. Unlike pinning, saving has no separate system cap.
 
 When the limit is breached, the SDK surfaces the server error through `onError`, and the applicable limit is carried in the exception's `errorParams`:
 
@@ -6654,7 +6652,7 @@ if (limit != Settings.LIMIT_UNSPECIFIED && pinnedCount >= limit) {
 }
 ```
 
-Both are synchronous and never throw. They return `Settings.LIMIT_UNSPECIFIED` (`-1`) when the app settings carry no value or when they are called before `init()` completes — show generic copy in that case rather than guessing a number. `getSystemPinConversationLimit()` is the separate cap for admin/global pins: system pins do **not** consume a user's allowance, so the two budgets are enforced independently.
+Both are synchronous and never throw. They return `Settings.LIMIT_UNSPECIFIED` (`-1`) when the app settings carry no value or when they are called while no user is logged in — show generic copy in that case rather than guessing a number. `getSystemPinConversationLimit()` is the separate cap for admin/global pins: system pins do **not** consume a user's allowance, so the two budgets are enforced independently.
 
 When the limit is breached, the SDK surfaces the server error through `onError`, and the applicable limit is carried in the exception's `errorParams`:
 
@@ -7977,7 +7975,7 @@ object ReadReceipts {
         messages.forEach { markRead(it) } // kept again if it fails
     }
 
-    /** Call it on logout, so that the next user doesn't send this user's receipts. */
+    /** Call it in logoutSuccess() of your LoginListener, so that the next user doesn't send this user's receipts. */
     fun clear() = unsent.clear()
 }
 ```
@@ -8012,7 +8010,7 @@ public class ReadReceipts {
         for (BaseMessage message : messages) markRead(message); // kept again if it fails
     }
 
-    /** Call it on logout, so that the next user doesn't send this user's receipts. */
+    /** Call it in logoutSuccess() of your LoginListener, so that the next user doesn't send this user's receipts. */
     public void clear() {
         unsent.clear();
     }
