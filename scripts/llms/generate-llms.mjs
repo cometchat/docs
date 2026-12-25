@@ -877,7 +877,17 @@ function main() {
   const root = path.resolve(arg('--root') ?? path.join(here, '..', '..'));
   const config = JSON.parse(fs.readFileSync(arg('--config') ?? path.join(root, 'scripts', 'llms', 'llms.config.json'), 'utf8'));
   const check = process.argv.includes('--check');
+  for (const name of ['--root', '--config', '--full-pages', '--output']) {
+    if (process.argv.includes(name) && (!arg(name) || arg(name).startsWith('--'))) {
+      console.error(`error: ${name} needs a value`);
+      process.exit(1);
+    }
+  }
   const list = arg('--full-pages');
+  if (list && check) {
+    console.error('error: --full-pages writes files, so it cannot be used with --check');
+    process.exit(1);
+  }
   let select;
   if (list) {
     const outputs = Object.values(config.platformFiles ?? {}).map((spec) => path.posix.join(spec.folder, 'llms-full.txt'));

@@ -103,6 +103,14 @@ test('Frame is dropped and img becomes a Markdown image; <br/> stays in a table 
   ].join('\n'));
 });
 
+test('an image inside a sentence or a table row keeps its line in one piece', () => {
+  const source = 'Press <img src="/i.png" alt="plus" /> to add.\n\n| A | B |\n| --- | --- |\n| <img src="/i.png" alt="i" /> | two |\n\n<img src="/i.png" alt="alone" />\nNext line.';
+  assert.equal(bodyOf(convert(source)), [
+    'Press ![plus](https://x.test/docs/i.png) to add.', '', '| A | B |', '| --- | --- |', '| ![i](https://x.test/docs/i.png) | two |', '',
+    '![alone](https://x.test/docs/i.png)', 'Next line.',
+  ].join('\n'));
+});
+
 test('a body --- is written *** so that --- outside code only separates pages', () => {
   assert.equal(bodyOf(convert('Above.\n\n---\n\nBelow.\n\n```yaml\n---\nkey: 1\n```')), 'Above.\n\n***\n\nBelow.\n\n```yaml\n---\nkey: 1\n```');
 });
