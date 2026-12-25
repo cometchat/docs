@@ -125,6 +125,14 @@ test('a snippet is replaced by its converted content with props filled in, recur
   assert.doesNotMatch(md, /import|\{|<Mcp/);
 });
 
+test('a passed prop is filled in inside a snippet\'s code; other braces there, and a page\'s own code, stay', () => {
+  const snippet = '```bash\n{command}\nawk \'{print}\' {other}\n```';
+  const page = "---\ntitle: P\n---\nimport Build from '/snippets/build.mdx';\n\n<Build command=\"npx add --family x\" />\n\n```js\nconst a = {command};\n```";
+  const md = convertPage(page, { file: 'a.mdx', page: 'a', base: BASE, readSnippet: () => ({ file: 'snippets/build.mdx', text: snippet }) });
+  assert.ok(md.includes('```bash\nnpx add --family x\nawk \'{print}\' {other}\n```'), md);
+  assert.ok(md.includes('const a = {command};'), md);
+});
+
 test('every link form resolves against the page the text is rendered on', () => {
   assert.equal(resolveTarget('#y', BASE, 'a/b'), 'https://x.test/docs/a/b#y');
   assert.equal(resolveTarget('/x', BASE, 'a/b'), 'https://x.test/docs/x');
@@ -252,15 +260,22 @@ test('the committed file holds exactly the code of its recorded pages and their 
         if (m) uses.push({ name: m[1], file: m[2] });
       });
       const at = uses.map((u) => ({ ...u, line: lines(src).findIndex((l) => new RegExp(`<${u.name}[\\s/>]`).test(l)) + 1 }));
+      // Its code with the props of the use filled in: the tag from its name to the first />.
+      const snippetBlocks = (u) => {
+        const tag = src.slice(src.search(new RegExp(`<${u.name}[\\s/>]`))).split('/>')[0];
+        const props = [...tag.matchAll(/(\w+)="([^"]*)"/g)];
+        return extractSnippets(fs.readFileSync(path.join(ROOT, u.file), 'utf8')).blocks
+          .map((b) => ({ ...b, code: props.reduce((code, [, k, v]) => code.split(`{${k}}`).join(v), b.code) }));
+      };
       const blocks = [];
       for (const b of own) {
         for (const u of at.filter((x) => x.line && x.line < b.startLine && !x.done)) {
-          blocks.push(...extractSnippets(fs.readFileSync(path.join(ROOT, u.file), 'utf8')).blocks);
+          blocks.push(...snippetBlocks(u));
           u.done = true;
         }
         blocks.push(b);
       }
-      for (const u of at.filter((x) => x.line && !x.done)) blocks.push(...extractSnippets(fs.readFileSync(path.join(ROOT, u.file), 'utf8')).blocks);
+      for (const u of at.filter((x) => x.line && !x.done)) blocks.push(...snippetBlocks(u));
       expected.push(...blocks.map((b) => [b.language, b.code]));
     }
     const got = extractSnippets(unquoted(full));
