@@ -597,7 +597,7 @@ test('real JavaScript index matches an independent navigation fixture in exact o
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const config = JSON.parse(fs.readFileSync(path.join(root, 'scripts/llms/llms.config.json'), 'utf8'));
   const docs = JSON.parse(fs.readFileSync(path.join(root, 'docs.json'), 'utf8'));
-  assert.deepEqual(Object.keys(config.platformFiles), ['Chat & Messaging > SDKs > JavaScript']);
+  assert.ok(config.platformFiles['Chat & Messaging > SDKs > JavaScript']);
   const product = docs.navigation.products.find((p) => p.product === 'Chat & Messaging');
   const tab = product.tabs.find((t) => t.tab === 'SDKs');
   const section = tab.dropdowns.find((d) => d.dropdown === 'JavaScript');
@@ -1245,7 +1245,8 @@ test('a platformFiles trail with no line of its own in the root index is an erro
 test('real llms.txt: the JavaScript v5 line links both platform files once, built from platformFiles; no other line links one', () => {
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const config = JSON.parse(fs.readFileSync(path.join(root, 'scripts/llms/llms.config.json'), 'utf8'));
-  const urls = registeredOutputs(config).map((f) => `${config.baseUrl}/${f}`);
+  // Other platforms can be registered too: this is about JavaScript's two files.
+  const urls = registeredOutputs(config).filter((f) => f.startsWith('sdk/javascript/')).map((f) => `${config.baseUrl}/${f}`);
   assert.deepEqual(urls, ['https://www.cometchat.com/docs/sdk/javascript/v5/llms.txt', 'https://www.cometchat.com/docs/sdk/javascript/v5/llms-full.txt']);
   const committed = fs.readFileSync(path.join(root, 'llms.txt'), 'utf8');
   assert.equal(build(root, config).llms, committed);
@@ -1356,7 +1357,7 @@ test('the check and corpus workflows run when a registered platform file changes
   assert.ok(globRe('**/llms.txt').test('sdk/javascript/v5/llms.txt') && globRe('**/llms.txt').test('llms.txt'));
   assert.ok(!globRe('*.json').test('scripts/llms/llms.config.json') && !globRe('**/llms.txt').test('sdk/llms-full.txt'));
   const outputs = registeredOutputs(realConfig());
-  assert.deepEqual(outputs, ['sdk/javascript/v5/llms.txt', 'sdk/javascript/v5/llms-full.txt']);
+  for (const output of ['sdk/javascript/v5/llms.txt', 'sdk/javascript/v5/llms-full.txt']) assert.ok(outputs.includes(output), output);
   for (const name of ['llms-check.yml', 'llms-full-corpus.yml']) {
     const paths = eventPaths(workflow(name), 'pull_request');
     for (const pattern of ['**/llms.txt', '**/llms-full.txt']) assert.ok(paths.includes(pattern), `${name}: ${pattern}`);
@@ -1373,8 +1374,9 @@ test('the regenerate workflow regenerates and commits every registered platform 
   const indent = lines[at].search(/\S/);
   const addPaths = [];
   for (let i = at + 1; i < lines.length && lines[i].search(/\S/) > indent; i++) addPaths.push(lines[i].trim());
-  assert.deepEqual(addPaths, ['llms.txt', 'llms-pages.mdx', ...outputs]);
-  for (const output of outputs) assert.ok(addPaths.includes(output), `add-paths misses ${output}`);
+  // Patterns, so a newly registered platform needs no change here.
+  assert.deepEqual(addPaths, ['llms.txt', 'llms-pages.mdx', '**/llms.txt', '**/llms-full.txt']);
+  for (const output of outputs) assert.ok(addPaths.some((p) => globRe(p).test(output)), `add-paths misses ${output}`);
   const step = text.split('- name: Regenerate the generated llms files')[1].split('- name:')[0];
   assert.match(step, /node scripts\/llms\/generate-llms\.mjs\n\s+code=\$\?\n\s+if \[ "\$code" = 2 \]; then\n\s+echo "::warning::[^\n]+"\n\s+exit 0\n\s+fi\n\s+exit "\$code"/);
 });
