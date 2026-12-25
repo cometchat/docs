@@ -166,7 +166,7 @@ Every member has a scope:
 | Scope | Default for | Can do |
 | --- | --- | --- |
 | `.admin` | The group's creator | Everything: manage members and their scopes, kick, ban, update and delete the group |
-| `.moderator` | Nobody | Change participants' scopes, kick and ban participants, update the group |
+| `.moderator` | Nobody | Add members, change participants' scopes, kick and ban participants, update the group |
 | `.participant` | Everyone else | Send and receive messages and calls |
 
 ## Conversations
@@ -181,7 +181,7 @@ A conversation is the chat between two users, or in one group. The SDK makes one
 | `.custom` | Your own | Any data you define, for example a location |
 | `.interactive` | Your own | Forms and other content with elements a user acts on |
 | `.card` | `card` | A card sent from the Dashboard or the REST API |
-| `.agentic` | `assistant`, `toolArguments`, `toolResult` | Messages from an AI agent |
+| `.agentic` | `assistant`, `tool-arguments`, `tool-result` | Messages from an AI agent |
 | `.action` | `groupMember`, `message` | System messages: joins, kicks, edits, deletes |
 | `.call` | `audio`, `video` | Call messages |
 
@@ -219,7 +219,7 @@ for await event in CometChat.userEvents() {
 let canPin = try await CometChat.isFeatureEnabled("features.ux.messages.pinned.enabled")
 ```
 
-It returns `false` for a feature your plan doesn't list. `isPinMessageEnabled()`, `isPinConversationEnabled()` and `isSaveMessageEnabled()` answer the same question for those features at once, from the settings the SDK already has.
+It throws `.featureNotFound` for a feature that your app's settings don't list. `isPinMessageEnabled()`, `isPinConversationEnabled()` and `isSaveMessageEnabled()` answer the same question for those features at once, from the settings the SDK already has.
 
 ## Glossary
 
@@ -1650,7 +1650,7 @@ An offline store from v4 without encryption is used again. An encrypted one can'
 | 4.x | v5 |
 | --- | --- |
 | `registerPushToken(pushToken:platform: .APNS_IOS_DEVICE, …)` | `platform: .apnsIOSDevice`. Also `.apnsIOSVoIP` and `.fcmIOS` |
-| `updateTimezone("Europe/Berlin")` | Takes a `TimeZone` |
+| `updateTimezone(_:onSuccess:onError:)` | `try await updateTimezone(_:)`, with a `TimeZone` as before |
 | `reportFeedEngagement(_:interactionString:)` | `reportFeedEngagement(_:interaction:)` |
 
 **In a Notification Service Extension, call `initialize` first,** with the same app ID and `extensionGroupID` as the app. v4 could mark a message as delivered without it. See [App extensions](https://www.cometchat.com/docs/sdk/ios/v5/app-extensions).
@@ -1867,8 +1867,12 @@ final class ChatModel {
     func refresh() async {
         history = Self.makeRequest(peerUID)
         guard let page = try? await history.fetchPrevious() else { return }
-        let unsent = messages.filter { $0.id == 0 }
-        messages = page + unsent
+        // Keep what isn't on the page: unsent messages, and those that came while it was loading.
+        let newest = page.last?.id ?? 0
+        let kept = messages.filter { row in
+            (row.id == 0 || row.id > newest) && !page.contains { $0.stableId == row.stableId }
+        }
+        messages = page + kept
     }
 
     // MARK: Live events
@@ -1880,6 +1884,8 @@ final class ChatModel {
         case .mediaMessageReceived(let message):
             receive(message)
         case .customMessageReceived(let message):
+            receive(message)
+        case .interactiveMessageReceived(let message):
             receive(message)
         case .messageReceived(let message), .messageEdited(let message), .messageDeleted(let message):
             receive(message)
@@ -2233,9 +2239,25 @@ import UIKit
 import CometChatSDK
 
 @MainActor
+final class BackgroundTime {
+    private var id = UIBackgroundTaskIdentifier.invalid
+
+    init() {
+        // iOS calls this when the time is up. An app that doesn't end its task then is terminated.
+        id = UIApplication.shared.beginBackgroundTask { [weak self] in self?.end() }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
+    }
+}
+
+@MainActor
 func sendThroughBackground(_ message: TextMessage) async throws -> TextMessage {
-    let task = UIApplication.shared.beginBackgroundTask()
-    defer { UIApplication.shared.endBackgroundTask(task) }
+    let time = BackgroundTime()
+    defer { time.end() }
     return try await CometChat.send(message)
 }
 ```
@@ -2584,7 +2606,7 @@ The SDK never repeats a send by itself without offline support, because the serv
 
 | Code | Cause |
 | --- | --- |
-| `.blankUID` | The receiver is empty |
+| `.blankUID`, or `.invalidUID` for a media message | The receiver is empty |
 | `.invalidFileCount`, `.invalidFileSize`, `.invalidFileSizeMultiple` | Too many files, one file too large, or all of them together |
 | `.fileDataEmpty` | A file has no bytes |
 | `.invalidMessage` | A file URL couldn't be read |
@@ -2715,10 +2737,13 @@ let progress = Task {
 | `retryAttachment(fileId:)` | Uploads a **failed** file again, and returns a new event stream. Does nothing for other files |
 | `clearAll()` | Stops everything and empties the batch. Call it after the send, or when the user closes the composer |
 
+Retry on the request that uploaded the file. Another request doesn't know its ID:
+
 ```swift
-let request = CometChat.createUploadFileRequest(receiverId: "cometchat-uid-2", receiverType: .user)
-for await event in await request.retryAttachment(fileId: "photo-2") {
-    if case .uploaded = event { print("Uploaded this time") }
+func retry(_ fileId: String, in request: UploadFileRequest) async {
+    for await event in await request.retryAttachment(fileId: fileId) {
+        if case .uploaded = event { print("Uploaded this time") }
+    }
 }
 ```
 
@@ -3050,7 +3075,7 @@ Source: https://www.cometchat.com/docs/sdk/ios/v5/message-structure-and-hierarch
 
 Every message has a **category** and a **type**. In Swift, each category has its own struct, and all of them conform to the protocol `BaseMessage`.
 
-![Diagram of CometChat message categories and the types in each category](https://www.cometchat.com/docs/images/ad217f65-jgtc448cy7c09u7czal1sfaik2des539pdc0hutnkabz12dj5nvp4qrqx27ko2mt-41e88ee5900754688cfe821fee472d58.jpg)
+  ![Diagram of CometChat message categories and the types in each category](https://www.cometchat.com/docs/images/ad217f65-jgtc448cy7c09u7czal1sfaik2des539pdc0hutnkabz12dj5nvp4qrqx27ko2mt-41e88ee5900754688cfe821fee472d58.jpg)
 
 | Category | Types | Swift type |
 | --- | --- | --- |
@@ -3060,7 +3085,7 @@ Every message has a **category** and a **type**. In Swift, each category has its
 | `.interactive` | Your own | [`InteractiveMessage`](https://www.cometchat.com/docs/sdk/ios/v5/reference/messages#interactivemessage) |
 | `.card` | `card` | [`CardMessage`](https://www.cometchat.com/docs/sdk/ios/v5/reference/messages#cardmessage) |
 | `.agentic` | `assistant` | [`AIAssistantMessage`](https://www.cometchat.com/docs/sdk/ios/v5/reference/messages#aiassistantmessage) |
-| `.agentic` | `toolArguments`, `toolResult` | [`AIToolArgumentMessage`](https://www.cometchat.com/docs/sdk/ios/v5/reference/messages#aitoolargumentmessage), [`AIToolResultMessage`](https://www.cometchat.com/docs/sdk/ios/v5/reference/messages#aitoolresultmessage) |
+| `.agentic` | `tool-arguments`, `tool-result` | [`AIToolArgumentMessage`](https://www.cometchat.com/docs/sdk/ios/v5/reference/messages#aitoolargumentmessage), [`AIToolResultMessage`](https://www.cometchat.com/docs/sdk/ios/v5/reference/messages#aitoolresultmessage) |
 | `.action` | `groupMember`, `message` | [`ActionMessage`](https://www.cometchat.com/docs/sdk/ios/v5/reference/messages#actionmessage) |
 | `.call` | `audio`, `video` | [`Call`](https://www.cometchat.com/docs/sdk/ios/v5/reference/messages#call) |
 
@@ -3188,7 +3213,7 @@ let page = try await request.fetchPrevious()
 ```
 
 - `fetchPrevious()` goes back to older messages, `fetchNext()` goes forward to newer ones.
-- Both return messages from oldest to newest, and an empty array at the end.
+- Both return messages from oldest to newest, and an empty array at the end. Only the [pinned list](https://www.cometchat.com/docs/sdk/ios/v5/message-filtering-state) is different: the newest pin comes first.
 - The filters are fixed when you call `build()`. To change one, build a new request.
 
 ## All filters
@@ -3301,7 +3326,7 @@ while await request.hasMore(.previous) {
 }
 ```
 
-`set(limit:)` takes up to 100. The first page may hold fewer messages than the limit without being the last one, so use `hasMore` or an empty page to find the end.
+`set(limit:)` takes up to 100. `hasMore` turns `false` after a page with fewer messages than the limit: that page is the last one.
 
 `pages(_:)` writes the same loop for you, and asks for a page only when the loop is ready for it:
 
@@ -3832,12 +3857,13 @@ Replies arrive as ordinary messages. Check `parentMessageId`:
 let parentID = message.id
 for await event in CometChat.messageEvents() {
     switch event {
-    case .textMessageReceived(let reply) where reply.parentMessageId == parentID:
-        append(reply)
-    case .mediaMessageReceived(let reply) where reply.parentMessageId == parentID:
-        append(reply)
-    case .messageSent(let reply, replacingMuid: _) where reply.parentMessageId == parentID:
-        append(reply)
+    case .textMessageReceived(let reply as any BaseMessage),
+         .mediaMessageReceived(let reply as any BaseMessage),
+         .customMessageReceived(let reply as any BaseMessage),
+         .interactiveMessageReceived(let reply as any BaseMessage),
+         .messageReceived(let reply),                  // cards and AI messages
+         .messageSent(let reply, replacingMuid: _):
+        if reply.parentMessageId == parentID { append(reply) }
     case .resyncRequired:
         await reload()
     default:
@@ -3979,9 +4005,17 @@ There is no thread event. A reply arrives as a message with `parentMessageId` se
 
 ```swift
 for await event in CometChat.messageEvents() {
-    if case .messageReceived(let reply) = event, reply.parentMessageId != 0 { replace(reply) }
-    if case .textMessageReceived(let reply) = event, reply.parentMessageId != 0 { replace(reply) }
-    if case .messageSent(let reply, _) = event, reply.parentMessageId != 0 { replace(reply) }
+    switch event {
+    case .textMessageReceived(let reply as any BaseMessage),
+         .mediaMessageReceived(let reply as any BaseMessage),
+         .customMessageReceived(let reply as any BaseMessage),
+         .interactiveMessageReceived(let reply as any BaseMessage),
+         .messageReceived(let reply),
+         .messageSent(let reply, replacingMuid: _):
+        if reply.parentMessageId != 0 { replace(reply) }
+    default:
+        break
+    }
 }
 ```
 
@@ -4524,8 +4558,8 @@ struct CardBubble: View {
 
     var body: some View {
         if let json = cardJSON {
-            CometChatCardView(cardJson: json, themeMode: .auto) { action in
-                print("The user tapped a card button: \(action)")
+            CardLayout(json: json) { event in
+                print("The user tapped a card button: \(event.elementId)")
             }
         } else {
             Text(message.text ?? "Card")
@@ -4537,7 +4571,25 @@ struct CardBubble: View {
         return String(data: data, encoding: .utf8)
     }
 }
+
+/// `CometChatCardView` is a UIKit view. This wrapper lets SwiftUI show it.
+struct CardLayout: UIViewRepresentable {
+    let json: String
+    let onAction: (CometChatCardActionEvent) -> Void
+
+    func makeUIView(context: Context) -> CometChatCardView {
+        CometChatCardView(frame: .zero)
+    }
+
+    func updateUIView(_ view: CometChatCardView, context: Context) {
+        view.themeMode = .auto
+        view.actionCallback = onAction
+        if view.cardJson != json { view.cardJson = json }
+    }
+}
 ```
+
+In a UIKit app, add a `CometChatCardView` to your cell and set the same three properties.
 
 The library draws the card and reports taps. Your app decides what a tap does, for example opening a link or a chat. See the [Cards library](https://github.com/cometchat/cards-sdk-ios) for its version, themes and actions.
 
@@ -4820,13 +4872,17 @@ let request = MessagesRequest.MessageRequestBuilder()
     .set(limit: 50)
     .build()
 
+let me = CometChat.loggedInUser?.uid
 for message in try await request.fetchPrevious() {
-    let place = message.receiverType == .group ? "in group" : "with user"
-    print(message.id, place, message.receiverUid)
+    if message.receiverType == .group {
+        print(message.id, "in group", message.receiverUid)
+    } else {
+        print(message.id, "with user", message.senderUid == me ? message.receiverUid : message.senderUid)
+    }
 }
 ```
 
-To open the right chat from a row in a 1:1 conversation, use the user that isn't the logged-in one: `senderUid` if the message was received, `receiverUid` if the user sent it.
+The chat to open from a 1:1 row is the one with the other user: `senderUid` if the message was received, `receiverUid` if the logged-in user sent it.
 
 A user can save 100 messages, unless your app has another limit.
 
@@ -4933,7 +4989,13 @@ Send at a steady pace, not for every reading. Stop by cancelling the task:
 
 ```swift
 func shareLocation(_ readings: AsyncStream<(latitude: Double, longitude: Double)>) async {
+    let clock = ContinuousClock()
+    var lastSend: ContinuousClock.Instant?
+
     for await reading in readings {
+        // Skip readings that come too soon, so the position is never an old one
+        if let lastSend, clock.now - lastSend < .seconds(2) { continue }
+        lastSend = clock.now
         let message = TransientMessage(
             receiverID: "cometchat-uid-2",
             receiverType: .user,
@@ -4944,7 +5006,6 @@ func shareLocation(_ readings: AsyncStream<(latitude: Double, longitude: Double)
             ]
         )
         try? await CometChat.sendTransientMessage(message)
-        try? await Task.sleep(for: .seconds(2))
     }
 }
 ```
@@ -5059,13 +5120,13 @@ func followRecentChats() async {
         switch event {
         case .textMessageReceived(let message as any BaseMessage),
              .mediaMessageReceived(let message as any BaseMessage),
+             .interactiveMessageReceived(let message as any BaseMessage),
+             .customMessageReceived(let message as any BaseMessage),
              .messageReceived(let message),
              .messageSent(let message, _):
+            if message is CustomMessage, !settings.customMessages { continue }
+            if message.parentMessageId != 0, !settings.messageReplies { continue }
             moveToTop(CometChat.getConversationFromMessage(message))
-        case .customMessageReceived(let message):
-            if settings.customMessages {
-                moveToTop(CometChat.getConversationFromMessage(message))
-            }
         case .conversationPinned(let conversation), .conversationUnpinned(let conversation):
             replace(conversation)
         case .resyncRequired:
@@ -5111,7 +5172,7 @@ Tags belong to the logged-in user. The other person doesn't see them.
 
 | Property | Type | Description |
 | --- | --- | --- |
-| `conversationId` | `String?` | The server's conversation id, for example `user_alice_user_bob` or `group_g1`. |
+| `conversationId` | `String?` | The conversation's ID, for example `alice_user_bob` or `group_g1`. |
 | `conversationType` | `CometChatConversationType` | A one-to-one (`.user`) or group conversation. |
 | `unreadMessageCount` | `Int` | Unread messages in the conversation. |
 | `updatedAt` | `Double` | When the conversation last changed; `0` = unknown. |
@@ -5187,7 +5248,7 @@ The call needs a connection. When it succeeds, the SDK also removes the conversa
 | --- | --- |
 | Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
 | Methods | `CometChat.deleteConversation(conversationWith:conversationType:)`: `static func deleteConversation(conversationWith: String, conversationType: CometChat.ConversationType) async throws -> String` |
-| Returns | `CometChat.deleteConversation(conversationWith:conversationType:)`: `String`. "; removes the conversation from the cache (a pinned one stays listed, emptied).<br/><br/>A confirmation text from the server. You can ignore it. |
+| Returns | `CometChat.deleteConversation(conversationWith:conversationType:)`: `String`. The call also removes the conversation from the cache. A pinned one stays in the list, without messages.<br/><br/>A confirmation text from the server. You can ignore it. |
 | Prerequisites | A logged-in user who has this conversation. |
 | Errors | `.invalidConversationWith` for an empty UID or GUID. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
 | Related | [Retrieve conversations](https://www.cometchat.com/docs/sdk/ios/v5/retrieve-conversations) |
@@ -5237,7 +5298,7 @@ Load the pinned conversations with their own request, and the rest with the norm
 ```swift
 let pinnedRequest = ConversationRequest.ConversationRequestBuilder()
     .set(limit: 50)
-    .set(pinnedBy: ["app_system", userID])
+    .set(pinnedBy: ["system", "me"])
     .build()
 let pinnedChats = try await pinnedRequest.fetchNext()
 
@@ -5245,6 +5306,8 @@ let request = ConversationRequest.ConversationRequestBuilder().set(limit: 30).bu
 let others = try await request.fetchNext().filter { $0.pinnedAt == 0 }
 render(pinnedChats, others)
 ```
+
+The filter has two values: `system` for chats pinned for everyone, and `me` for the user's own pins. Other values are ignored.
 
 ## Pins from other devices
 
@@ -5344,7 +5407,7 @@ The SDK doesn't change the counts you have loaded. Update your own copy:
 4. **After a lost connection** and after `.resyncRequired`: load the counts again.
 
 ```swift
-func followUnread(in openChat: String?) async throws {
+func followUnread(in openChat: String?) async {
     let me = CometChat.loggedInUser?.uid
 
     for await event in CometChat.messageEvents() {
@@ -5355,12 +5418,20 @@ func followUnread(in openChat: String?) async throws {
                 addOne(to: message.conversationId)
             }
         case .messagesRead(let receipt) where receipt.sender?.uid == me:
-            show(try await CometChat.getUnreadMessageCount())
+            await reloadCounts()
         case .resyncRequired:
-            show(try await CometChat.getUnreadMessageCount())
+            await reloadCounts()
         default:
             break
         }
+    }
+}
+
+func reloadCounts() async {
+    do {
+        show(try await CometChat.getUnreadMessageCount())
+    } catch {
+        log("Counts not loaded", error)      // keep listening: the next event tries again
     }
 }
 
@@ -5396,7 +5467,7 @@ See [App icon badge](https://www.cometchat.com/docs/sdk/ios/v5/increment-app-ico
 |  | `CometChat.markAsUnread(_:)`: `static func markAsUnread(_ message: any BaseMessage) async throws -> Conversation` |
 | Returns | `CometChat.getUnreadMessageCount(_:hideMessagesFromBlockedUsers:)`: `UnreadCounts`. Unread message counts for `scope`. `hideMessagesFromBlockedUsers` leaves out messages from blocked users.<br/><br/>`CometChat.markAsUnread(_:)`: `Conversation`. Marks a received message unread and returns the conversation as the server left it.<br/><br/>`UnreadCounts` with two dictionaries: `users`, with UIDs as keys, and `groups`, with GUIDs. |
 | Prerequisites | A logged-in user. |
-| Errors | `CometChat.markAsUnread(_:)`: `.invalidMessageID` (id `<= 0`), `.messageNotAReceiver` (this user's own message), `.notLoggedIn`, a server or transport error.<br/><br/>`.invalidUID` or `.invalidGUID` for an empty id, `.messageNotAReceiver` for the user's own message. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
+| Errors | `CometChat.markAsUnread(_:)`: `.invalidMessageID` (id `<= 0`), `.messageNotAReceiver` (this user's own message), `.notLoggedIn`, a server or transport error.<br/><br/>`getUnreadMessageCount` throws `.invalidUID` or `.invalidGUID` for an empty ID. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
 | Related | [Receipts](https://www.cometchat.com/docs/sdk/ios/v5/delivery-read-receipts) · [Unread messages in a chat](https://www.cometchat.com/docs/sdk/ios/v5/message-filtering-state) |
 
 ***
@@ -5658,7 +5729,7 @@ let calls = Task {
 
 > **Note**
 >
-> These events belong to the Chat SDK's [own calling methods](https://www.cometchat.com/docs/sdk/ios/v5/calling-overview#the-chat-sdks-own-calling-methods). A new app rings with the Calls SDK 5.1 instead, which has its own [ringing events](https://www.cometchat.com/docs/calls/ios/ringing).
+> These events belong to the Chat SDK's [own calling methods](https://www.cometchat.com/docs/sdk/ios/v5/calling-overview#calling-methods-in-the-chat-sdk). A new app rings with the Calls SDK 5.1 instead, which has its own [ringing events](https://www.cometchat.com/docs/calls/ios/ringing).
 
 | Case | Description |
 | --- | --- |
@@ -5874,7 +5945,7 @@ for await event in CometChat.offlineEvents() {
     case .outboxMessageFailed(let localID, let error):
         show("Not sent", localID, error.code)
     case .cacheReset(_, let lost):
-        show("The cache was rebuilt. Unsent messages lost: \(lost)")
+        show("The cache was rebuilt.", lost < 0 ? "Unsent messages may be lost" : "Unsent messages lost: \(lost)")
     case .resyncRequired:
         await reload()
     default:
@@ -6142,6 +6213,8 @@ A receipt is a request to the server and can fail, for example without a connect
 
 `.receiptsTemporarilyBlocked` means that the server has turned receipts down for the moment. Don't show an error.
 
+## What a receipt holds
+
 | Property | Type | Description |
 | --- | --- | --- |
 | `receiverId` | `String` | The UID or GUID of the receipt's conversation. |
@@ -6368,7 +6441,7 @@ For the online members of groups, see [Retrieve group members](https://www.comet
 |  | `CometChat.getOnlineUserCount()`: `static func getOnlineUserCount() async throws -> Int` |
 | Returns | `UsersRequest.UsersRequestBuilder(limit:)`: nothing. A builder for pages of `limit` users (default 30).<br/><br/>`UsersRequest.fetchNext()`: `[User]`. The next page of users; `[]` once there are no more.<br/><br/>`UsersRequest.pages()`: `AsyncThrowingStream<[User], any Error>`. Every remaining page, in order: one request per page the loop asks for, nothing fetched ahead. Breaking out of the loop leaves no request in flight. Cancelling the task that iterates while a request is in flight cancels that request and throws `CancellationError`; between pages, the loop ends without throwing.<br/><br/>`CometChat.getUser(uid:)`: `User`.<br/><br/>`CometChat.getOnlineUserCount()`: `Int`. Users online in the app. |
 | Prerequisites | A logged-in user. |
-| Errors | `CometChat.getUser(uid:)`: `.blankUID`, `.notLoggedIn`, server and transport errors.<br/><br/>`.limitExceeded` for a limit above 100, `.invalidLimit` for 0 or less, `.invalidUID` for an empty UID. An unknown UID gives the server's code `ERR_UID_NOT_FOUND`. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
+| Errors | `CometChat.getUser(uid:)`: `.blankUID`, `.notLoggedIn`, server and transport errors.<br/><br/>`.limitExceeded` for a limit above 100, `.invalidLimit` for 0 or less. An unknown UID gives the server's code `ERR_UID_NOT_FOUND`. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
 | Related | [User model](https://www.cometchat.com/docs/sdk/ios/v5/reference/entities#user) |
 
 ***
@@ -6456,7 +6529,7 @@ Only your server can do it: see [Delete a user](https://api-explorer.cometchat.c
 |  | `CometChat.updateUser(user:authKey:)`: `static func updateUser(user: User, authKey: String) async throws -> User` |
 | Returns | `CometChat.updateCurrentUserDetails(user:)`: `User`. The logged-in user edits their own profile.<br/><br/>`CometChat.createUser(user:authKey:)`: `User`. Signed with the auth key; works before login. Development only.<br/><br/>`CometChat.updateUser(user:authKey:)`: `User`. Updating the logged-in user also refreshes `getLoggedInUser()`. |
 | Prerequisites | `updateCurrentUserDetails` needs a logged-in user. The other two need the Auth Key. |
-| Errors | `CometChat.updateCurrentUserDetails(user:)`: `.invalidUserName` (no name), `.notLoggedIn`, server errors.<br/><br/>`CometChat.createUser(user:authKey:)`: `.blankUID`, server and transport errors.<br/><br/>`.notLoggedIn`, `.invalidUID`, `.uidWithSpace`, `.invalidUserName`. A UID that exists already gives the server's code `ERR_UID_ALREADY_EXISTS`. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
+| Errors | `CometChat.updateCurrentUserDetails(user:)`: `.invalidUserName` (no name), `.notLoggedIn`, server errors.<br/><br/>`CometChat.createUser(user:authKey:)`: `.blankUID`, server and transport errors.<br/><br/>A UID that exists already gives the server's code `ERR_UID_ALREADY_EXISTS`. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
 | Related | [User model](https://www.cometchat.com/docs/sdk/ios/v5/reference/entities#user) · [Server-side auth tokens](https://www.cometchat.com/docs/sdk/ios/v5/server-side-auth-tokens) |
 
 ***
@@ -6516,7 +6589,7 @@ let users = try await request.fetchNext()
 A `User` has `blockedByMe` and `hasBlockedMe`. In a chat screen, use them to replace the text field with an "Unblock" button.
 
 - **User list:** `hideBlockedUsers(true)` leaves them out. See [Retrieve users](https://www.cometchat.com/docs/sdk/ios/v5/retrieve-users).
-- **Messages:** `set(hideMessagesFromBlockedUsers: true)` leaves out their messages in groups. See [Filter messages](https://www.cometchat.com/docs/sdk/ios/v5/message-filtering).
+- **Messages:** `hideMessagesFromBlockedUsers(true)` leaves out their messages in groups. See [Filter messages](https://www.cometchat.com/docs/sdk/ios/v5/message-filtering).
 - **Recent chats:** left out unless you set `include(blockedUsers: true)`. See [Retrieve conversations](https://www.cometchat.com/docs/sdk/ios/v5/retrieve-conversations).
 
 ## Method reference
@@ -6628,7 +6701,7 @@ This loads all pages before it returns. For a user in many groups, use a `Groups
 |  | `CometChat.getJoinedGroups()`: `static func getJoinedGroups() async throws -> [String]` |
 | Returns | `GroupsRequest.GroupsRequestBuilder(limit:)`: nothing. A builder for pages of `limit` groups.<br/><br/>`GroupsRequest.fetchNext()`: `[Group]`. The next page of groups; `[]` once there are no more.<br/><br/>`GroupsRequest.pages()`: `AsyncThrowingStream<[Group], any Error>`. Every remaining page, in order: one request per page the loop asks for, nothing fetched ahead. Breaking out of the loop leaves no request in flight. Cancelling the task that iterates while a request is in flight cancels that request and throws `CancellationError`; between pages, the loop ends without throwing.<br/><br/>`CometChat.getGroup(guid:)`: `Group`.<br/><br/>`CometChat.getJoinedGroups()`: `[String]`. |
 | Prerequisites | A logged-in user. |
-| Errors | `CometChat.getGroup(guid:)`: `.blankGUID`, server and transport errors.<br/><br/>`CometChat.getJoinedGroups()`: `.notInitialized`, `.notLoggedIn`, a server or transport error, `CancellationError`.<br/><br/>`.limitExceeded` for a limit above 100, `.invalidGUID` for an empty GUID. An unknown GUID gives the server's code `ERR_GUID_NOT_FOUND`. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
+| Errors | `CometChat.getGroup(guid:)`: `.blankGUID`, server and transport errors.<br/><br/>`CometChat.getJoinedGroups()`: `.notInitialized`, `.notLoggedIn`, a server or transport error, `CancellationError`.<br/><br/>`.limitExceeded` for a limit above 100. An unknown GUID gives the server's code `ERR_GUID_NOT_FOUND`. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
 | Related | [Group model](https://www.cometchat.com/docs/sdk/ios/v5/reference/entities#group) |
 
 ***
@@ -6826,7 +6899,7 @@ Members who were offline find the same information in the message history as an 
 |  | `CometChat.groupEvents(in:)`: `static func groupEvents(in guid: String? = nil) -> AsyncStream<GroupEvent>` |
 | Returns | `CometChat.joinGroup(guid:type:password:)`: `Group`. The joined group (`hasJoined == true`).<br/><br/>`CometChat.groupEvents(in:)`: `AsyncStream<GroupEvent>`. `guid`: only that group's events; `nil`: all.<br/><br/>The joined `Group`. |
 | Prerequisites | A logged-in user who isn't banned from the group. |
-| Errors | `CometChat.joinGroup(guid:type:password:)`: `.blankGUID`, `.passwordMissing` (password group without a password).<br/><br/>`.invalidGUID`, `.passwordMissing`. The server answers `ERR_ALREADY_JOINED` for a member, and `ERR_WRONG_GROUP_PASS` for a wrong password. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
+| Errors | `CometChat.joinGroup(guid:type:password:)`: `.blankGUID`, `.passwordMissing` (password group without a password).<br/><br/>The server answers `ERR_ALREADY_JOINED` for a member, and `ERR_WRONG_GROUP_PASS` for a wrong password. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
 | Related | [Group model](https://www.cometchat.com/docs/sdk/ios/v5/reference/entities#group) · [User and group events](https://www.cometchat.com/docs/sdk/ios/v5/entity-events) |
 
 ***
@@ -6879,7 +6952,7 @@ for await event in CometChat.groupEvents(in: "cometchat-guid-1") {
 |  | `CometChat.groupEvents(in:)`: `static func groupEvents(in guid: String? = nil) -> AsyncStream<GroupEvent>` |
 | Returns | `CometChat.leaveGroup(guid:)`: `String`.<br/><br/>`CometChat.groupEvents(in:)`: `AsyncStream<GroupEvent>`. `guid`: only that group's events; `nil`: all.<br/><br/>A confirmation text. You can ignore it. |
 | Prerequisites | A logged-in user who is a member and not the owner. |
-| Errors | `.invalidGUID` for an empty GUID. The server refuses the call for the owner. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
+| Errors | `.blankGUID` for an empty GUID. The server refuses the call for the owner. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
 | Related | [User and group events](https://www.cometchat.com/docs/sdk/ios/v5/entity-events) |
 
 ***
@@ -6918,7 +6991,7 @@ With [offline support](https://www.cometchat.com/docs/sdk/ios/v5/offline-overvie
 | Methods | `CometChat.deleteGroup(guid:)`: `static func deleteGroup(guid: String) async throws -> String` |
 | Returns | `CometChat.deleteGroup(guid:)`: `String`.<br/><br/>A confirmation text. You can ignore it. |
 | Prerequisites | A logged-in user who is an admin or the owner. |
-| Errors | `.invalidGUID`. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
+| Errors | `.blankGUID` for an empty GUID. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
 | Related | [Leave a group](https://www.cometchat.com/docs/sdk/ios/v5/leave-group) |
 
 ***
@@ -7157,7 +7230,7 @@ If the logged-in user was removed while the app was closed, there is no event. T
 |  | `BannedGroupMembersRequest.fetchNext()`: `func fetchNext() async throws -> [GroupMember]` |
 | Returns | `CometChat.kickGroupMember(uid:guid:)`: `String`.<br/><br/>`CometChat.banGroupMember(uid:guid:)`: `String`.<br/><br/>`CometChat.unbanGroupMember(uid:guid:)`: `String`.<br/><br/>`BannedGroupMembersRequest.BannedGroupMembersRequestBuilder(guid:)`: nothing. A builder for the banned members of `guid`, 30 per page.<br/><br/>`BannedGroupMembersRequest.fetchNext()`: `[GroupMember]`. The next page of banned members; `[]` once there are no more.<br/><br/>The three actions return a confirmation text. You can ignore it. |
 | Prerequisites | A logged-in user with a higher scope than the member. |
-| Errors | `CometChat.kickGroupMember(uid:guid:)`: `.blankUID`, then `.blankGUID`.<br/><br/>`.invalidUID`, `.invalidGUID` for empty ids. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
+| Errors | `CometChat.kickGroupMember(uid:guid:)`: `.blankUID`, then `.blankGUID`.<br/><br/>`.blankUID` or `.blankGUID` for an empty ID, in all three actions and in the list of banned members. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
 | Related | [User and group events](https://www.cometchat.com/docs/sdk/ios/v5/entity-events) |
 
 ***
@@ -7220,7 +7293,7 @@ The scopes in this event are texts: `"admin"`, `"moderator"` or `"participant"`.
 |  | `CometChat.groupEvents(in:)`: `static func groupEvents(in guid: String? = nil) -> AsyncStream<GroupEvent>` |
 | Returns | `CometChat.updateGroupMemberScope(uid:guid:scope:)`: `String`.<br/><br/>`CometChat.groupEvents(in:)`: `AsyncStream<GroupEvent>`. `guid`: only that group's events; `nil`: all.<br/><br/>A confirmation text. You can ignore it. |
 | Prerequisites | A logged-in user who is an admin, or a moderator who changes a lower-ranked member. |
-| Errors | `.invalidUID`, `.invalidGUID` for empty ids. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
+| Errors | `.blankUID`, `.blankGUID` for empty IDs. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
 | Related | [Group member model](https://www.cometchat.com/docs/sdk/ios/v5/reference/entities#groupmember) |
 
 ***
@@ -7268,9 +7341,9 @@ if group.owner == CometChat.loggedInUser?.uid {
 | Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
 | Methods | `CometChat.transferGroupOwnership(uid:guid:)`: `static func transferGroupOwnership(uid: String, guid: String) async throws -> String` |
 |  | `CometChat.getGroup(guid:)`: `static func getGroup(guid: String) async throws -> Group` |
-| Returns | `CometChat.transferGroupOwnership(uid:guid:)`: `String`.<br/><br/>`CometChat.getGroup(guid:)`: `Group`.<br/><br/>A confirmation text. You can ignore it. |
+| Returns | `CometChat.transferGroupOwnership(uid:guid:)`: `String`.<br/><br/>`CometChat.getGroup(guid:)`: `Group`.<br/><br/>The text that `transferGroupOwnership` returns is a confirmation. You can ignore it. |
 | Prerequisites | The logged-in user is the owner. |
-| Errors | `CometChat.transferGroupOwnership(uid:guid:)`: `.blankUID`, then `.blankGUID`.<br/><br/>`CometChat.getGroup(guid:)`: `.blankGUID`, server and transport errors.<br/><br/>`.invalidUID`, `.invalidGUID` for empty ids. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
+| Errors | `CometChat.transferGroupOwnership(uid:guid:)`: `.blankUID`, then `.blankGUID`.<br/><br/>`CometChat.getGroup(guid:)`: `.blankGUID`, server and transport errors.<br/><br/>The server refuses the call for anyone but the owner. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
 | Related | [Group model](https://www.cometchat.com/docs/sdk/ios/v5/reference/entities#group) |
 
 ***
@@ -7623,10 +7696,12 @@ try await CometChat.retryAllFailedMessages()
 ```swift
 
 try await CometChat.cancelPending(outgoingMessage)      // still waiting
-try await CometChat.discardLocalMessage("muid-of-a-failed-message")
+for failed in try await CometChat.getFailedMessages() {
+    try await CometChat.discardLocalMessage(failed.localMessageId ?? failed.muid)
+}
 ```
 
-Both remove the message from this device. They throw `.offlineMessageInFlight` when it is being sent right now, and `.offlineMessageNotFound` when it was sent already.
+Both remove the message from this device. `discardLocalMessage` takes the `localMessageId`, which differs from the `muid` if you set your own `muid`. They throw `.offlineMessageInFlight` when it is being sent right now, and `.offlineMessageNotFound` when it was sent already.
 
 When the user deletes a conversation, or leaves or deletes a group, its waiting messages are discarded too.
 
@@ -7708,16 +7783,15 @@ Match messages by `id`: replace one you already show, and add the others.
 A simpler way that is right for most chat screens: when `.messageSyncCompleted` comes, load the open chat again with `.cacheOnly`. The cache is up to date then, and it costs no request:
 
 ```swift
-let request = MessagesRequest.MessageRequestBuilder().set(uid: "cometchat-uid-2").set(limit: 50).build()
-
 for await event in CometChat.offlineEvents() {
     if case .messageSyncCompleted = event {
+        let request = MessagesRequest.MessageRequestBuilder().set(uid: "cometchat-uid-2").set(limit: 50).build()
         for try await page in request.fetchPrevious(policy: .cacheOnly) { render(page.messages) }
     }
 }
 ```
 
-Create a new request for each reload. A request that has already loaded a page continues with the next older one.
+Create a new request for each reload, as here. A request that has already loaded a page continues with the next older one.
 
 | Outcome | Meaning |
 | --- | --- |
@@ -8234,7 +8308,7 @@ Only what you set is sent; the rest stays as it was. Show the values of `saved`,
 | | `reactionsPreference` | `.DONT_SUBSCRIBE`, `.SUBSCRIBE_TO_REACTIONS_ON_OWN_MESSAGES`, `.SUBSCRIBE_TO_REACTIONS_ON_ALL_MESSAGES` |
 | `groupPreferences` | `memberAddedPreference`, `memberJoinedPreference`, `memberLeftPreference`, `memberKickedPreference`, `memberBannedPreference`, `memberUnbannedPreference`, `memberScopeChangedPreference` | `.SUBSCRIBE`, `.DONT_SUBSCRIBE` |
 | `mutePreferences` | `DNDPreference`, `schedulePreference` | See below |
-| | `usePrivacyTemplate` | `true` uses your [privacy template](https://www.cometchat.com/docs/notifications/templates-and-sounds), which leaves the message text out |
+| `usePrivacyTemplate` | Its own setting, not a group | `true` uses your [privacy template](https://www.cometchat.com/docs/notifications/templates-and-sounds), which leaves the message text out |
 
 `resetPreferences()` goes back to your dashboard's defaults and returns them.
 
@@ -8334,7 +8408,7 @@ The complete extension, with the app group and the helper that turns `userInfo` 
 
 1. A Notification Service Extension with the **CometChatSDK** product added to its target.
 2. The same app group in the app and in the extension, passed as `extensionGroupID` in **both** `initialize` calls.
-3. Pushes with `mutable-content` set to `1`. Without it iOS doesn't run the extension. Set it in your [push template](https://www.cometchat.com/docs/notifications/templates-and-sounds).
+3. Pushes with `mutable-content` set to `1`. Without it iOS doesn't run the extension. Turn on **Include mutable-content** in your APNs provider's settings in the [Dashboard](https://www.cometchat.com/docs/dashboard/notifications/settings).
 
 In v5 the extension calls `initialize` first. In v4 it could skip that.
 
@@ -8348,7 +8422,7 @@ In v5 the extension calls `initialize` first. In v4 it could skip that.
 
 Call it in the extension only. When the app is running, mark messages as delivered [from the message event](https://www.cometchat.com/docs/sdk/ios/v5/delivery-read-receipts).
 
-## If receipts don't arrive
+## If no receipt arrives
 
 | Check | How |
 | --- | --- |
@@ -8531,7 +8605,7 @@ Start with [Push Ringing](https://www.cometchat.com/docs/calls/ios/voip-calling)
 
 ## Apps with their own PushKit code
 
-If your app already handles PushKit and CallKit and uses the [calling methods of the Chat SDK](https://www.cometchat.com/docs/sdk/ios/v5/calling-overview#the-chat-sdks-own-calling-methods), keep that code and register the VoIP token with v5:
+If your app already handles PushKit and CallKit and uses the [calling methods of the Chat SDK](https://www.cometchat.com/docs/sdk/ios/v5/calling-overview#calling-methods-in-the-chat-sdk), keep that code and register the VoIP token with v5:
 
 ```swift
 import PushKit
@@ -8593,7 +8667,7 @@ extension CallPushes: PKPushRegistryDelegate {
 Rules for the incoming push:
 
 1. **Report every VoIP push to CallKit** with `reportNewIncomingCall`, before you do anything slow. iOS stops an app that doesn't, and later stops sending it VoIP pushes.
-2. The payload has `callAction`, `sessionId`, `callType`, `sender` and `senderName`. Ring only for `callAction` `"initiated"`. For `"cancelled"`, `"unanswered"`, `"rejected"`, `"busy"` or `"ended"`, end the CallKit call.
+2. The payload has `callAction`, `sessionId`, `callType`, `sender` and `senderName`. Ring only for `callAction` `"initiated"`. For `"cancelled"`, `"unanswered"`, `"rejected"`, `"busy"` or `"ended"`, end the CallKit call. Do the same for `"ongoing"` if the call was answered on another of the user's devices. If there is no CallKit call to end, for example because the push has just started the app, rule 1 still holds: report a call, then end it at once.
 3. When the user answers in CallKit, open the session, then call `CometChat.acceptCall(sessionID:)` and join the call.
 4. When the app is running, the call also arrives on [`callEvents()`](https://www.cometchat.com/docs/sdk/ios/v5/call-events). Compare the session ID, so the same call doesn't ring twice.
 
@@ -8752,22 +8826,31 @@ Source: https://www.cometchat.com/docs/sdk/ios/v5/ai-agents
 An AI agent is a user in your app who answers by itself. Send it a text message, show the answer as it is written, and keep the saved message at the end:
 
 ```swift
-let agent = "AGENT_UID"
+func ask(_ question: String, agent: String) async throws {
+    let events = CometChat.aiAssistantEvents()       // before the send, so no step is missed
 
-async let events: Void = {
-    var answer = ""
-    for await event in CometChat.aiAssistantEvents() {
-        guard case .aiAssistantEventReceived(let step) = event else { continue }
-        if let content = step as? AIAssistantContentReceivedEvent {
-            answer += content.delta
-            show(answer)
+    let reader = Task {
+        var answer = ""
+        for await event in events {
+            guard case .aiAssistantEventReceived(let step) = event else { continue }
+            if let content = step as? AIAssistantContentReceivedEvent {
+                answer += content.delta
+                show(answer)
+            }
+            if step is AIAssistantRunFinishedEvent { return }
         }
-        if step is AIAssistantRunFinishedEvent { return }
     }
-}()
+    let timeout = Task {
+        try await Task.sleep(for: .seconds(60))
+        reader.cancel()                              // no event says that an agent will not answer
+    }
+    defer { reader.cancel(); timeout.cancel() }
 
-try await CometChat.send(TextMessage(receiverUid: agent, text: "What are your opening hours?", receiverType: .user))
-await events
+    try await CometChat.send(TextMessage(receiverUid: agent, text: question, receiverType: .user))
+    await reader.value
+}
+
+try await ask("What are your opening hours?", agent: "AGENT_UID")
 ```
 
 You create and set up agents in the dashboard. See [AI Agents](https://www.cometchat.com/docs/ai-agents).
@@ -9115,7 +9198,6 @@ for await event in CometChat.notificationFeedEvents() {
 Your campaign statistics come from these calls:
 
 ```swift
-await render()
 
 
 try await CometChat.markFeedItemAsDelivered(item)                        // it reached the device
@@ -9153,6 +9235,8 @@ func campaignPush(_ payload: [String: JSONValue], tapped: Bool) async {
 ```
 
 Call it with `tapped: false` in your [Notification Service Extension](https://www.cometchat.com/docs/sdk/ios/v5/app-extensions), and with `tapped: true` when the user taps. [App extensions](https://www.cometchat.com/docs/sdk/ios/v5/app-extensions#mark-messages-as-delivered) has the helper that makes the payload. To open one item, use `getNotificationFeedItem(id:)`.
+
+## What an item holds
 
 | Property | Type | Description |
 | --- | --- | --- |
@@ -9211,7 +9295,7 @@ Call it with `tapped: false` in your [Notification Service Extension](https://ww
 # Calling
 Source: https://www.cometchat.com/docs/sdk/ios/v5/calling-overview
 
-> Add voice and video calls to an iOS app: which CometChat SDK starts, rings and shows a call, and what the Chat SDK's own calling methods still do.
+> Add voice and video calls to an iOS app: which CometChat SDK starts, rings and shows a call, and what the calling methods in the Chat SDK still do.
 
 Voice and video calls use CometChat's [Calls SDK](https://www.cometchat.com/docs/calls/ios/overview) next to this SDK. With version 5.1 the Calls SDK starts, answers and ends a call, and shows it. The [Push Notifications SDK](https://www.cometchat.com/docs/calls/ios/voip-calling) makes the phone ring when your app is closed. This SDK keeps calls in the conversation's history.
 
@@ -9274,7 +9358,7 @@ for message in try await request.fetchPrevious() {
 
 For a list of all calls with their length and recordings, use the Calls SDK's [Call Logs](https://www.cometchat.com/docs/calls/ios/call-logs).
 
-## The Chat SDK's own calling methods
+## Calling methods in the Chat SDK
 
 `initiateCall`, `acceptCall`, `rejectCall`, `cancelCall`, `endCall`, `getActiveCall`, `clearActiveCall` and [`callEvents()`](https://www.cometchat.com/docs/sdk/ios/v5/call-events) still work in v5, so an app that uses them keeps ringing. The Calls SDK 5.1 supersedes them. Use that in a new app, and don't mix both ways in one app.
 
@@ -9326,7 +9410,7 @@ To move an app over, see [Migrating from legacy ringing](https://www.cometchat.c
 |  | `CometChat.clearActiveCall()`: `static func clearActiveCall() async` |
 |  | `CometChat.getCallParticipantCount(sessionID:type:)`: `static func getCallParticipantCount(sessionID: String, type: CometChat.CallFlowMode) async throws -> Int` |
 |  | `CometChat.getUserAuthToken()`: `static func getUserAuthToken() async -> String?` |
-| Returns | `CometChat.initiateCall(_:)`: `Call`. Rings the receiver. The returned call has its `sessionID`.<br/><br/>`CometChat.initiateCall(_:timeout:)`: `Call`. Rings the receiver for `timeout` seconds (truncated to whole seconds; `<= 0` means the 45 s default). Unanswered by then, the call is marked `unanswered`, `callEvents()` yields `.outgoingCallRejected` with that status, and `getActiveCall()` returns `nil`. An answer, `endCall` or `rejectCall` stops the timer.<br/><br/>`CometChat.acceptCall(sessionID:)`: `Call`.<br/><br/>`CometChat.rejectCall(sessionID:status:)`: `Call`. `.rejected`, `.busy` or `.cancelled` (the caller cancelling).<br/><br/>`CometChat.cancelCall(sessionID:)`: `Call`. The caller cancels an outgoing call before it is answered (`rejectCall(status: .cancelled)`).<br/><br/>`CometChat.endCall(sessionID:)`: `Call`. A running call session (`startCall`) stops.<br/><br/>`CometChat.getActiveCall()`: `Call?`. The call this device initiated or accepted, until it ends.<br/><br/>`CometChat.clearActiveCall()`: nothing. Forgets the active call. callEnded` with the call that was active.<br/><br/>`CometChat.getCallParticipantCount(sessionID:type:)`: `Int`. A room the server does not know has 0 participants.<br/><br/>`CometChat.getUserAuthToken()`: `String?`. The logged-in user's auth token, or `nil` when nobody is logged in or the SDK is not initialized. UI Kit and the Calls SDK hand it on. |
+| Returns | `CometChat.initiateCall(_:)`: `Call`. Rings the receiver. The returned call has its `sessionID`.<br/><br/>`CometChat.initiateCall(_:timeout:)`: `Call`. Rings the receiver for `timeout` seconds (truncated to whole seconds; `<= 0` means the 45 s default). Unanswered by then, the call is marked `unanswered`, `callEvents()` yields `.outgoingCallRejected` with that status, and `getActiveCall()` returns `nil`. An answer, `endCall` or `rejectCall` stops the timer.<br/><br/>`CometChat.acceptCall(sessionID:)`: `Call`.<br/><br/>`CometChat.rejectCall(sessionID:status:)`: `Call`. `.rejected`, `.busy` or `.cancelled` (the caller cancelling).<br/><br/>`CometChat.cancelCall(sessionID:)`: `Call`. The caller cancels an outgoing call before it is answered (`rejectCall(status: .cancelled)`).<br/><br/>`CometChat.endCall(sessionID:)`: `Call`. A running call session (`startCall`) stops.<br/><br/>`CometChat.getActiveCall()`: `Call?`. The call this device initiated or accepted, until it ends.<br/><br/>`CometChat.clearActiveCall()`: nothing. Forgets the active call. A running call session (`startCall`) stops, and its stream gives `.callEnded` with that call.<br/><br/>`CometChat.getCallParticipantCount(sessionID:type:)`: `Int`. A room the server does not know has 0 participants.<br/><br/>`CometChat.getUserAuthToken()`: `String?`. The logged-in user's auth token, or `nil` when nobody is logged in or the SDK is not initialized. UI Kit and the Calls SDK hand it on. |
 | Prerequisites | A logged-in user. For the call itself, the Calls SDK and the camera and microphone texts in `Info.plist`. |
 | Errors | `CometChat.initiateCall(_:)`: `.callInProgress` while another call is active, `.blankUID` / `.blankGUID`, server and transport errors.<br/><br/>`CometChat.initiateCall(_:timeout:)`: as `initiateCall(_:)`.<br/><br/>`CometChat.acceptCall(sessionID:)`: `.callInProgress`, `.invalidSessionID`.<br/><br/>`CometChat.rejectCall(sessionID:status:)`: `.invalidCallStatus` for another status, `.invalidSessionID`.<br/><br/>`CometChat.endCall(sessionID:)`: `.invalidSessionID`.<br/><br/>`CometChat.getCallParticipantCount(sessionID:type:)`: `.invalidSessionID`, `.callError` before app settings arrive.<br/><br/>`.callInProgress`, `.invalidSessionID`, `.invalidCallStatus`, `.blankUID` or `.blankGUID`, `.notLoggedIn`, and network and server errors.<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](https://www.cometchat.com/docs/sdk/ios/v5/error-codes). |
 | Related | [Calls SDK](https://www.cometchat.com/docs/calls/ios/overview) · [Call models](https://www.cometchat.com/docs/sdk/ios/v5/reference/calls) |
@@ -9405,10 +9489,11 @@ for await event in try await CometChat.startCall(callSettings: settings) {
     case .userJoined(let user): show(user.name ?? "", "joined")
     case .userLeft(let user): show(user.name ?? "", "left")
     case .error(let error): log("Call error", error)
-    case .callEnded: show("Close the call screen")       // always the last event
+    case .callEnded: log("Call ended")
     default: break
     }
 }
+show("Close the call screen")       // the stream ends with the call, also after an error
 ```
 
 | Case | Description |
@@ -9546,7 +9631,8 @@ When the server no longer accepts the auth token, it answers `AUTH_ERR_AUTH_TOKE
 
 | Constant | Code | Meaning and what to do |
 | --- | --- | --- |
-| `.blankUID`<br/>`.blankGUID` | `ERROR_BLANK_UID`<br/>`ERROR_BLANK_GUID` | The receiver is empty |
+| `.blankUID`<br/>`.blankGUID` | `ERROR_BLANK_UID`<br/>`ERROR_BLANK_GUID` | The UID or GUID is empty: the receiver of a message, a user, or a group |
+| `.invalidUID`<br/>`.invalidGUID` | `ERROR_INVALID_UID`<br/>`ERROR_INVALID_GUID` | The same, from media messages, receipts, unread counts and the list of group members |
 | `.invalidMessage`<br/>`.invalidMessageType` | `ERROR_INVALID_MESSAGE`<br/>`ERROR_INVALID_MESSAGE_TYPE` | The message can't be sent as it is, for example a media message whose file can't be read |
 | `.invalidMessageID` | `ERROR_INVALID_MESSAGE_ID` | The message has no server ID yet, or the ID isn't valid |
 | `.messageNotAReceiver` | `ERROR_MESSAGE_NOT_A_RECEIVER` | You can't mark your own message as unread |
@@ -9554,7 +9640,6 @@ When the server no longer accepts the auth token, it answers `AUTH_ERR_AUTH_TOKE
 | `.invalidReaction` | `ERROR_INVALID_REACTION` | The emoji is empty |
 | `.receiptsTemporarilyBlocked` | `ERROR_RECEIPTS_TEMPORARILY_BLOCKED` | The server doesn't take receipts for the moment. Nothing to show |
 | `.limitExceeded` | `ERROR_LIMIT_EXCEEDED` | The page size is above the limit |
-| `.uidGUIDNotSpecified` | `ERROR_UID_GUID_NOT_SPECIFIED` | A message request without `set(uid:)` or `set(guid:)` |
 | `.setUpdateAfter`<br/>`.filtersMissing` | `ERROR_SETUPDATEAFTER`<br/>`ERROR_FILTERS_MISSING` | A request needs one more setting. See [Pagination](https://www.cometchat.com/docs/sdk/ios/v5/message-filtering-pagination) |
 | `.conversationNotFound` | `ERROR_CONVERSATION_NOT_FOUND` | There is no conversation with this user or group yet |
 
@@ -9789,7 +9874,7 @@ Call it before `initialize` to see everything from the first line, or at any lat
 | `.notice` | Unusual but fine |
 | `.warning` | Something went wrong and the SDK dealt with it |
 | `.error` | Something failed |
-| `.off` | Logs nothing. |
+| `.off` | Nothing, except the warning about [Auth Keys](https://www.cometchat.com/docs/sdk/ios/v5/logging#what-is-never-in-the-log) |
 
 Without this call, the SDK logs errors only. If you build the SDK from source in a debug build, it starts at `.info`.
 
@@ -9920,7 +10005,7 @@ Start with the [log](https://www.cometchat.com/docs/sdk/ios/v5/logging): `CometC
 | --- | --- | --- |
 | No push at all | A wrong provider ID, or a sandbox token with a production provider | Match the provider to the build. See [Notifications](https://www.cometchat.com/docs/sdk/ios/v5/notifications) |
 | Pushes for the previous user | The token wasn't unregistered | Call `unregisterPushToken()` before `logout()` |
-| No delivery receipt from a push | The extension doesn't run, or has no login | See [its checks](https://www.cometchat.com/docs/sdk/ios/v5/marking-delivered-with-push-notification#if-receipts-dont-arrive) |
+| No delivery receipt from a push | The extension doesn't run, or has no login | See [its checks](https://www.cometchat.com/docs/sdk/ios/v5/marking-delivered-with-push-notification#if-no-receipt-arrives) |
 | No ringing while the app is closed | Normal pushes don't start your app | Use VoIP pushes. See [Call screen from a push](https://www.cometchat.com/docs/sdk/ios/v5/launch-call-screen-on-tap-of-push-notification) |
 | `.callInProgress` | The last call wasn't ended on this device | Call `endCall`, or `clearActiveCall()` when your call screen closes |
 | `.callsFrameworkNotFound` | v5 doesn't find the Calls SDK by itself | See [Call sessions](https://www.cometchat.com/docs/sdk/ios/v5/call-sessions) |
@@ -10297,7 +10382,7 @@ Times are Unix times in seconds, and `0` when it hasn't happened.
 
 | Property | Type | Description |
 | --- | --- | --- |
-| `conversationId` | `String?` | The server's conversation id, for example `user_alice_user_bob` or `group_g1`. |
+| `conversationId` | `String?` | The conversation's ID, for example `alice_user_bob` or `group_g1`. |
 | `conversationType` | `CometChatConversationType` | A one-to-one (`.user`) or group conversation. |
 | `unreadMessageCount` | `Int` | Unread messages in the conversation. |
 | `updatedAt` | `Double` | When the conversation last changed; `0` = unknown. |
@@ -10602,7 +10687,7 @@ Source: https://www.cometchat.com/docs/sdk/ios/v5/reference/calls
 
 > The call types of the CometChat iOS Chat SDK v5: CallSettings, CallManager, AudioDevice and the engine types.
 
-These types belong to the [Chat SDK's own calling methods](https://www.cometchat.com/docs/sdk/ios/v5/calling-overview#the-chat-sdks-own-calling-methods) and to [call sessions](https://www.cometchat.com/docs/sdk/ios/v5/call-sessions). A new app uses the types of the [Calls SDK](https://www.cometchat.com/docs/calls/ios/overview) instead.
+These types belong to the [Chat SDK's own calling methods](https://www.cometchat.com/docs/sdk/ios/v5/calling-overview#calling-methods-in-the-chat-sdk) and to [call sessions](https://www.cometchat.com/docs/sdk/ios/v5/call-sessions). A new app uses the types of the [Calls SDK](https://www.cometchat.com/docs/calls/ios/overview) instead.
 
 The `Call` message itself is on [Messages](https://www.cometchat.com/docs/sdk/ios/v5/reference/messages#call).
 
