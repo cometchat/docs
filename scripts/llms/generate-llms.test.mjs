@@ -426,7 +426,7 @@ test('JavaScript contract facts preserve names, rejection branches and typing di
     method: 'getLoggedinUser()', resolves: ['User', null], missingUser: { resolves: null },
     asynchronousStorageReadFailure: { resolves: null },
     synchronousStorageAccessException: { rejects: 'CometChatException' },
-    inFlightOfflineStartChain: { forwardsRejection: true }, internalMethod: 'getLoggedInUser',
+    inFlightOfflineStartChain: { forwardsRejection: true },
   });
   assert.deepEqual(value('receipts.receiver'), { model: 'MessageReceipt', getter: 'getReceiver()', absentGetter: 'getReceiverId()' });
   assert.deepEqual(value('groups.memberScopes'), { accepted: ['admin', 'moderator', 'participant', 'member'], treatedAs: { member: 'participant' } });

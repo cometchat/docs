@@ -1,7 +1,8 @@
 # Snippet extractor
 
-`extract-snippets.mjs` is the only code-fence parser in `scripts/`. The snippet check and the `llms-full.txt`
-generator both import it, so they see the same code. Neither may parse fences on its own.
+`extract-snippets.mjs` is the only code-fence parser in `scripts/`. The `llms-full.txt` generator imports it. A snippet
+check, which compiles the code blocks, is planned and isn't in this repository yet: it has to import it too, so that
+both see the same code. Neither may parse fences on its own.
 
 It is one dependency-free ES module for Node 20. It does no I/O when imported. It uses line rules only, not an
 MDX parser.
@@ -32,7 +33,7 @@ const toCheck = selectCheckBlocks(blocks);
 
 `folded[]` entries are `{ pagePath, line, endLine, language }`. `errors[]` entries are `{ pagePath, line, message }`.
 
-`selectCheckBlocks(blocks)` returns the blocks the snippet check compiles: languages in `CHECK_LANGUAGES`, which
+`selectCheckBlocks(blocks)` returns the blocks for the planned snippet check to compile: languages in `CHECK_LANGUAGES`, which
 are `js`, `javascript`, `jsx`, `ts`, `typescript` and `tsx`. Fragments are included. Every other language
 (`bash`, `json` …) stays in `blocks` for the generator and never reaches the check.
 
@@ -73,8 +74,8 @@ console.log(currentUser);
 - The block is returned with `fragment: true` and `fixture: 'loggedIn'`. The marker line stays in `code`.
 - Without a marker, `fragment` is `false` and `fixture` is `null`.
 - Any other spelling (`// Fixture: x`, `// fixture: 1x`), or a marker below the first line, is an error.
-- The extractor only reads the marker. The snippet check defines each fixture (here, a logged-in user in
-  `currentUser`), resolves the name and rejects an unknown one. A marker never hides a diagnostic.
+- The extractor only reads the marker. The planned snippet check defines each fixture (here, a logged-in user
+  in `currentUser`), resolves the name and rejects an unknown one. A marker never hides a diagnostic.
 - Other languages ignore the marker.
 
 ## Tests and counts
