@@ -38,6 +38,8 @@ export COMETCHAT_REST_API_KEY="YOUR_REST_API_KEY"
 
 Both files do the same thing. `createCometChatAuthToken(uid)` sends `POST https://{appId}.api-{region}.cometchat.io/v3/users/{uid}/auth_tokens` with the `apikey` header and returns `data.authToken`. A failed request, an error status or a response without a token raises an error with CometChat's error code, such as `ERR_UID_NOT_FOUND`, instead of returning an empty token.
 
+The endpoint returns the user's existing token when there is one. To get a new token each time, for example because you rotate tokens, send `{ "force": true }` in the body. See [Create Auth Token](/rest-api/auth-tokens/create).
+
 `loginResponse()` shows where the token goes: call it from your login handler after your own check has passed, with the user record that check returned. The `uid` comes from that record, never from the request.
 
 Run either file from the command line with the `uid` of an existing user to check your setup. It prints a token, so run it only against a test app.
@@ -69,7 +71,7 @@ export async function createCometChatAuthToken(uid) {
       "Content-Type": "application/json",
       Accept: "application/json",
     },
-    body: "{}", // the only body field, force, is optional
+    body: "{}", // { "force": true } always creates a new token
     signal: AbortSignal.timeout(10000),
   });
 
@@ -140,7 +142,7 @@ function createCometChatAuthToken(string $uid): string
     $ch = curl_init($url);
     curl_setopt_array($ch, [
         CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => '{}', // the only body field, force, is optional
+        CURLOPT_POSTFIELDS     => '{}', // { "force": true } always creates a new token
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_TIMEOUT        => 10,
         CURLOPT_HTTPHEADER     => ['apikey: ' . $restApiKey, 'Content-Type: application/json', 'Accept: application/json'],
@@ -211,27 +213,20 @@ Your login handler then sends the result of `loginResponse()` as JSON:
 
 ## Step 3: log in from your app
 
-Use the token from the login response. On the next launch the SDK still has the session, so no new token is needed. It can be another account's, left on this device, so compare it with the user of your app's own session before you use it. Save `chatUid` with that session when the user signs in, and call `resumeChat(chatUid)` with it at launch. Run your chat setup from one function that both paths call.
+Both paths, a fresh login and the next launch, use [`openSession()`](/sdk/react-native/v5/authentication-overview#check-for-an-existing-session). It reuses the session on this device only when it belongs to `chatUid`, ends anyone else's, and logs in when there is none.
+
+Save `chatUid` with your app's own session when the user signs in, and call `resumeChat(chatUid)` with it at launch. The user can still be signed in to your app while the chat session is gone, so your server also needs a small endpoint for that case: `POST /chat-token` reads the user from your app's own session and returns `{ "chatAuthToken": "..." }`, from `createCometChatAuthToken()`.
 
 <Tabs>
 <Tab title="JavaScript">
 ```javascript
 import { CometChat } from "@cometchat/chat-sdk-react-native";
+// openSession() is on the Authentication page: put it in a module of your app
+import { openSession } from "./chat-session";
 
 // Runs after a fresh login and for a restored session, once it is known to be this user's.
 function onLoggedIn(user) {
   console.log("CometChat ready for", user.getUid());
-}
-
-// CometChat stores UIDs in lowercase.
-const isUser = (user, uid) => user.getUid().toLowerCase() === uid.toLowerCase();
-
-// Returns the session on this device if it is uid's, and ends anyone else's.
-async function endOtherSession(uid) {
-  const user = await CometChat.getLoggedinUser();
-  if (!user || isUser(user, uid)) return user;
-  await CometChat.logout().catch(() => {}); // it ends on this device even if the server doesn't answer
-  return null;
 }
 
 // Call from the code that submits your login form. CometChat.init() has already run.
@@ -241,33 +236,34 @@ async function loginToApp(credentials) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(credentials),
   });
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data.error ?? "Login failed");
-  }
+  if (!response.ok) throw new Error("Login failed");
+  const { chatUid, chatAuthToken } = await response.json();
+  onLoggedIn(await openSession(chatUid, () => CometChat.login(chatAuthToken)));
+}
 
-  await endOtherSession(data.chatUid);
-  const user = await CometChat.login(data.chatAuthToken);
-  if (!isUser(user, data.chatUid)) {
-    await CometChat.logout().catch(() => {});
-    throw new Error("The chat token belongs to another user");
-  }
-  onLoggedIn(user);
+// Asked only when the device has no session to reuse.
+async function getAuthToken() {
+  const response = await fetch("https://api.example.com/chat-token", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${yourSession.token}` }, // how your app signs in to your server
+  });
+  if (!response.ok) throw new Error(`Token request failed: ${response.status}`);
+  const { chatAuthToken } = await response.json();
+  return chatAuthToken;
 }
 
 // Call at launch, after CometChat.init(), with the chatUid of your app's own session.
-// Show your login form when it returns false.
+// It rejects when there is no session to reuse and no new token: show your login form then.
 async function resumeChat(chatUid) {
-  const user = await endOtherSession(chatUid);
-  if (!user) return false; // no session to reuse: a new login gets a token
-  onLoggedIn(user);
-  return true;
+  onLoggedIn(await openSession(chatUid, async () => CometChat.login(await getAuthToken())));
 }
 ```
 </Tab>
 <Tab title="TypeScript">
 ```typescript
 import { CometChat } from "@cometchat/chat-sdk-react-native";
+// openSession() is on the Authentication page: put it in a module of your app
+import { openSession } from "./chat-session";
 
 interface LoginResponse {
   user: { id: string; name: string };
@@ -280,18 +276,6 @@ function onLoggedIn(user: CometChat.User): void {
   console.log("CometChat ready for", user.getUid());
 }
 
-// CometChat stores UIDs in lowercase.
-const isUser = (user: CometChat.User, uid: string): boolean =>
-  user.getUid().toLowerCase() === uid.toLowerCase();
-
-// Returns the session on this device if it is uid's, and ends anyone else's.
-async function endOtherSession(uid: string): Promise<CometChat.User | null> {
-  const user: CometChat.User | null = await CometChat.getLoggedinUser();
-  if (!user || isUser(user, uid)) return user;
-  await CometChat.logout().catch(() => {}); // it ends on this device even if the server doesn't answer
-  return null;
-}
-
 // Call from the code that submits your login form. CometChat.init() has already run.
 async function loginToApp(credentials: { email: string; password: string }): Promise<void> {
   const response = await fetch("https://api.example.com/login", {
@@ -299,27 +283,26 @@ async function loginToApp(credentials: { email: string; password: string }): Pro
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(credentials),
   });
-  if (!response.ok) {
-    throw new Error("Login failed");
-  }
-  const data = (await response.json()) as LoginResponse;
+  if (!response.ok) throw new Error("Login failed");
+  const { chatUid, chatAuthToken } = (await response.json()) as LoginResponse;
+  onLoggedIn(await openSession(chatUid, () => CometChat.login(chatAuthToken)));
+}
 
-  await endOtherSession(data.chatUid);
-  const user: CometChat.User = await CometChat.login(data.chatAuthToken);
-  if (!isUser(user, data.chatUid)) {
-    await CometChat.logout().catch(() => {});
-    throw new Error("The chat token belongs to another user");
-  }
-  onLoggedIn(user);
+// Asked only when the device has no session to reuse.
+async function getAuthToken(): Promise<string> {
+  const response = await fetch("https://api.example.com/chat-token", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${yourSession.token}` }, // how your app signs in to your server
+  });
+  if (!response.ok) throw new Error(`Token request failed: ${response.status}`);
+  const { chatAuthToken } = (await response.json()) as { chatAuthToken: string };
+  return chatAuthToken;
 }
 
 // Call at launch, after CometChat.init(), with the chatUid of your app's own session.
-// Show your login form when it returns false.
-async function resumeChat(chatUid: string): Promise<boolean> {
-  const user = await endOtherSession(chatUid);
-  if (!user) return false; // no session to reuse: a new login gets a token
-  onLoggedIn(user);
-  return true;
+// It rejects when there is no session to reuse and no new token: show your login form then.
+async function resumeChat(chatUid: string): Promise<void> {
+  onLoggedIn(await openSession(chatUid, async () => CometChat.login(await getAuthToken())));
 }
 ```
 </Tab>
