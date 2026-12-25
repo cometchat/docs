@@ -1,0 +1,125 @@
+---
+title: "Swift concurrency"
+description: "How the CometChat iOS SDK v5 works with tasks, actors, event streams and cancellation, in Swift 5 and Swift 6 language mode."
+---
+
+Version 5 is built on Swift's own concurrency: `async` functions, `AsyncStream` and `Sendable` values. This page explains what that means for your code. The rest of these docs assumes it.
+
+## Call from any actor
+
+No SDK call is tied to the main actor, and none blocks it. Call from a view model on `@MainActor`, and after `await` you are back on the main actor, ready to update the screen. There is no `DispatchQueue.main.async` to write.
+
+```swift
+import CometChatSDK
+
+@MainActor
+final class ProfileModel {
+    private(set) var name = ""
+
+    func load() async throws {
+        let user = try await CometChat.getUser(uid: "cometchat-uid-2")
+        name = user.name ?? "No name"     // on the main actor
+    }
+}
+```
+
+From code that isn't `async`, such as a button action or `viewDidLoad`, start a `Task`:
+
+```swift
+Task {
+    do {
+        let sent = try await CometChat.send(textMessage)
+        append(sent)
+    } catch {
+        showRetry()
+    }
+}
+```
+
+## Models are values
+
+Messages, users, groups, conversations and errors are `Sendable` structs. You can pass them between tasks and actors freely. Because each holder has its own copy, two rules follow:
+
+- To change a message before you send it, declare it with `var`.
+- When a message changes, replace the copy in your list. Changing one copy doesn't change the others.
+
+```swift
+var draft = TextMessage(receiverUid: "cometchat-uid-2", text: "Hi", receiverType: .user)
+draft.metaData = ["priority": "high"]
+let sent = try await CometChat.send(draft)
+print(draft.id, sent.id)      // 0, and the server's ID: only the returned copy has it
+```
+
+`BaseMessage` is a protocol. In Swift 6 code, write `any BaseMessage` for a message whose kind you don't know yet.
+
+## Events are streams
+
+Each call to an `…Events()` function gives a new `AsyncStream`. Reading it is the subscription, and cancelling the task that reads it ends the subscription. There are no listener IDs to manage.
+
+```swift
+let task = Task {
+    for await event in CometChat.messageEvents() {
+        if case .textMessageReceived(let message) = event { print(message.text) }
+    }
+}
+
+// Later, when the screen goes away
+task.cancel()
+```
+
+- **One reader for each stream.** If two screens need the same events, let each call `messageEvents()` itself.
+- **Ask for the stream before you fetch.** Events are kept from the moment the function returns. If you take the stream, load a page and then read the stream, nothing falls in between.
+- **Streams end at logout.** Message, user, group, call, AI, feed and offline streams finish when the session ends. Start them again after the next login. `loginEvents()`, `connectionEvents()` and `mediaDownloadEvents()` keep going.
+- **Keep a `default` case.** Later versions can add events.
+
+[All real-time events](/sdk/ios/v5/all-real-time-events) lists every stream.
+
+## Cancellation
+
+Cancel a task, and the request it is waiting for is cancelled too. The call then throws `CancellationError`, not a `CometChatError`. Don't show it as a failure:
+
+```swift
+do {
+    let user = try await CometChat.getUser(uid: "cometchat-uid-2")
+    show(user)
+} catch is CancellationError {
+    // The screen went away. Nothing to report.
+} catch {
+    print("Could not load the user: \(error)")
+}
+```
+
+A send that has already left the device may still be delivered after you cancel it. Cancelling the task that reads an [`enqueue`](/sdk/ios/v5/send-message#show-the-message-at-once) send's `updates` doesn't cancel the send.
+
+## Request objects
+
+Requests such as `UsersRequest` and `MessagesRequest` can be shared between tasks. If two tasks call `fetchNext()` at the same moment, the second waits for the first and both get the same page. You don't need an `isLoading` flag to protect the request, only to draw a spinner.
+
+Their **builders** are classes and aren't `Sendable`. Build the request where you configure the builder, and pass the request on.
+
+## Calls that outlive a session
+
+A call that is still running when the user logs out, or when another user logs in, throws `.sessionEnded`. Its result never reaches the next user's screens. Treat it like a cancellation.
+
+## Swift 5 and Swift 6 mode
+
+The SDK works in both language modes, with or without main actor isolation by default. In Swift 6 mode the compiler checks your own code for data races too. v5 has no callback versions of its calls: to call it from code that isn't `async`, see [Move callbacks and listeners](/sdk/ios/v5/upgrading-from-v4#move-callbacks-and-listeners).
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="SwiftUI and UIKit" icon="mobile-screen" href="/sdk/ios/v5/swiftui-and-uikit">
+    A complete chat screen in either framework
+  </Card>
+  <Card title="All real-time events" icon="tower-broadcast" href="/sdk/ios/v5/all-real-time-events">
+    Every stream and its events
+  </Card>
+  <Card title="Error codes" icon="triangle-exclamation" href="/sdk/ios/v5/error-codes">
+    Handle `CometChatError`
+  </Card>
+  <Card title="Best practices" icon="circle-check" href="/sdk/ios/v5/best-practices">
+    Patterns for a production app
+  </Card>
+</CardGroup>

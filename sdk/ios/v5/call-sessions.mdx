@@ -1,0 +1,136 @@
+---
+title: "Call sessions"
+description: "For existing iOS apps: keep using startCall, CallSettings and CallManager with the CometChat Chat SDK v5 by plugging in a call engine."
+---
+
+In v4, `CometChat.startCall` showed the call with the Calls SDK, which the Chat SDK found by itself. In v5 you connect the two with a small adapter.
+
+<Note>
+This page is for apps that already use `startCall`. In a new app, join the call with the Calls SDK directly: see [Join Session](/calls/ios/join-session). That is less code, and it is where new features go.
+</Note>
+
+## Connect the Calls SDK
+
+Write a class that conforms to `CallsEngine`, and register it once after `initialize`:
+
+```swift
+@MainActor
+final class CallsAdapter: CallsEngine {
+    func startSession(
+        _ configuration: CallsEngineConfiguration,
+        events: @escaping @Sendable (CallsEngineEvent) -> Void
+    ) {
+        // Start the Calls SDK in configuration.view, with configuration.jwt and configuration.sessionID,
+        // and pass on what it reports: events(.userJoined(user)), events(.endCallButtonPressed), …
+    }
+    func endSession() { /* leave the session and remove its view */ }
+
+    func switchCamera() {}
+    func muteAudio(_ mute: Bool) {}
+    func pauseVideo(_ pause: Bool) {}
+    func setAudioMode(_ mode: String) {}
+    func switchToVideoCall() {}
+    func startRecording() {}
+    func stopRecording() {}
+    func audioOutputModes() async -> [[String: JSONValue]] { [] }
+    func enterPIPMode() {}
+    func exitPIPMode() {}
+}
+
+@MainActor
+func connectCalls() {
+    CometChat.setCallsEngine(CallsAdapter())
+}
+```
+
+Without an engine, `startCall` throws `.callsFrameworkNotFound`, and the `CallManager` calls do nothing.
+
+## Run a session
+
+`startCall` returns the call's events as a stream:
+
+```swift
+
+let settings = CallSettings.CallSettingsBuilder(callView: callView, sessionId: "SESSION_ID")
+    .setAudioOnlyCall(audioOnly: false)
+    .startWithAudioMuted(audioMuted: true)
+    .build()
+
+for await event in try await CometChat.startCall(callSettings: settings) {
+    switch event {
+    case .userJoined(let user): show(user.name ?? "", "joined")
+    case .userLeft(let user): show(user.name ?? "", "left")
+    case .error(let error): log("Call error", error)
+    case .callEnded: show("Close the call screen")       // always the last event
+    default: break
+    }
+}
+```
+
+| Case | Description |
+| --- | --- |
+| `.userJoined(User)` | Someone joined the call |
+| `.userLeft(User)` | Someone left the call |
+| `.userListUpdated([User])` | Everyone who is in the call now |
+| `.audioModesUpdated([AudioDevice])` | The audio outputs that can be chosen, such as a headset |
+| `.userMuted(muted: User, mutedBy: User)` | `startCall(callSettings:)` only. |
+| `.callSwitchedToVideo(CallSwitchedToVideo)` | `startCall(callSettings:)` only. |
+| `.recordingStarted(User)` | `startCall(callSettings:)` only. |
+| `.recordingStopped(User)` | `startCall(callSettings:)` only. |
+| `.error(CometChatError)` | The session failed, or ending it with `endCall` failed. The last event. |
+| `.callEnded(Call?)` | The last event. |
+
+- If a call from `initiateCall` or `acceptCall` is active, the session joins it. With no active call, `startCall` opens a direct session with your ID, without ringing.
+- **Dropping the stream doesn't end the call.** Call `endCall(sessionID:)`.
+- A second `startCall` while a session runs throws `.callInProgress`.
+
+## Control the call
+
+`CallManager` has v4's names, now with `await`:
+
+```swift
+await CallManager.switchCamera()
+await CallManager().muteAudio(mute: true)
+await CallManager.pauseVideo(video: true)
+await CallManager.setAudioMode(mode: .SPEAKER)
+let outputs = await CometChat.getAudioOutputModes()
+```
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Methods | `CometChat.setCallsEngine(_:)`: `static func setCallsEngine(_ engine: (any CallsEngine)?)` |
+|  | `CometChat.startCall(callSettings:)`: `static func startCall(callSettings: CallSettings) async throws -> AsyncStream<CallSessionEvent>` |
+|  | `CometChat.startCall(sessionID:inView:)`: `static func startCall(sessionID: String, inView: CometChatCallView) async throws -> AsyncStream<CallSessionEvent>` |
+|  | `CometChat.getAudioOutputModes()`: `static func getAudioOutputModes() async -> [CometChat.AudioMode]` |
+|  | `CometChat.enterPIPMode()`: `static func enterPIPMode() async` |
+|  | `CometChat.exitPIPMode()`: `static func exitPIPMode() async` |
+| Returns | `CometChat.setCallsEngine(_:)`: nothing. Plugs the Calls SDK in (see `CallsEngine`). Call it once, before the first `startCall`; `nil` removes it. It survives `initialize` and `logout`.<br/><br/>`CometChat.startCall(callSettings:)`: `AsyncStream<CallSessionEvent>`. Starts the call session in `callSettings`' view. With a call from `initiateCall`/`acceptCall` active it joins that call; with none it starts a direct call (session `v1.<region>.<appID>.<sessionId>`), which then is the active call.<br/><br/>`CometChat.startCall(sessionID:inView:)`: `AsyncStream<CallSessionEvent>`. Joins the active call (from `initiateCall`/`acceptCall`) in `inView` with the default layout. `sessionID` is not read. The stream carries the joined, left, user-list, audio-mode, error and ended events.<br/><br/>`CometChat.getAudioOutputModes()`: `[CometChat.AudioMode]`. The audio routes the running session can use. An unknown route reads as `.SPEAKER`, as in 4.x. `[]` with no session or no engine.<br/><br/>`CometChat.enterPIPMode()`: nothing. Nothing happens without a running session.<br/><br/>`CometChat.exitPIPMode()`: nothing. Nothing happens without a running session. |
+| Prerequisites | A logged-in user, the Calls SDK and an engine. |
+| Errors | `CometChat.startCall(sessionID:inView:)`: `Framework Not there`, `.notInitialized`, `.callNotInitiated` (no active call), `.callInProgress`, `.jsonException`.<br/><br/>`.callsFrameworkNotFound`, `.notInitialized`, `.notLoggedIn`, `.callInProgress`, and `.callSessionIDNotFound` for an empty session ID.<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](/sdk/ios/v5/error-codes). |
+| Related | [Calling](/sdk/ios/v5/calling-overview) · [Call models](/sdk/ios/v5/reference/calls) · [Migrating from legacy ringing](/calls/ios/migrating-from-legacy-ringing) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Calling" icon="phone" href="/sdk/ios/v5/calling-overview">
+    Which SDK does what
+  </Card>
+  <Card title="Join Session" icon="video" href="/calls/ios/join-session">
+    The way for new apps
+  </Card>
+  <Card title="Call events" icon="tower-broadcast" href="/sdk/ios/v5/call-events">
+    The events of the ringing
+  </Card>
+  <Card title="Upgrading from V4" icon="arrow-up" href="/sdk/ios/v5/upgrading-from-v4">
+    Everything that changes
+  </Card>
+</CardGroup>

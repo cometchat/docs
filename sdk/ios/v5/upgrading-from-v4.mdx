@@ -1,0 +1,367 @@
+---
+title: "Upgrading from v4"
+sidebarTitle: "Upgrading from v4"
+description: "Move an iOS app from Chat SDK 4.x to 5.0: async calls, event streams, models as structs, the new session check, and how to move callbacks and listeners."
+---
+
+{/* TL;DR for Agents and Quick Reference */}
+<Accordion title="AI Integration Quick Reference">
+
+1. Stop if the app uses a CometChat UI Kit, contains Objective-C files that call the SDK, or must support iOS 16 or older. Tell the user: such an app stays on v4.
+2. Search the project for every name in the left-hand columns on this page. Begin with [What changes without an error](#what-changes-without-an-error): the compiler doesn't find those.
+3. If you find `CometChat.startCall`, tell the user that the call screen needs either the Calls SDK or an engine.
+4. Install `5.0.0-beta.1` with Swift Package Manager and remove the pod.
+5. v5 has no callback or listener API. Move every `onSuccess:onError:` call and every `add…Listener` on a branch, one area at a time. The app builds again only when all of them have moved.
+6. After a login or an `initialize`, compare `CometChat.loggedInUser?.uid` with the app's signed-in user, ignoring case, before any chat is shown. If it differs, log out and log in again.
+7. Never write an Auth Key into the app to make a login work. `login(authToken:)` takes a token from the app's server.
+8. Report what you changed, and each name you found and left.
+
+</Accordion>
+
+v5 is a new major version. The calls keep their names, but they are `async throws` instead of taking callbacks. Listeners are event streams, and the models are structs.
+
+```swift
+// 4.x
+CometChat.getUser(UID: "cometchat-uid-2", onSuccess: { user in
+    show(user?.name ?? "")
+}, onError: { error in
+    print(error?.errorDescription ?? "")
+})
+
+// v5
+let user = try await CometChat.getUser(uid: "cometchat-uid-2")
+show(user.name ?? "")
+```
+
+<Note>
+v5 is in **beta** (`5.0.0-beta.1`), so its API may change before the stable release. For production, stay on [v4](/sdk/ios/overview).
+</Note>
+
+## Before you start
+
+<Steps>
+  <Step title="Check that your app can move">
+    | v5 needs | If you can't |
+    | --- | --- |
+    | iOS 17 or later | Stay on v4 for users on iOS 16 and older |
+    | Xcode 26 or later, in Swift 5 or Swift 6 mode | Update Xcode first |
+    | Swift | v5 has no Objective-C API. Objective-C code has to go through a Swift class of yours |
+    | No CometChat UI Kit | The [iOS UI Kit](/ui-kit/ios/overview) is built on v4. Wait until its release notes say that it supports v5 |
+  </Step>
+  <Step title="Remove the pod or the old package">
+    v5 comes with Swift Package Manager only. See [Moving from CocoaPods](/sdk/ios/v5/setup#moving-from-cocoapods).
+  </Step>
+  <Step title="Add v5">
+    Add `https://github.com/cometchat/chat-sdk-ios` with **Exact Version** `5.0.0-beta.1`. Your app ID, keys, users and messages stay as they are.
+  </Step>
+  <Step title="Move your code">
+    [Callbacks become `async` calls, and listeners become streams](#move-callbacks-and-listeners). v5 has no callback version, so plan to move all CometChat code in one release.
+  </Step>
+</Steps>
+
+Does your app do one of these? Then read that section first:
+
+| Your app | Section |
+| --- | --- |
+| Stores an SDK enum as a number | [What changes without an error](#what-changes-without-an-error) |
+| Checks for `ERROR_JSON_EXCEPTION` | [What changes without an error](#what-changes-without-an-error) |
+| Subclasses `CustomMessage` or another model | [Models](#models) |
+| Shows calls with `CometChat.startCall` | [Calls](#calls) |
+| Uses a Notification Service Extension | [Push](#push-notifications) |
+| Lets two people use one device | [Session](#session) |
+
+## Move callbacks and listeners
+
+v5 doesn't run v4 code. It has no calls with `onSuccess` and `onError`, no delegates and no `add…Listener` functions, so your app builds again only when all of its CometChat calls have moved. Work on a branch, and move one area at a time: session, messages, events, then the rest.
+
+**A call from a button or a view controller** goes into a `Task`. The result comes back on the main actor, so you can update the screen right after `await`:
+
+```swift
+let message = TextMessage(receiverUid: "cometchat-uid-2", text: "Hello", receiverType: .user)
+
+Task { @MainActor in
+    do {
+        let sent = try await CometChat.send(message)      // was onSuccess
+        show(sent.id)
+    } catch is CancellationError {
+        // The task was cancelled. Show nothing.
+    } catch let error as CometChatError {
+        print(error.message)                              // was onError
+    }
+}
+```
+
+Two habits from v4 have to go:
+
+- **Code after the call.** In v4 the next line ran before the callback. After `try await` it runs when the result is there.
+- **Waiting with a semaphore** or `DispatchGroup.wait()`. Use `await` instead.
+
+**A listener that lives as long as the app** needs a new start after each login, because most streams end at logout. Let `loginEvents()` do that:
+
+```swift
+func listenToMessages() -> Task<Void, Never> {
+    Task {
+        for await event in CometChat.messageEvents() { show(event) }
+    }
+}
+
+let session = Task {
+    var messages = CometChat.loggedInUser == nil ? nil : listenToMessages()
+    for await event in CometChat.loginEvents() {
+        switch event {
+        case .loginSuccess:                 // every login, also of another user
+            messages?.cancel()
+            messages = listenToMessages()
+        case .logoutSuccess:
+            messages?.cancel()
+            messages = nil
+        default:
+            break
+        }
+    }
+    messages?.cancel()
+}
+```
+
+Start this after [`openSession(for:)`](/sdk/ios/v5/authentication-overview), so the saved login is the right person's. Start it again after a new `initialize`, which ends every stream. A listener for one screen is shorter: see [Listeners become streams](#listeners-become-streams).
+
+## What changes without an error
+
+The compiler doesn't tell you about these. Search for each one.
+
+| What | 4.x | v5 |
+| --- | --- | --- |
+| **Raw values of enums** | A number, the position of the case | The text the server uses. A number you stored, or your own `Codable` extension, can't be read back. See [Stored enums](#stored-enums) |
+| **No answer from the server** | `ERROR_JSON_EXCEPTION` | `ERROR_IO_EXCEPTION` or `ERROR_INTERNET_UNAVAILABLE`, both with `isTransient` |
+| **Time until an error** | One try, up to 60 seconds | Up to three tries for reads, so up to about three minutes. Cancel the task to stop earlier, and remove your own retry loop |
+| **A running call at logout** | Could answer into the next session | Throws `.sessionEnded` |
+| **A second `fetchNext()` while one runs** | Never answered | Gives the same page as the first |
+| **Unknown kinds of messages** | Dropped | Arrive as `CustomMessage` |
+| **`updateCurrentUserDetails` without a login** | Did nothing | Throws `.notLoggedIn` |
+| **`MediaMessage(receiverUid:fileurl:…)`** | Read the file at once | Reads it when you send. Keep the file until then |
+| **Media downloads** | Any URL | `https` only. Automatic ones stop at 100 MB, which you can change |
+| **Your message after a send** | `id` stays `0` | The same, and the message is a copy: use the one that `send` returns |
+| **The log** | An `Info.plist` key | `CometChat.setLogging(level:handler:)`. The key does nothing |
+
+### Stored enums
+
+Convert the numbers you wrote with v4 when you read them:
+
+```swift
+func groupType(storedByV4 value: Int) -> CometChat.GroupType? {
+    switch value {
+    case 0: .public
+    case 1: .private
+    case 2: .password
+    default: nil
+    }
+}
+```
+
+| v4 enum | The numbers `0`, `1`, `2`, … meant |
+| --- | --- |
+| `MessageType` | text, image, video, audio, file, custom, groupMember, assistant, toolResult, toolArguments, card |
+| `MessageCategory` | message, action, call, custom, interactive, agentic, card |
+| `ReceiverType` | user, group |
+| `ConversationType` | user, group, none |
+| `UserStatus` | online, offline, available (now `.online`) |
+| `groupType` | public, private, password |
+| `GroupMemberScopeType`, `MemberScope` | admin, moderator, participant |
+| `callStatus` | initiated, ongoing, unanswered, rejected, busy, cancelled, ended |
+| `CallType` | video, audio, audioVideo |
+| `actionType` | joined, left, kicked, banned, unbanned, scopeChanged, messageEdited, messageDeleted, added |
+| `ReceiptType` | delivered, read, deliveredToAll, readByAll, unread |
+
+## Session
+
+```swift
+// 4.x
+let settings = AppSettings.AppSettingsBuilder().subscribePresenceForAllUsers().setRegion(region: "us").build()
+CometChat(appId: "APP_ID", appSettings: settings, onSuccess: { _ in }, onError: { _ in })
+
+// v5
+try await CometChat.initialize(appID: "APP_ID", settings: AppSettings(region: .us, presenceSubscription: .allUsers))
+```
+
+| 4.x | v5 |
+| --- | --- |
+| `CometChat(appId:appSettings:…)` | `CometChat.initialize(appID:settings:)`. The settings builder still works |
+| `CometChat.isInitialised` | `CometChat.isInitialized` |
+| `login(UID:authKey:…)` | `login(uid:authKey:)` |
+| `login(authToken:…)`, `logout(…)` | The same, `async` |
+| `getUserAuthToken()` | The same, with `await` |
+| `getConnectionStatus` | `connectionStatus`, with `await` |
+
+A user who is logged in with v4 **stays logged in** after the update, because v5 reads the same storage.
+
+**Check whose login it is.** `getLoggedInUser()` returns the user who logged in last on this device, in v4 and in v5. If your app only asks whether it is `nil`, a second person who signs in to your app can see the first one's chats. Compare the UID with your own signed-in user, and log out first when they differ. [`openSession(for:)`](/sdk/ios/v5/authentication-overview) does all of it, and is safe to use for every start of the app.
+
+## Users and groups
+
+| 4.x | v5 |
+| --- | --- |
+| `getUser(UID:)` | `getUser(uid:)`. The result isn't optional |
+| `getGroup(GUID:)`, `deleteGroup(GUID:)`, `leaveGroup(GUID:)` | `getGroup(guid:)`, `deleteGroup(guid:)`, `leaveGroup(guid:)` |
+| `joinGroup(GUID:groupType:password:)` | `joinGroup(guid:type:password:)` |
+| `createGroupWithMembers(group:members:banMembers:)` | `createGroup(group:members:banMembers:)`, which returns `GroupWithMembers` |
+| `kickGroupMember(UID:GUID:)`, `banGroupMember`, `unbanGroupMember`, `updateGroupMemberScope`, `transferGroupOwnership` | The same names with `uid:` and `guid:` |
+| `blockUsers`, `unblockUsers` return `[String: Any]` | `[String: Bool]` |
+| `addMembersToGroup` returns `[String: Any]` | `[String: String]`, `"success"` or the reason |
+| `getOnlineGroupMemberCount` returns `[String: Any]` | `[String: Int]` |
+| `.asc`, `.desc` | `.ascending`, `.descending` |
+| `Blocked.byMe`, `.me` | `.blockedByMe`, `.hasBlockedMe` |
+
+The old enum names still compile with a warning, but not in a `switch` without a `default`.
+
+## Messages
+
+| 4.x | v5 |
+| --- | --- |
+| `sendTextMessage(message:)`, `sendMediaMessage`, `sendCustomMessage`, `sendInteractiveMessage` | `send(_:)` for all of them |
+| `send…(message:onMessagePending:onMessageSent:onError:)` | `enqueue(_:)`, then its `updates`. See [Send a message](/sdk/ios/v5/send-message#show-the-message-at-once) |
+| `edit(message:)`, `editMessage(_:)` | `edit(_:)` |
+| `delete(messageId:)`, `deleteMessage(_:)` | `delete(messageId:)` |
+| `addReaction(messageId:reaction:)`, `removeReaction(messageId:reaction:)` | The same, or `addReaction(_:to:)` and `removeReaction(_:from:)` with the message |
+| `updateMessageWithReactionInfo(…)` changed the message | Returns the changed copy. Use the result |
+| `getMessageDetails(_:)`, `getMessageReceipts(_:)` | With the label `messageId:` |
+| `markAsRead(baseMessage:)`, `markAsDelivered(baseMessage:)` and their other forms | `markAsRead(_:)`, `markAsDelivered(_:)` with the message |
+| `markMessageAsUnread(baseMessage:)` | `markAsUnread(_:)` |
+| `startTyping(indicator:)`, `endTyping(indicator:)`, `sendTransientMessage(message:)` | Without the label. They can throw now |
+| `getUnreadMessageCountForUser(_:)`, `…ForGroup`, `…ForAllUsers`, `…ForAllGroups` | `getUnreadMessageCount(.user(uid))`, `.group(guid)`, `.allUsers`, `.allGroups`, `.all` |
+| `setCategory(category:)`, `setType(type:)` | `set(categories: […])`, `set(types: […])` |
+| `processMessage(_:)` returns a pair | Throws, and takes `[String: JSONValue]` |
+
+Requests page as before: `fetchNext()` and `fetchPrevious()` on the same object, now with `try await`. They also have `hasMore` and `pages()`.
+
+## Listeners become streams
+
+```swift
+// 4.x
+CometChat.addMessageListener("chat-screen", self)
+func onTextMessageReceived(textMessage: TextMessage) { append(textMessage) }
+CometChat.removeMessageListener("chat-screen")
+
+// v5
+let task = Task {
+    for await event in CometChat.messageEvents() {
+        if case .textMessageReceived(let message) = event { append(message) }
+    }
+}
+task.cancel()
+```
+
+| 4.x | v5 |
+| --- | --- |
+| `addMessageListener`, `CometChatMessageDelegate` | `messageEvents()` |
+| `addUserListener`, `CometChatUserDelegate` | `userEvents()` |
+| `addGroupListener`, `CometChatGroupDelegate` | `groupEvents()` |
+| `addCallListener`, `CometChatCallDelegate` | `callEvents()` |
+| `addConnectionListener`, `CometChatConnectionDelegate` | `connectionEvents()` |
+| `addLoginListener`, `CometChatLoginDelegate` | `loginEvents()` |
+| `addAIAssistantListener`, `AIAssistantEventsDelegate` | `aiAssistantEvents()` |
+| `addNotificationFeedListener` | `notificationFeedEvents()` |
+| `addSyncListener`, `addOutboxListener`, `addOfflineCacheResetListener` | `offlineEvents()` |
+| `remove…Listener` | Cancel the task |
+
+A delegate method is now a case with a similar name: `onMessageEdited(message:)` is `.messageEdited(message)`. Three things are new:
+
+- **Most streams end when the user logs out.** Start your tasks again after the next login. v4's listeners went on.
+- **`.resyncRequired`** tells you that events were dropped because your code didn't read them in time. Load the screen again.
+- **Messages of AI agents and cards** come as `.messageReceived(message)`. Cast the message.
+
+See [All real-time events](/sdk/ios/v5/all-real-time-events).
+
+## Models
+
+Models are structs now, with the names, properties and initializers they had.
+
+| 4.x code | v5 |
+| --- | --- |
+| `let m = TextMessage(…)`, then `m.metaData = …` | `var m = …` |
+| `message.metaData?["plan"] as? String` | `message.metaData?["plan"]?.stringValue`. Numbers: `intValue`, `doubleValue` |
+| `m.metaData = ["plan": name]` with a variable | `["plan": .string(name)]`. Literals work as before |
+| `class Poll: CustomMessage` | You can't subclass a struct. Send a `CustomMessage` with your data, and read it into a type of your own |
+| `a === b`, `isEqual` | Compare `id`, or `stableId` for list rows |
+| Changing a message in one place and seeing it in another | Each holder has a copy. Write the changed message back into your list |
+| `message.sentAt = …` | Still works on a `var`, but changes only your copy |
+| `member as? User` | `GroupMember` isn't a `User` any more. Read its own fields |
+| `BaseMessage(receiverUid:messageType:receiverType:)` | `BaseMessage` is a protocol. Create one of the message types |
+| `fromJSON(_:)` | Removed. Use `CometChat.processMessage(_:)` for a message |
+
+Key your list rows by `stableId`. A message that isn't sent yet has the `id` `0`, so several of them look the same by `id`.
+
+## Errors
+
+| 4.x | v5 |
+| --- | --- |
+| `CometChatException` in `onError` | A thrown `CometChatError` |
+| `error.errorCode == "ERROR_USER_NOT_LOGGED_IN"` | `error.code == .notLoggedIn`. The text is the same, in `code.rawValue` |
+| `error.errorDescription` | `error.message` |
+| `error.errorParams` | `error.details` |
+
+**`errorCode` still exists, with another meaning.** On a `CometChatError` it is a number, the HTTP status or `0`. Code that prints it or logs it still compiles, so replace every use with `code`.
+
+A cancelled task throws `CancellationError`, which isn't a `CometChatError`. Catch it and show nothing. See [Error codes](/sdk/ios/v5/error-codes).
+
+## Offline
+
+| 4.x | v5 |
+| --- | --- |
+| `OfflineConfig.Builder()…`, `setOfflineConfig(_:)` | `AppSettings(region: .us, offline: .enabled())` |
+| `fetchPrevious(onCachedMessages:onServerMessages:onError:)` | `fetchPrevious(policy: .cacheThenServer)`, a stream of pages |
+| `SyncListener`, `OutboxListener` | [`offlineEvents()`](/sdk/ios/v5/offline-events) |
+| `retryMessage(_:)` | `retry(_:)` with the message, or `retryMessage(localMessageId:)` |
+| `getSyncState()`, `getCacheSize()`, `isOfflineEnabled()`, `getLastSyncTimestamp()` | The same, with `await` |
+
+An offline store from v4 without encryption is used again. An encrypted one can't be opened: v5 makes a new one and fills it from the server. **Messages that were still waiting in an encrypted store are lost,** so let v4 send them before you ship the update, or tell your users.
+
+## Push notifications
+
+| 4.x | v5 |
+| --- | --- |
+| `registerPushToken(pushToken:platform: .APNS_IOS_DEVICE, …)` | `platform: .apnsIOSDevice`. Also `.apnsIOSVoIP` and `.fcmIOS` |
+| `updateTimezone("Europe/Berlin")` | Takes a `TimeZone` |
+| `reportFeedEngagement(_:interactionString:)` | `reportFeedEngagement(_:interaction:)` |
+
+**In a Notification Service Extension, call `initialize` first,** with the same app ID and `extensionGroupID` as the app. v4 could mark a message as delivered without it. See [App extensions](/sdk/ios/v5/app-extensions).
+
+## Calls
+
+`initiateCall`, `acceptCall`, `rejectCall`, `endCall` and the call events work as in v4, without the label `call:`. For the call screen you have two ways:
+
+- **Move to the Calls SDK 5.1.** It starts, rings and shows the call, and it is what new apps use. See [Migrating from legacy ringing](/calls/ios/migrating-from-legacy-ringing).
+- **Keep `startCall`.** v4 found the Calls SDK by itself. In v5 you connect it with a small class, or `startCall` throws `.callsFrameworkNotFound`. See [Call sessions](/sdk/ios/v5/call-sessions).
+
+## Test the upgrade
+
+| Test | What to see |
+| --- | --- |
+| Install v4, log in, then install the new build over it | The same user is logged in and sees their chats |
+| **Two accounts:** log out as A, log in as B on the same device | B never sees a name, a chat or a push of A |
+| **Two accounts, restart:** sign B in to your app while A's CometChat login is still saved, then start the app again | The app logs A out first, and opens as B |
+| **Failed sign-out:** log out in flight mode, then log in as B | B's chats open. A's push token was unregistered or is replaced |
+| Send a text, a photo and a custom message | Each shows once, and stays in its place when it is sent |
+| Lose the connection during a chat, and get it back | New messages show without a restart |
+| Tap a push while the app is closed | The right chat opens, after the login |
+| Read back an enum value that v4 stored | The right case |
+| Make a call, if your app has calls | Both sides ring, answer and hang up |
+| Log in with a token that the server refuses | Your login screen shows |
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Setup" icon="gear" href="/sdk/ios/v5/setup">
+    Install v5
+  </Card>
+  <Card title="Swift concurrency" icon="layer-group" href="/sdk/ios/v5/swift-concurrency">
+    Tasks, actors and streams
+  </Card>
+  <Card title="Authentication" icon="key" href="/sdk/ios/v5/authentication-overview">
+    Open the session safely
+  </Card>
+  <Card title="Troubleshooting" icon="wrench" href="/sdk/ios/v5/troubleshooting">
+    Start from what you see
+  </Card>
+</CardGroup>

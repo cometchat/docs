@@ -1,0 +1,158 @@
+---
+title: "Authentication"
+description: "Create users, log them in with an auth token, check for a saved login and log out."
+---
+
+A user has to be logged in to CometChat before your app can send or receive anything. Your own app signs the user in first. Then your server creates a CometChat **auth token** for them, and the app passes it to `login(authToken:)`.
+
+## Create users
+
+A user must exist in CometChat before they can log in.
+
+- **In production:** your server creates the user with the [Create User API](https://api-explorer.cometchat.com/reference/creates-user) when they sign up in your app.
+- **While you develop:** create users in the [Dashboard](https://app.cometchat.com), or use the five test users `cometchat-uid-1` to `cometchat-uid-5`.
+
+## Open the session
+
+The SDK keeps the user logged in between launches. After `initialize`, `CometChat.loggedInUser` gives you the saved user. It is a local read, so it doesn't wait for the network.
+
+The saved user isn't always the right one. If someone signed out of your app while CometChat's own logout didn't run, the next person to sign in would see the previous person's chats. So compare it with the user that **your app** has verified:
+
+```swift
+enum SessionError: Error { case wrongUser }
+
+/// `uid` comes from your app's own verified login.
+func openSession(for uid: String) async throws -> User {
+    if let saved = CometChat.loggedInUser {
+        if saved.uid?.lowercased() == uid.lowercased() { return saved }
+        _ = try? await CometChat.logout()          // someone else's session
+    }
+
+    let token = try await myBackend.cometChatAuthToken()
+    let user = try await CometChat.login(authToken: token)
+
+    guard user.uid?.lowercased() == uid.lowercased() else {
+        _ = try? await CometChat.logout()
+        throw SessionError.wrongUser               // your server made a token for another user
+    }
+    return user
+}
+
+let user = try await openSession(for: userID)
+print("Logged in as \(user.name ?? user.uid ?? "")")
+```
+
+CometChat stores UIDs in lowercase, so the comparison ignores case.
+
+Subscribe to events, load conversations and show chat screens only after this function returns. Then the same code runs for a fresh login and for a saved one. The other pages of these docs call it `openSession(for:)`.
+
+## Log in with an auth token
+
+Use this in production. Neither the Auth Key nor the REST API key reaches the device.
+
+```swift
+do {
+    let token = try await myBackend.cometChatAuthToken()
+    let user = try await CometChat.login(authToken: token)
+    print("Logged in as \(user.uid ?? "")")
+} catch let error as CometChatError where error.isTransient {
+    showRetry()          // no answer from the server: safe to try again
+} catch {
+    showLogin()          // the token was refused: get a new one
+}
+```
+
+The token comes from your server. [Server-side auth tokens](/sdk/ios/v5/server-side-auth-tokens) has the server code and the app code together.
+
+## Log in with the Auth Key
+
+This is for prototypes and development builds only.
+
+```swift
+let user = try await CometChat.login(uid: "cometchat-uid-1", authKey: "AUTH_KEY")
+```
+
+<Warning>
+The Auth Key can log in as any user. The SDK writes a warning to the log when you use it, as a reminder to take it out before release.
+</Warning>
+
+## Log out
+
+Call `logout()` from your app's own logout, so the CometChat user never outlives it.
+
+```swift
+_ = try? await CometChatNotifications.unregisterPushToken()
+try await CometChat.logout()
+showLogin()
+```
+
+`logout()` closes the connection, ends the event streams, removes the session and the [offline cache](/sdk/ios/v5/offline-overview) from the device, and returns without waiting for the server. That is why the push token is unregistered first: if the device goes offline right after `logout()`, the server may never hear about it, and pushes for the old user could keep arriving. The user is logged out on the device in any case. The only error `logout()` gives is `.notLoggedIn`, when there was nobody to log out.
+
+A call that was still running when the user logged out throws `.sessionEnded`. Drop its result.
+
+## When a session ends by itself
+
+The server can refuse a token at any time, for example because you revoked it. The SDK then ends the session the way `logout()` does: `CometChat.loggedInUser` becomes `nil`, and [`loginEvents()`](/sdk/ios/v5/session-events) yields `.logoutSuccess`. Watch for it in one place and show your login screen:
+
+```swift
+Task {
+    for await event in CometChat.loginEvents() {
+        if case .logoutSuccess = event { showLogin() }
+    }
+}
+```
+
+This stream stays open across logins, so one task for the whole app is enough. It also fires after your own `logout()`, so you can leave out the `showLogin()` call above.
+
+## Errors
+
+| Code | When | What to do |
+| --- | --- | --- |
+| `.requestInProgress` | A login is already running | Wait for the first one. Disable the button while it runs |
+| `.blankUID`, `.uidWithSpace` | The UID is empty or has a space | Check the UID |
+| `.blankAuthToken`, `.authTokenWithSpace` | The token is empty or has a space | Check what your server returned |
+| `.notInitialized` | `initialize` hasn't finished | Wait for it first |
+| `.notLoggedIn` | `logout()` with nobody logged in | Nothing: you can ignore it |
+| `ERR_UID_NOT_FOUND` | The user doesn't exist in CometChat | Create the user first |
+| `AUTH_ERR_AUTH_TOKEN_NOT_FOUND` | The token was revoked or never existed | Ask your server for a new token |
+
+The last two come from the server. Compare them as strings: `error.code.rawValue == "ERR_UID_NOT_FOUND"`.
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Methods | `CometChat.login(uid:authKey:)`: `static func login(uid: String, authKey: String) async throws -> User` |
+|  | `CometChat.login(authToken:)`: `static func login(authToken: String) async throws -> User` |
+|  | `CometChat.logout()`: `static func logout() async throws -> String` |
+|  | `CometChat.getLoggedInUser()`: `static func getLoggedInUser() -> User?` |
+|  | `CometChat.loggedInUser`: `static var loggedInUser: User?` |
+|  | `CometChat.getUserAuthToken()`: `static func getUserAuthToken() async -> String?` |
+| Returns | `CometChat.login(uid:authKey:)`: `User`. Logs in with an auth key. Development only: production apps log in with a token their server creates (`login(authToken:)`).<br/><br/>`CometChat.login(authToken:)`: `User`. Logs in with an auth token.<br/><br/>`CometChat.logout()`: `String`. Logs out: the socket closes, every event stream finishes, work still running for the old session throws `.sessionEnded`, and local session data is removed.<br/><br/>`CometChat.getLoggedInUser()`: `User?`. The logged-in user, or `nil`. A synchronous local read.<br/><br/>`CometChat.loggedInUser`: `User?`. The logged-in user, or `nil`. Same as `getLoggedInUser()`.<br/><br/>`CometChat.getUserAuthToken()`: `String?`. The logged-in user's auth token, or `nil` when nobody is logged in or the SDK is not initialized. UI Kit and the Calls SDK hand it on. |
+| Prerequisites | The SDK is initialized. `logout()` also needs a logged-in user. |
+| Errors | `CometChat.login(uid:authKey:)`: `.blankUID`, `.apiKeyNotFound`, `.uidWithSpace`, `.apiKeyWithSpace`, `.requestInProgress` (another login is running), a server or transport error, or `.sessionEnded` if a logout won the race.<br/><br/>`CometChat.login(authToken:)`: `.blankAuthToken`, `.authTokenWithSpace`, `.requestInProgress`, a server or transport error.<br/><br/>`CometChat.logout()`: `.notLoggedIn`.<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](/sdk/ios/v5/error-codes). |
+| Related | [Server-side auth tokens](/sdk/ios/v5/server-side-auth-tokens) · [Session and token storage](/sdk/ios/v5/session-and-token-storage) · [Session events](/sdk/ios/v5/session-events) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Server-side auth tokens" icon="server" href="/sdk/ios/v5/server-side-auth-tokens">
+    Create the token on your server and use it in the app
+  </Card>
+  <Card title="Session and token storage" icon="lock" href="/sdk/ios/v5/session-and-token-storage">
+    Where the login is kept on the device
+  </Card>
+  <Card title="Send a message" icon="paper-plane" href="/sdk/ios/v5/send-message">
+    Send your first message
+  </Card>
+  <Card title="Users" icon="user" href="/sdk/ios/v5/user-management">
+    Create and update users
+  </Card>
+</CardGroup>

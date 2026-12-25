@@ -1,0 +1,141 @@
+---
+title: "App extensions"
+description: "Use the CometChat iOS SDK in a Notification Service Extension: share the login through an app group and mark messages as delivered from a push."
+---
+
+A Notification Service Extension runs when a push arrives, even if your app isn't running. It can mark the message as delivered and change what the notification says. It is a separate process, so it needs access to the login.
+
+## Set up the app group
+
+1. In Xcode, choose **File > New > Target** and add a **Notification Service Extension**.
+2. Select your **app** target, open **Signing & Capabilities**, add **App Groups**, and create a group such as `group.com.example.app`.
+3. Do the same for the **extension** target, with the same group.
+4. Add the **CometChatSDK** product to the extension target too.
+5. Pass the group to `AppSettings` in the app:
+
+```swift
+let settings = AppSettings(region: .us, extensionGroupID: "group.com.example.app")
+try await CometChat.initialize(appID: "APP_ID", settings: settings)
+```
+
+A user who was logged in before you added the group is shared the next time the app initializes.
+
+## Mark messages as delivered
+
+The extension initializes the SDK with the **same** App ID and group, then reports the delivery:
+
+```swift
+import UserNotifications
+import CometChatSDK
+
+class NotificationService: UNNotificationServiceExtension {
+    private var work: Task<Void, Never>?
+    private var finish: (() -> Void)?
+
+    override func didReceive(
+        _ request: UNNotificationRequest,
+        withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
+    ) {
+        let content = request.content
+        finish = { contentHandler(content) }
+        let payload = cometChatPayload(content.userInfo)
+
+        work = Task {
+            do {
+                let settings = AppSettings(region: .us, extensionGroupID: "group.com.example.app")
+                try await CometChat.initialize(appID: "APP_ID", settings: settings)
+                try await CometChat.markAsDeliveredFromNotification(payload: payload)
+            } catch {
+                // The notification is shown either way
+            }
+            done()
+        }
+    }
+
+    /// iOS calls this shortly before it stops the extension.
+    override func serviceExtensionTimeWillExpire() {
+        work?.cancel()
+        done()
+    }
+
+    private func done() {
+        finish?()
+        finish = nil
+    }
+}
+
+/// Turns a notification's `userInfo` into the JSON type the SDK reads.
+func cometChatPayload(_ userInfo: [AnyHashable: Any]) -> [String: JSONValue] {
+    guard JSONSerialization.isValidJSONObject(userInfo),
+          let data = try? JSONSerialization.data(withJSONObject: userInfo),
+          let payload = try? JSONDecoder().decode([String: JSONValue].self, from: data)
+    else { return [:] }
+    return payload
+}
+```
+
+A push that isn't from CometChat, or one that arrives when nobody is logged in, sends nothing and doesn't throw. iOS runs the extension only for a push with `mutable-content` set. See [Mark as delivered from a push](/sdk/ios/v5/marking-delivered-with-push-notification).
+
+## Read the message in the push
+
+`processMessage(_:)` turns the message JSON in a push into a message value. It makes no request and works before `initialize`, so it suits an extension that only changes the text:
+
+```swift
+func previewText(_ payload: [String: JSONValue]) -> String? {
+    guard let json = payload["message"]?.objectValue,
+          let message = try? CometChat.processMessage(json) else { return nil }
+    switch message {
+    case let text as TextMessage: return text.text
+    case is MediaMessage: return "Sent you a file"
+    default: return nil
+    }
+}
+```
+
+What a push contains depends on your notification templates. Print one payload while you develop to see what yours carries.
+
+## What an extension can't do
+
+| | In an extension |
+| --- | --- |
+| Live events | No socket is opened in the background. Use pushes |
+| Offline cache | Not shared: the database and media files stay in the app's own container |
+| Login | Don't log in or out here. The app owns the session |
+| Memory and time | iOS allows about 30 seconds and little memory. Do one thing and finish |
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Methods | `CometChat.initialize(appID:settings:)`: `static func initialize(appID: String, settings: AppSettings) async throws` |
+|  | `CometChat.markAsDeliveredFromNotification(payload:)`: `static func markAsDeliveredFromNotification(payload: [String : JSONValue]) async throws` |
+|  | `CometChat.markAsDeliveredFromNotification(messageID:receiverType:receiverId:)`: `static func markAsDeliveredFromNotification(messageID: Int, receiverType: CometChat.ReceiverType, receiverId: String) async throws` |
+|  | `CometChat.processMessage(_:)`: `static func processMessage(_ message: [String : JSONValue]) throws -> any BaseMessage` |
+| Returns | `CometChat.initialize(appID:settings:)`: nothing. Sets the SDK up for `appID`. Restores a session saved by an earlier launch and, with `autoEstablishSocketConnection`, connects its socket.<br/><br/>`CometChat.markAsDeliveredFromNotification(payload:)`: nothing. From a Notification Service Extension: marks the message a push payload carries as delivered. Reads `message` (`id`, `receiverType`, `receiver`) or the enhanced-push keys `tag`, `sender`, `receiverType` and, for a group, `receiver`. A payload without them, or no logged-in user, sends nothing.<br/><br/>`CometChat.markAsDeliveredFromNotification(messageID:receiverType:receiverId:)`: nothing. `receiverId` is the sender's UID for a one-on-one message, the GUID for a group message.<br/><br/>`CometChat.processMessage(_:)`: `any BaseMessage`. The message a JSON payload describes, for example the `message` object of a push notification. |
+| Prerequisites | Both targets have the same app group and App ID, and a user logged in with the app. |
+| Errors | `CometChat.initialize(appID:settings:)`: `.emptyAppID`, `.regionMissing`, or a secure-storage error while reading the saved session. Calling it again with the same app ID and settings does nothing. No server call is made, and no `.logoutSuccess` is published for it.<br/><br/>`CometChat.markAsDeliveredFromNotification(payload:)`: a server or transport error.<br/><br/>`CometChat.markAsDeliveredFromNotification(messageID:receiverType:receiverId:)`: a server or transport error. Without a logged-in user nothing is sent.<br/><br/>`CometChat.processMessage(_:)`: `.unsupportedMessage` when `category` or `type` is missing; `.malformedResponse` when the payload is not a message (a required field such as `id` is missing, or holds a value the SDK cannot accept).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](/sdk/ios/v5/error-codes). |
+| Related | [Notifications](/sdk/ios/v5/notifications) · [Session and token storage](/sdk/ios/v5/session-and-token-storage#share-the-login-with-an-extension) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Notifications" icon="bell" href="/sdk/ios/v5/notifications">
+    Register for push and set preferences
+  </Card>
+  <Card title="Mark as delivered" icon="check-double" href="/sdk/ios/v5/marking-delivered-with-push-notification">
+    Delivery receipts from a push
+  </Card>
+  <Card title="Badge count" icon="circle-dot" href="/sdk/ios/v5/increment-app-icon-badge-count">
+    Update the app icon from an extension
+  </Card>
+  <Card title="Session storage" icon="lock" href="/sdk/ios/v5/session-and-token-storage">
+    What is shared, and where it is kept
+  </Card>
+</CardGroup>

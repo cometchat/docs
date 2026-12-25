@@ -1,0 +1,150 @@
+---
+title: "Send while offline"
+description: "Queue messages without a connection, show their state, and retry, cancel or discard them."
+---
+
+With [offline support](/sdk/ios/v5/offline-enable) on, a message that can't reach the server waits on the device. It survives a restart of the app, and goes out when the connection is back.
+
+## Show a waiting message
+
+```swift
+let outgoing = CometChat.enqueue(textMessage)
+append(outgoing.pending)
+
+do {
+    for try await status in outgoing.updates {
+        switch status {
+        case .queued:
+            show("Waiting for a connection")
+        case .sent(let message):
+            replace(message)
+        case .discarded:
+            remove(outgoing.pending.muid)
+        default:
+            break
+        }
+    }
+} catch {
+    show("Not sent. Tap to try again")
+}
+```
+
+`updates` ends with `.queued` when the device is offline. The message is safe, but its later result comes as an event, because the app may have been restarted by then:
+
+```swift
+for await event in CometChat.messageEvents() {
+    switch event {
+    case .messageSent(let message, let muid):
+        replace(message, muid)
+    case .messageFailed(let muid, let error):
+        show("Not sent", muid, error.code)
+    default:
+        break
+    }
+}
+```
+
+**With `send`,** a waiting message throws `.internetUnavailable` with `details["queued"]` set to `true`. It isn't lost. Don't send it again, or it arrives twice.
+
+[Edits](/sdk/ios/v5/edit-message), [deletes](/sdk/ios/v5/delete-message) and [reactions](/sdk/ios/v5/reactions) wait in the same way, and throw the same error.
+
+## Show the queue after a restart
+
+```swift
+let unsent = try await CometChat.getPendingMessages()
+
+for message in unsent {
+    switch message.messageStatus {
+    case .failed: show("Not sent", message.muid)
+    default: show("Waiting", message.muid)
+    }
+}
+```
+
+You get all waiting and failed messages, oldest first. Filter by `conversationId` for one chat. `getFailedMessages()` gives only the failed ones.
+
+## When it goes out
+
+- **After a reconnect,** in the order it was written. Set `autoSendPendingOnReconnect: false` if the user should decide.
+- **If the server refuses it,** the message fails and stays on the device until the user acts.
+- **If there is no answer after 5 reconnects,** it fails with `.outboxAutoFlushCapReached`.
+
+## Try again
+
+```swift
+for failed in try await CometChat.getFailedMessages() {
+    try await CometChat.retry(failed)
+}
+
+try await CometChat.retryAllFailedMessages()
+```
+
+`retry` waits for the result and throws if it fails again. `retryAllFailedMessages()` puts back only messages that failed for a passing reason, and returns their IDs. A message's `failureReason` tells you which it was: `.transient` is worth a retry, `.permanent` isn't: the server refused the message, or its stored file is gone. It stays in the queue until you discard it.
+
+## Cancel or discard
+
+```swift
+
+try await CometChat.cancelPending(outgoingMessage)      // still waiting
+try await CometChat.discardLocalMessage("muid-of-a-failed-message")
+```
+
+Both remove the message from this device. They throw `.offlineMessageInFlight` when it is being sent right now, and `.offlineMessageNotFound` when it was sent already.
+
+When the user deletes a conversation, or leaves or deletes a group, its waiting messages are discarded too.
+
+## When the queue is full
+
+The queue holds 50 messages, or up to 100 if you set `maxPendingMessages`. Failed messages don't count. For one more, `overflowPolicy` decides:
+
+| Value | What happens |
+| --- | --- |
+| `.rejectNewest` (default) | The new message fails with `.queueFull`. Nothing waiting is lost |
+| `.dropOldest` | The oldest waiting message is removed and fails with `.queueOverflow` |
+
+A message that was refused or dropped isn't in the queue, so `retry` can't find it. Keep the text in your input field until the send is accepted.
+
+## Files
+
+For a media message built from files, the SDK keeps a copy of each file until the message is sent. If the copies don't fit into `maxMediaCacheSize`, the send fails with `.offlineMediaByteOverflow`.
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Methods | `CometChat.enqueue(_:)`: `static func enqueue(_ message: TextMessage) -> OutgoingSend<TextMessage>` |
+|  | `CometChat.getPendingMessages()`: `static func getPendingMessages() async throws -> [any BaseMessage]` |
+|  | `CometChat.getFailedMessages()`: `static func getFailedMessages() async throws -> [any BaseMessage]` |
+|  | `CometChat.retry(_:)`: `static func retry(_ message: some BaseMessage) async throws` |
+|  | `CometChat.retryMessage(localMessageId:)`: `static func retryMessage(localMessageId: String) async throws` |
+|  | `CometChat.retryAllFailedMessages()`: `static func retryAllFailedMessages() async throws -> [String]` |
+|  | `CometChat.cancelPending(_:)`: `static func cancelPending(_ message: some BaseMessage) async throws` |
+|  | `CometChat.discardLocalMessage(_:)`: `static func discardLocalMessage(_ localMessageId: String) async throws` |
+| Returns | `CometChat.enqueue(_:)`: `OutgoingSend<TextMessage>`. Queues a text message and returns its pending copy and send updates at once.<br/><br/>`CometChat.getPendingMessages()`: `[any BaseMessage]`. Every unsent send (pending, sending, failed), oldest first. `[]` when offline is not active.<br/><br/>`CometChat.getFailedMessages()`: `[any BaseMessage]`. The sends that failed and wait for `retryMessage` or `discardLocalMessage`.<br/><br/>`CometChat.retry(_:)`: nothing. `retry(_:)`: `retryMessage(localMessageId:)` for a message from `getFailedMessages()` or a send's pending.<br/><br/>`CometChat.retryMessage(localMessageId:)`: nothing. A failed send goes back to the queue and is attempted at once. Returns when the server took it, or throws; with no answer it stays queued and this returns `.internetUnavailable` (transient, `details["queued"] == true`).<br/><br/>`CometChat.retryAllFailedMessages()`: `[String]`. Every send that failed transient goes back to the queue. Returns their ids.<br/><br/>`CometChat.cancelPending(_:)`: nothing. `cancelPending(_:)`: `discardLocalMessage` for a pending message in hand.<br/><br/>`CometChat.discardLocalMessage(_:)`: nothing. Removes one unsent send (pending or failed) from this device. |
+| Prerequisites | Offline support is on and a user is logged in. |
+| Errors | `CometChat.getPendingMessages()`: `.offlineMessagePersistFailed` when the store cannot be read right now.<br/><br/>`CometChat.retryMessage(localMessageId:)`: `.offlineDisabled`, `.offlineMessageNotFound`.<br/><br/>`CometChat.discardLocalMessage(_:)`: `.offlineDisabled`, `.offlineMessageNotFound`, `.offlineMessageInFlight`.<br/><br/>`.offlineDisabled` when offline support isn't active, `.offlineMessageNotFound`, `.offlineMessageInFlight`, `.offlineMessagePersistFailed` when the cache is busy for a moment. See [Error codes](/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](/sdk/ios/v5/error-codes). |
+| Related | [Send messages](/sdk/ios/v5/send-message) · [Offline events](/sdk/ios/v5/offline-events) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Send messages" icon="paper-plane" href="/sdk/ios/v5/send-message">
+    All message types and send states
+  </Card>
+  <Card title="Stay in sync" icon="rotate" href="/sdk/ios/v5/offline-sync">
+    What happens on reconnect
+  </Card>
+  <Card title="Media caching" icon="image" href="/sdk/ios/v5/offline-media-caching">
+    Files on the device
+  </Card>
+  <Card title="Offline reference" icon="list" href="/sdk/ios/v5/offline-reference">
+    Every setting and error
+  </Card>
+</CardGroup>
