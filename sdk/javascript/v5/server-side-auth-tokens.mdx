@@ -94,6 +94,7 @@ export async function createCometChatAuthToken(uid) {
 export async function loginResponse(verifiedUser) {
   return {
     user: { id: verifiedUser.id, name: verifiedUser.name },
+    chatUid: verifiedUser.cometchatUid,
     chatAuthToken: await createCometChatAuthToken(verifiedUser.cometchatUid),
   };
 }
@@ -167,6 +168,7 @@ function loginResponse(array $verifiedUser): array
 {
     return [
         'user'          => ['id' => $verifiedUser['id'], 'name' => $verifiedUser['name']],
+        'chatUid'       => $verifiedUser['cometchatUid'],
         'chatAuthToken' => createCometChatAuthToken($verifiedUser['cometchatUid']),
     ];
 }
@@ -202,22 +204,34 @@ Your login handler then sends the result of `loginResponse()` as JSON:
 ```json
 {
   "user": { "id": "42", "name": "Kevin" },
+  "chatUid": "cometchat-uid-1",
   "chatAuthToken": "cometchat-uid-1_..."
 }
 ```
 
 ## Step 3: log in from the browser
 
-Use the token from the login response. On a page reload, `getLoggedinUser()` returns the cached user, so no new token is needed. Run your chat setup from one function that both paths call.
+Use the token from the login response. On a page reload the SDK still has the session, so no new token is needed. It can be another account's, left in this browser, so compare it with the user of your app's own session before you use it: here `GET /me` returns that user's `chatUid`, or an error when nobody is signed in. Run your chat setup from one function that both paths call.
 
 <Tabs>
 <Tab title="JavaScript">
 ```javascript
 import { CometChat } from "@cometchat/chat-sdk-javascript";
 
-// Runs after a fresh login and when the SDK restores the session on reload.
+// Runs after a fresh login and for a restored session, once it is known to be this user's.
 function onLoggedIn(user) {
   console.log("CometChat ready for", user.getUid());
+}
+
+// CometChat stores UIDs in lowercase.
+const isUser = (user, uid) => user.getUid().toLowerCase() === uid.toLowerCase();
+
+// Returns the session in this browser if it is uid's, and ends anyone else's.
+async function endOtherSession(uid) {
+  const user = await CometChat.getLoggedinUser();
+  if (!user || isUser(user, uid)) return user;
+  await CometChat.logout().catch(() => {}); // it ends in this browser even if the server doesn't answer
+  return null;
 }
 
 // Call from the code that submits your login form. CometChat.init() has already run.
@@ -232,16 +246,25 @@ async function loginToApp(credentials) {
     throw new Error(data.error ?? "Login failed");
   }
 
+  await endOtherSession(data.chatUid);
   const user = await CometChat.login(data.chatAuthToken);
+  if (!isUser(user, data.chatUid)) {
+    await CometChat.logout().catch(() => {});
+    throw new Error("The chat token belongs to another user");
+  }
   onLoggedIn(user);
 }
 
-// On page load: reuse the SDK's cached session if there is one.
-CometChat.getLoggedinUser().then((user) => {
-  if (user) {
-    onLoggedIn(user);
-  }
-});
+// Call on page load, after CometChat.init(). Show your login form when it returns false.
+async function resumeChat() {
+  const response = await fetch("/me", { credentials: "include" });
+  if (!response.ok) return false; // nobody is signed in to your app
+  const { chatUid } = await response.json();
+  const user = await endOtherSession(chatUid);
+  if (!user) return false; // no session to reuse: a new login gets a token
+  onLoggedIn(user);
+  return true;
+}
 ```
 </Tab>
 <Tab title="TypeScript">
@@ -250,12 +273,25 @@ import { CometChat } from "@cometchat/chat-sdk-javascript";
 
 interface LoginResponse {
   user: { id: string; name: string };
+  chatUid: string;
   chatAuthToken: string;
 }
 
-// Runs after a fresh login and when the SDK restores the session on reload.
+// Runs after a fresh login and for a restored session, once it is known to be this user's.
 function onLoggedIn(user: CometChat.User): void {
   console.log("CometChat ready for", user.getUid());
+}
+
+// CometChat stores UIDs in lowercase.
+const isUser = (user: CometChat.User, uid: string): boolean =>
+  user.getUid().toLowerCase() === uid.toLowerCase();
+
+// Returns the session in this browser if it is uid's, and ends anyone else's.
+async function endOtherSession(uid: string): Promise<CometChat.User | null> {
+  const user: CometChat.User | null = await CometChat.getLoggedinUser();
+  if (!user || isUser(user, uid)) return user;
+  await CometChat.logout().catch(() => {}); // it ends in this browser even if the server doesn't answer
+  return null;
 }
 
 // Call from the code that submits your login form. CometChat.init() has already run.
@@ -270,16 +306,25 @@ async function loginToApp(credentials: { email: string; password: string }): Pro
   }
   const data = (await response.json()) as LoginResponse;
 
+  await endOtherSession(data.chatUid);
   const user: CometChat.User = await CometChat.login(data.chatAuthToken);
+  if (!isUser(user, data.chatUid)) {
+    await CometChat.logout().catch(() => {});
+    throw new Error("The chat token belongs to another user");
+  }
   onLoggedIn(user);
 }
 
-// On page load: reuse the SDK's cached session if there is one.
-CometChat.getLoggedinUser().then((user: CometChat.User | null) => {
-  if (user) {
-    onLoggedIn(user);
-  }
-});
+// Call on page load, after CometChat.init(). Show your login form when it returns false.
+async function resumeChat(): Promise<boolean> {
+  const response = await fetch("/me", { credentials: "include" });
+  if (!response.ok) return false; // nobody is signed in to your app
+  const { chatUid } = (await response.json()) as { chatUid: string };
+  const user = await endOtherSession(chatUid);
+  if (!user) return false; // no session to reuse: a new login gets a token
+  onLoggedIn(user);
+  return true;
+}
 ```
 </Tab>
 </Tabs>
@@ -288,7 +333,7 @@ CometChat.getLoggedinUser().then((user: CometChat.User | null) => {
 
 ## Log out and revoke
 
-Call `CometChat.logout()` from your app's own logout and account-switch code, so the cached SDK user never outlives your app's login. To cut off a user's access from the server, for example after a password reset, revoke their tokens with [Delete Auth Token](/rest-api/auth-tokens/delete) or [Flush Auth Tokens](/rest-api/auth-tokens/flush).
+Call `CometChat.logout()` from your app's own logout and account-switch code, so the cached SDK user doesn't outlive your app's login. That step can be missed, for example when the page closes first, so keep the comparison in Step 3 too. To cut off a user's access from the server, for example after a password reset, revoke their tokens with [Delete Auth Token](/rest-api/auth-tokens/delete) or [Flush Auth Tokens](/rest-api/auth-tokens/flush).
 
 ## Method reference
 

@@ -23,32 +23,69 @@ We recommend you call the CometChat login method once your user logs into your a
 
 <Warning>
 
-The CometChat SDK maintains the session of the logged-in user within the SDK. Thus you do not need to call the login method for every session. You can use the CometChat.getLoggedinUser() method to check if there is any existing session in the SDK. This method should return the details of the logged-in user. If this method returns null, it implies there is no session present within the SDK and you need to log the user into CometChat.
+The SDK keeps the logged-in user's session in the browser, so you don't need to call `login()` on every page load. That session can belong to someone else: another account that used this browser, whose sign-out didn't finish. Always compare it with the user who is signed in to your app before you show any chat.
 
 </Warning>
 
 ## Check for an Existing Session
 
-The SDK persists the logged-in user's session locally. Before calling `login()`, always check whether a session already exists. This avoids unnecessary login calls (and unnecessary auth tokens) and keeps your app responsive.
+Before calling `login()`, check whether the browser already has a session, and whose it is. Use the session only when it belongs to the user your app has verified. This avoids unnecessary login calls (and unnecessary auth tokens) and never shows one user's chats to another.
 
-```javascript
-function onLoggedIn(user) {
-  // Everything that needs a logged-in user: register listeners, fetch conversations, render chat
-  console.log("Logged in as:", user.getUid());
-}
+`uid` is the CometChat UID of the user who is signed in to **your** app. Get it from your own verified session: from your server, not from the page's URL, `localStorage` or `getLoggedinUser()`.
 
-let user = await CometChat.getLoggedinUser();
-if (!user) {
-  user = await CometChat.login(await getAuthToken()); // see Login using Auth Token
+<Tabs>
+<Tab title="TypeScript">
+```typescript
+/** Logs `uid` in, or returns their session if this browser already has it. */
+async function openSession(
+  uid: string,
+  logIn: () => Promise<CometChat.User>
+): Promise<CometChat.User> {
+  const belongsToUid = (user: CometChat.User) =>
+    user.getUid().toLowerCase() === uid.toLowerCase(); // CometChat stores UIDs in lowercase
+
+  let user: CometChat.User | null = await CometChat.getLoggedinUser();
+  if (user && !belongsToUid(user)) {
+    // Another account's session was left in this browser. It ends here even if the server doesn't answer.
+    await CometChat.logout().catch(() => {});
+    user = null;
+  }
+  user ??= await logIn();
+  if (!belongsToUid(user)) {
+    await CometChat.logout().catch(() => {});
+    throw new Error("The chat session belongs to another user");
+  }
+  return user;
 }
-onLoggedIn(user);
 ```
+</Tab>
+<Tab title="JavaScript">
+```javascript
+/** Logs `uid` in, or returns their session if this browser already has it. */
+async function openSession(uid, logIn) {
+  const belongsToUid = (user) => user.getUid().toLowerCase() === uid.toLowerCase(); // CometChat stores UIDs in lowercase
 
-If `getLoggedinUser()` returns `null`, no active session exists and you need to call `login()`. Either way, hand the resulting `User` to the same function.
+  let user = await CometChat.getLoggedinUser();
+  if (user && !belongsToUid(user)) {
+    // Another account's session was left in this browser. It ends here even if the server doesn't answer.
+    await CometChat.logout().catch(() => {});
+    user = null;
+  }
+  user ??= await logIn();
+  if (!belongsToUid(user)) {
+    await CometChat.logout().catch(() => {});
+    throw new Error("The chat session belongs to another user");
+  }
+  return user;
+}
+```
+</Tab>
+</Tabs>
 
-<Note>
-`getLoggedinUser()` returns the cached user on every reload, so code placed only inside the `if (!user)` branch runs on the first login and never again. Keep post-login work in a function that both paths call.
-</Note>
+Call `openSession()` after `CometChat.init()`, on every page load and after every sign-in to your app. The login examples below use it.
+
+- **Wait for it before you show anything.** Register listeners, fetch conversations and render the chat only with the `User` it returns, so that a restored session and a fresh login take the same path.
+- **Call it once at a time.** If several components start the chat, use [`startChat()`](/sdk/javascript/v5/server-side-rendering#one-module-owns-the-sdk), which shares one login for each user.
 
 ## Login using Auth Token
 
@@ -90,6 +127,11 @@ async function createAuthToken(uid, name) {
   return authToken;
 }
 
+// Tells the page which user is signed in to your app
+app.get("/api/me", requireSession, (req, res) => {
+  res.set("Cache-Control", "no-store").json({ uid: req.user.id });
+});
+
 // The uid comes from YOUR session, never from the request body
 app.post("/api/cometchat/token", requireSession, async (req, res) => {
   try {
@@ -104,7 +146,7 @@ UIDs may contain letters, digits, underscores and hyphens. Auth tokens don't exp
 
 ### Log in on the client
 
-Ask for a token only when there is no session, so a page reload doesn't create a new token.
+Ask your server who is signed in, then open that user's session with `openSession()` from [Check for an Existing Session](#check-for-an-existing-session). It asks for a token only when there is no session to reuse, so a page reload doesn't create a new token.
 
 <Tabs>
 <Tab title="TypeScript">
@@ -116,16 +158,21 @@ async function getAuthToken(): Promise<string> {
   return authToken;
 }
 
+async function getSignedInUid(): Promise<string> {
+  const res = await fetch("/api/me", { credentials: "include" });
+  if (!res.ok) throw new Error(`Nobody is signed in: ${res.status}`);
+  const { uid } = await res.json();
+  return uid;
+}
+
 function onLoggedIn(user: CometChat.User): void {
   // Register listeners, fetch conversations, render chat
   console.log("Logged in as:", user.getUid());
 }
 
 try {
-  let user: CometChat.User | null = await CometChat.getLoggedinUser();
-  if (!user) {
-    user = await CometChat.login(await getAuthToken());
-  }
+  const uid = await getSignedInUid();
+  const user = await openSession(uid, async () => CometChat.login(await getAuthToken()));
   onLoggedIn(user); // runs for a restored session and after a fresh login
 } catch (error) {
   console.log("Login failed with exception:", { error });
@@ -142,32 +189,25 @@ async function getAuthToken() {
   return authToken;
 }
 
+async function getSignedInUid() {
+  const res = await fetch("/api/me", { credentials: "include" });
+  if (!res.ok) throw new Error(`Nobody is signed in: ${res.status}`);
+  const { uid } = await res.json();
+  return uid;
+}
+
 function onLoggedIn(user) {
   // Register listeners, fetch conversations, render chat
   console.log("Logged in as:", user.getUid());
 }
 
-CometChat.getLoggedinUser().then(
-  (user) => {
-    if (user) {
-      onLoggedIn(user); // session restored, e.g. after a page reload
-    } else {
-      getAuthToken()
-        .then((authToken) => CometChat.login(authToken))
-        .then(
-          (user) => {
-            onLoggedIn(user); // fresh login
-          },
-          (error) => {
-            console.log("Login failed with exception:", { error });
-          }
-        );
-    }
-  },
-  (error) => {
-    console.log("Some Error Occurred", { error });
-  }
-);
+try {
+  const uid = await getSignedInUid();
+  const user = await openSession(uid, async () => CometChat.login(await getAuthToken()));
+  onLoggedIn(user); // runs for a restored session and after a fresh login
+} catch (error) {
+  console.log("Login failed with exception:", { error });
+}
 ```
 </Tab>
 
@@ -190,7 +230,7 @@ const appSettings = new CometChat.AppSettingsBuilder()
   .build();
 
 await CometChat.init("APP_ID", appSettings);
-const user = (await CometChat.getLoggedinUser()) ?? (await CometChat.login()); // no arguments
+const user = await openSession(await getSignedInUid(), () => CometChat.login()); // no arguments
 onLoggedIn(user);
 ```
 
@@ -198,24 +238,31 @@ When the server no longer accepts the user's token, the SDK gets a new one and s
 
 ### When the SDK ends the session
 
-The SDK logs the user out by itself when another tab of your app logs out. Without a token provider, it also does so when the server stops accepting their auth token (error `AUTH_ERR_AUTH_TOKEN_NOT_FOUND`: the token was deleted, or retired after the user's 100 newest). The [Login Listener](#login-listener)'s `logoutSuccess` fires in each case. Log in again with a fresh token, unless your app signed out itself:
+The SDK logs the user out by itself when another tab of your app logs out. Without a token provider, it also does so when the server stops accepting their auth token (error `AUTH_ERR_AUTH_TOKEN_NOT_FOUND`: the token was deleted, or retired after the user's 100 newest). The [Login Listener](#login-listener)'s `logoutSuccess` fires in each case. Log the same user in again with a fresh token, unless your app signed out itself or another account has signed in since:
 
 ```javascript
-let appSignedOut = false;
+let chatUid = null; // whose chat this page shows
 let lastRelogin = 0;
+
+// Call this with the user from openSession()
+function showChat(user) {
+  chatUid = user.getUid().toLowerCase();
+  onLoggedIn(user);
+}
 
 CometChat.addLoginListener(
   "session-watch",
   new CometChat.LoginListener({
-    loginSuccess: () => {
-      appSignedOut = false;
-    },
     logoutSuccess: async () => {
-      if (appSignedOut) return; // your app called CometChat.logout()
+      const uid = chatUid;
+      chatUid = null;
+      if (!uid) return; // your app signed out, or no chat is on screen yet
       if (Date.now() - lastRelogin < 30000) return showSignIn(); // ended again right away: don't loop
       lastRelogin = Date.now();
       try {
-        onLoggedIn(await CometChat.login(await getAuthToken()));
+        const signedInUid = (await getSignedInUid()).toLowerCase();
+        if (signedInUid !== uid) return location.reload(); // another account signed in: start over as that user
+        showChat(await openSession(uid, async () => CometChat.login(await getAuthToken())));
       } catch (error) {
         showSignIn(); // your server refused: the user is signed out of your app too
       }
@@ -225,9 +272,10 @@ CometChat.addLoginListener(
 
 // In your app's own sign-out:
 async function signOut() {
-  appSignedOut = true;
-  await endYourAppSession(); // first: your other tabs ask your server for a token when they see this logout
-  await CometChat.logout();
+  chatUid = null;
+  await endYourAppSession(); // first: your other tabs ask your server who is signed in when they see this logout
+  await CometChat.logout().catch(() => {}); // the session in this browser ends even if the server doesn't answer
+  showSignIn();
 }
 ```
 
@@ -235,7 +283,7 @@ Requests in flight when the session ends reject with `AUTH_ERR_AUTH_TOKEN_NOT_FO
 
 ## Login using Auth Key (development only)
 
-Auth Key login is the quickest way to try the SDK: pass a UID and your Auth Key from the client. It puts the Auth Key in the browser, so use it only for prototypes and local development, and switch to [Auth Token login](#login-using-auth-token) before you ship. Keep the key in a development-only file (for example `.env.development.local`) so a production build never contains it.
+Auth Key login is the quickest way to try the SDK: pass a UID and your Auth Key from the client. It puts the Auth Key in the browser, so use it only for prototypes and local development, and switch to [Auth Token login](#login-using-auth-token) before you ship. Keep the key in a development-only file (for example `.env.development.local`) so a production build never contains it. These examples use `openSession()` from [Check for an Existing Session](#check-for-an-existing-session), so that a changed `UID` logs the new user in.
 
 <Warning>
   Auth Keys are meant for development and testing only. For production, use
@@ -254,25 +302,11 @@ function onLoggedIn(user: CometChat.User): void {
   console.log("Logged in as:", user.getUid());
 }
 
-CometChat.getLoggedinUser().then(
-  (user: CometChat.User | null) => {
-    if (user) {
-      onLoggedIn(user); // session restored, e.g. after a page reload
-    } else {
-      CometChat.login(UID, authKey).then(
-        (user: CometChat.User) => {
-          onLoggedIn(user); // fresh login
-        },
-        (error: CometChat.CometChatException) => {
-          console.log("Login failed with exception:", { error });
-        }
-      );
-    }
-  },
-  (error: CometChat.CometChatException) => {
-    console.log("Some Error Occurred", { error });
-  }
-);
+try {
+  onLoggedIn(await openSession(UID, () => CometChat.login(UID, authKey)));
+} catch (error) {
+  console.log("Login failed with exception:", { error });
+}
 ```
 </Tab>
 
@@ -281,11 +315,7 @@ CometChat.getLoggedinUser().then(
 const UID = "cometchat-uid-1";
 const authKey = "AUTH_KEY";
 
-let user = await CometChat.getLoggedinUser();
-if (!user) {
-  user = await CometChat.login(UID, authKey);
-}
-onLoggedIn(user);
+onLoggedIn(await openSession(UID, () => CometChat.login(UID, authKey)));
 ```
 </Tab>
 
@@ -355,7 +385,7 @@ CometChat.createUser(user, authKey).then(
 
 Call `logout()` when your user logs out of your app. It ends the session on the server and deletes it in the browser. With [Offline support](/sdk/javascript/v5/offline-overview) on, it also deletes the user's cache, with the messages that aren't sent yet.
 
-If `logout()` rejects because the server gave no answer, the user is signed out in this browser all the same. Show your sign-in screen in both cases.
+If `logout()` rejects because the server gave no answer, the user is signed out in this browser all the same. Show your sign-in screen in both cases. If the page closes before `logout()` has run, the session stays in the browser: that is why [`openSession()`](#check-for-an-existing-session) compares it with your app's user on the next load.
 
 <Tabs>
 <Tab title="TypeScript">
