@@ -4,7 +4,7 @@
 //
 //   node scripts/llms/full-text.mjs --compare --base <site> [--file <llms-full.txt>] <page>...
 //       fetch <site>/<page>.md for each page and compare it with that page's section of the file
-//       (default sdk/javascript/llms-full.txt); exit 1 on a difference that is not presentation
+//       (default sdk/javascript/v5/llms-full.txt); exit 1 on a difference that is not presentation
 //
 // Every code block comes from extract-snippets.mjs: this module has no fence rule of its own. See README.md,
 // "Full-text file", for the conversion rules.
@@ -392,9 +392,8 @@ function convertBody(text, ctx) {
         if (closing) continue;
         if (typeof attrs.src !== 'string') fail(line, '<img> without src');
         const alt = typeof attrs.alt === 'string' ? attrs.alt : '';
-        flush();
+        // The text on the same line, such as a table row, stays on one line with the image.
         addText(line, `![${alt}](${resolve(attrs.src)})`);
-        flush();
         continue;
       }
     }
@@ -686,7 +685,7 @@ export function compareMarkdown(ours, served, { base, page }) {
 
 async function main(argv) {
   const { readFileSync } = await import('node:fs');
-  const options = { '--base': null, '--file': 'sdk/javascript/llms-full.txt' };
+  const options = { '--base': null, '--file': 'sdk/javascript/v5/llms-full.txt' };
   const pages = [];
   let compare = false;
   for (let k = 0; k < argv.length; k++) {
