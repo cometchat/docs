@@ -41,27 +41,36 @@ npm install @cometchat/chat-sdk-react-native@next @react-native-async-storage/as
 import "react-native-get-random-values"; // first, in your app's entry file
 import { CometChat } from "@cometchat/chat-sdk-react-native";
 
-// 1. Initialize (once at app startup)
-const appSettings = new CometChat.AppSettingsBuilder()
-  .setRegion("APP_REGION") // e.g. "us", "eu", "in"
-  .subscribePresenceForAllUsers()
-  .autoEstablishSocketConnection(true)
-  .build();
+// Call once at app startup
+async function startChat() {
+  // 1. Initialize
+  const appSettings = new CometChat.AppSettingsBuilder()
+    .setRegion("APP_REGION") // e.g. "us", "eu", "in"
+    .subscribePresenceForAllUsers()
+    .autoEstablishSocketConnection(true)
+    .build();
 
-await CometChat.init("APP_ID", appSettings);
+  await CometChat.init("APP_ID", appSettings);
 
-// 2. Log in the user your app has verified, with an auth token your server creates
-const uid = yourSession.chatUid; // from your app's own session: see Authentication → Login using Auth Token
-let user = await CometChat.getLoggedinUser();
-if (user && user.getUid() !== uid.toLowerCase()) {
-  await CometChat.logout().catch(() => {}); // another account's session was left on this device
-  user = null;
+  // 2. Log in the user your app has verified, with an auth token your server creates
+  const uid = yourSession.chatUid; // from your app's own session: see Authentication → Login using Auth Token
+  let user = await CometChat.getLoggedinUser();
+  if (user && user.getUid() !== uid.toLowerCase()) {
+    await CometChat.logout().catch(() => {}); // another account's session was left on this device
+    user = null;
+  }
+  if (!user) {
+    user = await CometChat.login(await getAuthToken());
+    // Prototyping only: await CometChat.login("cometchat-uid-1", "AUTH_KEY")
+  }
+  if (user.getUid() !== uid.toLowerCase()) throw new Error("The chat session belongs to another user");
+  return user;
 }
-if (!user) {
-  user = await CometChat.login(await getAuthToken());
-  // Prototyping only: await CometChat.login("cometchat-uid-1", "AUTH_KEY")
-}
-if (user.getUid() !== uid.toLowerCase()) throw new Error("The chat session belongs to another user");
+
+startChat().then(
+  (user) => console.log("CometChat ready for", user.getUid()),
+  (error) => console.log("CometChat did not start:", error) // show a retry
+);
 ```
 
 - **Credentials:** the App ID and region from the [CometChat Dashboard](https://app.cometchat.com), and a REST API key on your server to create auth tokens. The Auth Key is for prototyping only.
@@ -714,7 +723,7 @@ Before you log in a user, you must add the user to CometChat.
 
 Once initialization is successful, you will need to log the user into CometChat using the `login()` method.
 
-We recommend you call the CometChat login method once your user logs into your app. The `login()` method needs to be called only once.
+We recommend you call the CometChat login method once your user logs into your app. Call `login()` once for each sign-in, not on every launch.
 
 > **Warning**
 >
@@ -1228,6 +1237,8 @@ export COMETCHAT_REST_API_KEY="YOUR_REST_API_KEY"
 
 Both files do the same thing. `createCometChatAuthToken(uid)` sends `POST https://{appId}.api-{region}.cometchat.io/v3/users/{uid}/auth_tokens` with the `apikey` header and returns `data.authToken`. A failed request, an error status or a response without a token raises an error with CometChat's error code, such as `ERR_UID_NOT_FOUND`, instead of returning an empty token.
 
+The endpoint returns the user's existing token when there is one. To get a new token each time, for example because you rotate tokens, send `{ "force": true }` in the body. See [Create Auth Token](https://www.cometchat.com/docs/rest-api/auth-tokens/create).
+
 `loginResponse()` shows where the token goes: call it from your login handler after your own check has passed, with the user record that check returned. The `uid` comes from that record, never from the request.
 
 Run either file from the command line with the `uid` of an existing user to check your setup. It prints a token, so run it only against a test app.
@@ -1259,7 +1270,7 @@ export async function createCometChatAuthToken(uid) {
       "Content-Type": "application/json",
       Accept: "application/json",
     },
-    body: "{}", // the only body field, force, is optional
+    body: "{}", // { "force": true } always creates a new token
     signal: AbortSignal.timeout(10000),
   });
 
@@ -1331,7 +1342,7 @@ function createCometChatAuthToken(string $uid): string
     $ch = curl_init($url);
     curl_setopt_array($ch, [
         CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => '{}', // the only body field, force, is optional
+        CURLOPT_POSTFIELDS     => '{}', // { "force": true } always creates a new token
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_TIMEOUT        => 10,
         CURLOPT_HTTPHEADER     => ['apikey: ' . $restApiKey, 'Content-Type: application/json', 'Accept: application/json'],
@@ -1400,27 +1411,20 @@ Your login handler then sends the result of `loginResponse()` as JSON:
 
 ## Step 3: log in from your app
 
-Use the token from the login response. On the next launch the SDK still has the session, so no new token is needed. It can be another account's, left on this device, so compare it with the user of your app's own session before you use it. Save `chatUid` with that session when the user signs in, and call `resumeChat(chatUid)` with it at launch. Run your chat setup from one function that both paths call.
+Both paths, a fresh login and the next launch, use [`openSession()`](https://www.cometchat.com/docs/sdk/react-native/v5/authentication-overview#check-for-an-existing-session). It reuses the session on this device only when it belongs to `chatUid`, ends anyone else's, and logs in when there is none.
+
+Save `chatUid` with your app's own session when the user signs in, and call `resumeChat(chatUid)` with it at launch. The user can still be signed in to your app while the chat session is gone, so your server also needs a small endpoint for that case: `POST /chat-token` reads the user from your app's own session and returns `{ "chatAuthToken": "..." }`, from `createCometChatAuthToken()`.
 
 **JavaScript**
 
 ```javascript
 import { CometChat } from "@cometchat/chat-sdk-react-native";
+// openSession() is on the Authentication page: put it in a module of your app
+import { openSession } from "./chat-session";
 
 // Runs after a fresh login and for a restored session, once it is known to be this user's.
 function onLoggedIn(user) {
   console.log("CometChat ready for", user.getUid());
-}
-
-// CometChat stores UIDs in lowercase.
-const isUser = (user, uid) => user.getUid().toLowerCase() === uid.toLowerCase();
-
-// Returns the session on this device if it is uid's, and ends anyone else's.
-async function endOtherSession(uid) {
-  const user = await CometChat.getLoggedinUser();
-  if (!user || isUser(user, uid)) return user;
-  await CometChat.logout().catch(() => {}); // it ends on this device even if the server doesn't answer
-  return null;
 }
 
 // Call from the code that submits your login form. CometChat.init() has already run.
@@ -1430,27 +1434,26 @@ async function loginToApp(credentials) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(credentials),
   });
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data.error ?? "Login failed");
-  }
+  if (!response.ok) throw new Error("Login failed");
+  const { chatUid, chatAuthToken } = await response.json();
+  onLoggedIn(await openSession(chatUid, () => CometChat.login(chatAuthToken)));
+}
 
-  await endOtherSession(data.chatUid);
-  const user = await CometChat.login(data.chatAuthToken);
-  if (!isUser(user, data.chatUid)) {
-    await CometChat.logout().catch(() => {});
-    throw new Error("The chat token belongs to another user");
-  }
-  onLoggedIn(user);
+// Asked only when the device has no session to reuse.
+async function getAuthToken() {
+  const response = await fetch("https://api.example.com/chat-token", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${yourSession.token}` }, // how your app signs in to your server
+  });
+  if (!response.ok) throw new Error(`Token request failed: ${response.status}`);
+  const { chatAuthToken } = await response.json();
+  return chatAuthToken;
 }
 
 // Call at launch, after CometChat.init(), with the chatUid of your app's own session.
-// Show your login form when it returns false.
+// It rejects when there is no session to reuse and no new token: show your login form then.
 async function resumeChat(chatUid) {
-  const user = await endOtherSession(chatUid);
-  if (!user) return false; // no session to reuse: a new login gets a token
-  onLoggedIn(user);
-  return true;
+  onLoggedIn(await openSession(chatUid, async () => CometChat.login(await getAuthToken())));
 }
 ```
 
@@ -1458,6 +1461,8 @@ async function resumeChat(chatUid) {
 
 ```typescript
 import { CometChat } from "@cometchat/chat-sdk-react-native";
+// openSession() is on the Authentication page: put it in a module of your app
+import { openSession } from "./chat-session";
 
 interface LoginResponse {
   user: { id: string; name: string };
@@ -1470,18 +1475,6 @@ function onLoggedIn(user: CometChat.User): void {
   console.log("CometChat ready for", user.getUid());
 }
 
-// CometChat stores UIDs in lowercase.
-const isUser = (user: CometChat.User, uid: string): boolean =>
-  user.getUid().toLowerCase() === uid.toLowerCase();
-
-// Returns the session on this device if it is uid's, and ends anyone else's.
-async function endOtherSession(uid: string): Promise<CometChat.User | null> {
-  const user: CometChat.User | null = await CometChat.getLoggedinUser();
-  if (!user || isUser(user, uid)) return user;
-  await CometChat.logout().catch(() => {}); // it ends on this device even if the server doesn't answer
-  return null;
-}
-
 // Call from the code that submits your login form. CometChat.init() has already run.
 async function loginToApp(credentials: { email: string; password: string }): Promise<void> {
   const response = await fetch("https://api.example.com/login", {
@@ -1489,27 +1482,26 @@ async function loginToApp(credentials: { email: string; password: string }): Pro
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(credentials),
   });
-  if (!response.ok) {
-    throw new Error("Login failed");
-  }
-  const data = (await response.json()) as LoginResponse;
+  if (!response.ok) throw new Error("Login failed");
+  const { chatUid, chatAuthToken } = (await response.json()) as LoginResponse;
+  onLoggedIn(await openSession(chatUid, () => CometChat.login(chatAuthToken)));
+}
 
-  await endOtherSession(data.chatUid);
-  const user: CometChat.User = await CometChat.login(data.chatAuthToken);
-  if (!isUser(user, data.chatUid)) {
-    await CometChat.logout().catch(() => {});
-    throw new Error("The chat token belongs to another user");
-  }
-  onLoggedIn(user);
+// Asked only when the device has no session to reuse.
+async function getAuthToken(): Promise<string> {
+  const response = await fetch("https://api.example.com/chat-token", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${yourSession.token}` }, // how your app signs in to your server
+  });
+  if (!response.ok) throw new Error(`Token request failed: ${response.status}`);
+  const { chatAuthToken } = (await response.json()) as { chatAuthToken: string };
+  return chatAuthToken;
 }
 
 // Call at launch, after CometChat.init(), with the chatUid of your app's own session.
-// Show your login form when it returns false.
-async function resumeChat(chatUid: string): Promise<boolean> {
-  const user = await endOtherSession(chatUid);
-  if (!user) return false; // no session to reuse: a new login gets a token
-  onLoggedIn(user);
-  return true;
+// It rejects when there is no session to reuse and no new token: show your login form then.
+async function resumeChat(chatUid: string): Promise<void> {
+  onLoggedIn(await openSession(chatUid, async () => CometChat.login(await getAuthToken())));
 }
 ```
 
@@ -1736,7 +1728,6 @@ The next example assumes an initialized SDK and a logged-in user held in `curren
 **TypeScript**
 
 ```typescript
-// fixture: loggedIn
 const connectionStatus: string = CometChat.getConnectionStatus();
 console.log(currentUser.getUid(), connectionStatus);
 ```
@@ -1744,7 +1735,6 @@ console.log(currentUser.getUid(), connectionStatus);
 **JavaScript**
 
 ```javascript
-// fixture: loggedIn
 const connectionStatus = CometChat.getConnectionStatus();
 console.log(currentUser.getUid(), connectionStatus);
 ```
@@ -2831,7 +2821,7 @@ The `sendMediaMessage()` method returns a [`MediaMessage`](https://www.cometchat
 
 ## Multiple Attachments in a Media Message
 
-The SDK supports sending multiple attachments in a single media message. A media message can carry up to a configurable maximum number of attachments (default **10**, controlled by the `file.count.max` app setting). `sendMediaMessage()` rejects with [`ERR_FILE_COUNT_EXCEEDED`](https://www.cometchat.com/docs/sdk/react-native/v5/error-codes#media-upload-errors) if you exceed it — read the current limit at runtime with `CometChat.getMaxAttachmentCount()`.
+The SDK supports sending multiple attachments in a single media message. A media message can carry up to a configurable maximum number of attachments (default **10**, controlled by the `file.count.max` app setting). Read the current limit at runtime with `CometChat.getMaxAttachmentCount()`. An [upload request](https://www.cometchat.com/docs/sdk/react-native/v5/upload-files) rejects the files past the limit with [`ERR_FILE_COUNT_EXCEEDED`](https://www.cometchat.com/docs/sdk/react-native/v5/error-codes#media-upload-errors). `sendMediaMessage()` doesn't count attachments itself, so check their number before you send.
 
 > **Tip**
 >
@@ -3581,6 +3571,10 @@ const batchId = request.getBatchId(); // auto-generated UUID unless you set one
 >
 > Each request owns exactly one batch. For separate destinations (e.g. a main conversation and a thread), create a **separate `UploadFileRequest`** for each — their file ids never cross.
 
+> **Warning**
+>
+> With [offline support](https://www.cometchat.com/docs/sdk/react-native/v5/offline-overview) on, there is one batch for each receiver and thread, also after a restart. A new `UploadFileRequest` for the same receiver and thread continues the batch already in progress, even if you call `setBatchId()`. So a composer that creates a request each time it opens finds the files of the last one: show them, or remove them before you add new ones.
+
 ### Adding more files to the batch
 
 To add files incrementally (e.g. the user picks more while earlier uploads are still running), just call `uploadAttachments()` again **on the same request** — they join the same batch. A `fileId` that is already in the batch replaces that file.
@@ -3865,20 +3859,16 @@ async function send() {
 
 > **Note**
 >
-> `sendMediaMessage()` enforces the **maximum attachments per message** (see [Limits](https://www.cometchat.com/docs/sdk/react-native/v5/upload-files#limits)). The per-type split above already keeps message types correct, but it does **not** guarantee each message is under the count limit — if a single type has more attachments than `file.count.max` allows, chunk that type across multiple `MediaMessage`s too. See [Multiple Attachments in a Media Message](https://www.cometchat.com/docs/sdk/react-native/v5/send-message#multiple-attachments-in-a-media-message).
+> `sendMediaMessage()` doesn't count attachments. If a message could hold more than the [limit](https://www.cometchat.com/docs/sdk/react-native/v5/upload-files#limits), split that type across several `MediaMessage`s too. See [Multiple Attachments in a Media Message](https://www.cometchat.com/docs/sdk/react-native/v5/send-message#multiple-attachments-in-a-media-message).
 
 ## Limits
 
-Two independent checks guard the flow. Each uses the limit you set in the dashboard, or a default when there is none:
+`uploadAttachments()` checks two limits. Each uses the limit you set in the dashboard, or a default when there is none:
 
 | Limit                    | Enforced in            | App setting      | Default    | On breach                                                              |
 | ------------------------ | ---------------------- | ---------------- | ---------- | --------------------------------------------------------------------- |
 | **Per-file size**        | `uploadAttachments()`  | `file.size.max`  | 100 MB     | That file is rejected via `onFileError` with `ERR_FILE_SIZE_EXCEEDED`. |
-| **Attachments per message** | `sendMediaMessage()` | `file.count.max` | 10         | `sendMediaMessage()` rejects with `ERR_FILE_COUNT_EXCEEDED`.          |
-
-> **Note**
->
-> A batch also takes no more files than `file.count.max`: the files past the limit are rejected via `onFileError` with `ERR_FILE_COUNT_EXCEEDED`.
+| **Files per batch** | `uploadAttachments()` | `file.count.max` | 10 | The files past the limit are rejected via `onFileError` with `ERR_FILE_COUNT_EXCEEDED`. |
 
 Read the current attachment-count limit at runtime with `CometChat.getMaxAttachmentCount()` — useful for disabling the "add file" button in your composer once the user hits the cap:
 
@@ -3898,7 +3888,7 @@ console.log("Max attachments per message:", max);
 
 > **Note**
 >
-> The **per-file size** limit is checked at upload time (before the byte transfer), and so is the number of files in one batch. `sendMediaMessage()` checks the **attachment count** again when you send, for example when you join the attachments of two batches in one message.
+> Both limits are checked before any bytes are sent. The count is checked for one batch only: if you join the attachments of two batches in one message, compare their number with `CometChat.getMaxAttachmentCount()` yourself before you send.
 
 ## Reliability behavior
 
@@ -3921,7 +3911,7 @@ Every error delivered to `onFileError` / `onFileFailure` (and rejections from `s
 | `ERR_UNAUTHENTICATED`      | `onFileError`             | No        | Nobody is logged in. |
 | `ERR_PRESIGN_REJECTED`     | `onFileError`             | No        | The server declined this file and gave no code of its own. |
 | `ERR_MEDIA_BUDGET_EXCEEDED`| `onFileError`             | No        | With offline support on: the file does not fit in the media cache. |
-| `ERR_FILE_COUNT_EXCEEDED`  | `onFileError`, `sendMediaMessage()` | No        | More files in the batch, or attachments on the message, than `file.count.max` allows. |
+| `ERR_FILE_COUNT_EXCEEDED`  | `onFileError` | No        | More files in the batch than `file.count.max` allows. |
 | `ERR_S3_UPLOAD_FAILED`     | `onFileFailure`           | Yes       | Storage rejected the upload, or the connection failed. |
 | `ERR_PRESIGN_FETCH_FAILED` | `onFileFailure`           | Yes       | The SDK could not reach CometChat to start the upload, for example with no network. |
 | `ERR_FILE_COPY_FAILED`     | `onFileFailure`           | Yes       | With offline support on: the file could not be copied into the SDK's storage. |
@@ -4663,102 +4653,6 @@ Each group of filters has its own page:
 - [Filter message types and threads](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-types-and-threads): Filter messages by category, type and thread, and hide replies, deleted or quoted messages.
 - [Filter messages by tags](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-tags): Filter messages by tags and include tags in message results.
 - [Filter message content](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-content): Find messages with links, attachments or mentions and select attachment types.
-
-## Number of messages fetched
-
-This section is now on the [Message pagination](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-pagination#number-of-messages-fetched) page.
-
-## Messages for a user conversation
-
-This section is now on the [Message pagination](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-pagination#messages-for-a-user-conversation) page.
-
-## Messages for a group conversation
-
-This section is now on the [Message pagination](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-pagination#messages-for-a-group-conversation) page.
-
-## Messages before/after a message
-
-This section is now on the [Message pagination](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-pagination#messages-before/after-a-message) page.
-
-## Messages before/after a given time
-
-This section is now on the [Message pagination](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-pagination#messages-before/after-a-given-time) page.
-
-## Unread messages
-
-This section is now on the [Filter messages by state](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-state#unread-messages) page.
-
-## Exclude messages from blocked users
-
-This section is now on the [Filter messages by state](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-state#exclude-messages-from-blocked-users) page.
-
-## Updated and received messages
-
-This section is now on the [Filter messages by state](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-state#updated-and-received-messages) page.
-
-## Updated messages only
-
-This section is now on the [Filter messages by state](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-state#updated-messages-only) page.
-
-## Messages for multiple categories
-
-This section is now on the [Filter message types and threads](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-types-and-threads#messages-for-multiple-categories) page.
-
-## Messages for multiple types
-
-This section is now on the [Filter message types and threads](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-types-and-threads#messages-for-multiple-types) page.
-
-## Messages for a specific thread
-
-This section is now on the [Filter message types and threads](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-types-and-threads#messages-for-a-specific-thread) page.
-
-## Pinned messages
-
-This section is now on the [Filter messages by state](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-state#pinned-messages) page.
-
-## Saved messages
-
-This section is now on the [Filter messages by state](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-state#saved-messages) page.
-
-## Hide threaded messages in user/group conversations
-
-This section is now on the [Filter message types and threads](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-types-and-threads#hide-threaded-messages-in-user/group-conversations) page.
-
-## Hide deleted messages in user/group conversations
-
-This section is now on the [Filter message types and threads](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-types-and-threads#hide-deleted-messages-in-user/group-conversations) page.
-
-## Hide quoted messages in user/group conversations
-
-This section is now on the [Filter message types and threads](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-types-and-threads#hide-quoted-messages-in-user/group-conversations) page.
-
-## Messages by tags
-
-This section is now on the [Filter messages by tags](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-tags#messages-by-tags) page.
-
-## Messages with tags
-
-This section is now on the [Filter messages by tags](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-tags#messages-with-tags) page.
-
-## Messages with links
-
-This section is now on the [Filter message content](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-content#messages-with-links) page.
-
-## Messages with attachments
-
-This section is now on the [Filter message content](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-content#messages-with-attachments) page.
-
-## Messages with mentions
-
-This section is now on the [Filter message content](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-content#messages-with-mentions) page.
-
-## Messages with particular user mentions
-
-This section is now on the [Filter message content](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-content#messages-with-particular-user-mentions) page.
-
-## Messages with specific attachment types
-
-This section is now on the [Filter message content](https://www.cometchat.com/docs/sdk/react-native/v5/message-filtering-content#messages-with-specific-attachment-types) page.
 
 ## Offline Behaviour
 
@@ -5744,7 +5638,7 @@ let messagesRequest = new CometChat.MessagesRequestBuilder()
 
 ## Hide quoted messages in user/group conversations
 
-Use `hideQuotedMessages(true)` to exclude quoted messages. Default is `false`.
+Use `hideQuotedMessages(true)` to leave out the quoted message that a reply carries. The replies themselves are still returned: this filter doesn't exclude any message. Default is `false`.
 
 **TypeScript (User)**
 
@@ -6804,7 +6698,7 @@ This only holds for a message you sent and obtained from a fetch. On anyone else
 
 ### Keeping your own copies in sync
 
-The same thread can be represented by several message objects at once — a row in the message list, the header of an open thread view, an entry in a thread inbox. Because the SDK caches nothing, use `setThreadSubscribed()` to align the copies you hold once you know the answer:
+The same thread can be represented by several message objects at once — a row in the message list, the header of an open thread view, an entry in a thread inbox. The SDK doesn't update the message objects you already hold, so use `setThreadSubscribed()` to align the copies you hold once you know the answer:
 
 **TypeScript**
 
@@ -7351,7 +7245,7 @@ The [`Action`](https://www.cometchat.com/docs/sdk/react-native/v5/reference/mess
 | Methods | `CometChat.subscribeMessageListener` — `static subscribeMessageListener(name: string, messageListener: MessageListener): () => void` |
 |  | `CometChat.editMessage` — `static editMessage(message: BaseMessage): Promise<BaseMessage>` |
 | Returns | `CometChat.subscribeMessageListener()`: The function that removes this listener. Registration is local.<br/><br/>`CometChat.editMessage()`: Promise resolving the declared model, built from the response. |
-| Prerequisites | `CometChat.subscribeMessageListener()`: A listener object and a registration ID. Listeners can register before `CometChat.init()` and login; events need a live session.<br/><br/>`CometChat.editMessage()`: Signed-in user; a valid message ID; editMessage takes the message object. |
+| Prerequisites | `CometChat.subscribeMessageListener()`: A listener object and a registration ID. Listeners can register before `CometChat.init()` and login; events need a live session.<br/><br/>`CometChat.editMessage()`: Signed-in user; the edited message object, with a valid message ID. |
 | Errors | `CometChat.subscribeMessageListener()`: Synchronous; a registration error is caught and logged.<br/><br/>`CometChat.editMessage()`: Invalid arguments reject before the request; API failures reject. |
 | Related | [SDK overview](https://www.cometchat.com/docs/sdk/react-native/v5/overview) |
 
@@ -7531,7 +7425,7 @@ The [`Action`](https://www.cometchat.com/docs/sdk/react-native/v5/reference/mess
 | Methods | `CometChat.subscribeMessageListener` — `static subscribeMessageListener(name: string, messageListener: MessageListener): () => void` |
 |  | `CometChat.deleteMessage` — `static deleteMessage(messageId: string): Promise<BaseMessage>` |
 | Returns | `CometChat.subscribeMessageListener()`: The function that removes this listener. Registration is local.<br/><br/>`CometChat.deleteMessage()`: Promise resolving the declared model, built from the response. |
-| Prerequisites | `CometChat.subscribeMessageListener()`: A listener object and a registration ID. Listeners can register before `CometChat.init()` and login; events need a live session.<br/><br/>`CometChat.deleteMessage()`: Signed-in user; a valid message ID; editMessage takes the message object. |
+| Prerequisites | `CometChat.subscribeMessageListener()`: A listener object and a registration ID. Listeners can register before `CometChat.init()` and login; events need a live session.<br/><br/>`CometChat.deleteMessage()`: Signed-in user; a valid message ID. |
 | Errors | `CometChat.subscribeMessageListener()`: Synchronous; a registration error is caught and logged.<br/><br/>`CometChat.deleteMessage()`: Invalid arguments reject before the request; API failures reject. |
 | Related | [SDK overview](https://www.cometchat.com/docs/sdk/react-native/v5/overview) |
 
@@ -7916,7 +7810,7 @@ The getMentionedUsers() method returns an array of [`User`](https://www.cometcha
 
 ## Offline Behaviour
 
-With offline support enabled, these mention fetches run in two phases: `onCachedMessages` delivers the cached page first (even when empty), then `onServerMessages` delivers the reconciled server copy. Offline, the read ends with `onError` with code `FAILED_TO_FETCH` after the cached page. To queue a mentioned message sent while offline, pass a `MessageSentListener` to `sendMessage()`; `onError` can then mean "queued", not "failed" (see [Send while offline](https://www.cometchat.com/docs/sdk/react-native/v5/offline-send)). See [Show cached data](https://www.cometchat.com/docs/sdk/react-native/v5/offline-cached-data).
+With offline support enabled, these fetches run in two phases when you pass a `MessageFetchListener`, as in `fetchPrevious(listener)`: `onCachedMessages` delivers the cached page first (even when empty), then `onServerMessages` delivers the reconciled server copy. Offline, the read ends with `onError` with code `FAILED_TO_FETCH` after the cached page. To queue a mentioned message sent while offline, pass a `MessageSentListener` to `sendMessage()`; `onError` can then mean "queued", not "failed" (see [Send while offline](https://www.cometchat.com/docs/sdk/react-native/v5/offline-send)). See [Show cached data](https://www.cometchat.com/docs/sdk/react-native/v5/offline-cached-data).
 
 | Builder method | Offline behaviour |
 | --- | --- |
@@ -8585,8 +8479,9 @@ Pinning highlights an important message in a conversation. A pin is **conversati
 
 > **Note**
 >
-> Pinning is a moderation action. Only an Admin or Moderator — a group owner
-> included — may pin or unpin. The server is the authority: a member's call is
+> In a group, only an Admin or Moderator (the owner included) may pin or unpin.
+> In a one-on-one chat, it depends on the user's role, and the default role can
+> pin, so don't hide Pin there. The server decides: a call that isn't allowed is
 > rejected with `ERR_PERMISSION_DENIED`.
 
 ## Pin a Message
@@ -8702,9 +8597,9 @@ The list is ordered by **pin time, most recently pinned first** — not by when 
 
 > **Note**
 >
-> A conversation can hold at most 100 pinned messages, so `setLimit(100)` fetches
-> the whole list in a single call — which is what you want when showing a pinned
-> count in a header.
+> How many messages a conversation can hold as pinned is set for each app: see
+> [Pin Limit](https://www.cometchat.com/docs/sdk/react-native/v5/pin-message#pin-limit). To show a pinned count in a header, fetch pages until
+> one comes back empty.
 
 With [offline support](https://www.cometchat.com/docs/sdk/react-native/v5/offline-cached-data) enabled, `fetchNext()` on a `setPinnedOnly(true)` request accepts a `MessageFetchListener`: it delivers a cached page first (`onCachedMessages`, even when empty) and then the server list (`onServerMessages`). Offline, the read ends with `onError` with code `FAILED_TO_FETCH` after the cached page. `onCachedMessages` holds the conversation's cached pinned messages. The pinned list is answered from its own list, not from the message cache, so the other filters on the request do not apply to it.
 
@@ -9040,7 +8935,7 @@ messagesRequest.fetchPrevious().then(
 );
 ```
 
-The list comes back newest message first. Call `fetchPrevious()` again on the same object to page through older entries.
+The first page holds the newest saved messages, and each `fetchPrevious()` on the same object goes back to older ones. Inside a page, the messages run from oldest to newest, as in a chat.
 
 Because the list spans conversations, every row carries its own context — use `getConversationId()`, `getReceiverId()` and `getReceiverType()` to route a tap on a saved message back to the right conversation.
 
@@ -10888,21 +10783,13 @@ export function useTextMessages(uid, onMessage) {
 }
 ```
 
-- `define…Listener()` gives each callback its argument types in TypeScript, so a misspelled callback is a compile error. At runtime it returns the object you pass. The [offline listeners](https://www.cometchat.com/docs/sdk/react-native/v5/all-real-time-listeners#offline-listeners) don't need it: pass them a plain object.
+- `define…Listener()` gives each callback its argument types in TypeScript, so a misspelled callback is a compile error. At runtime it returns the object you pass. The [offline listeners](https://www.cometchat.com/docs/sdk/react-native/v5/offline-listeners) don't need it: pass them a plain object.
 - A second listener with the same name replaces the first.
 - The returned function removes only the listener it came from. If another one has taken the name since, that one stays.
 
 > **Note**
 >
 > **`add…Listener()`, `remove…Listener()` and the constructors of the listener classes, such as `new CometChat.MessageListener()`, are deprecated.** They still work in v5, and v6 removes them. The incoming call events have moved to the VoIP package: see [Calling](https://www.cometchat.com/docs/sdk/react-native/v5/calling-overview).
-
-## User Listener
-
-This section is now on the [User, group and conversation listeners](https://www.cometchat.com/docs/sdk/react-native/v5/entity-listeners#user-listener) page.
-
-## Group Listener
-
-This section is now on the [User, group and conversation listeners](https://www.cometchat.com/docs/sdk/react-native/v5/entity-listeners#group-listener) page.
 
 ## Message Listener
 
@@ -10915,6 +10802,8 @@ With offline support enabled, `MessageListener` also receives `onMessagesSynced`
 | **onTextMessageReceived(message: CometChat.TextMessage)**               | This event is triggered when a Text Message is received.                                                                                                             |
 | **onMediaMessageReceived(message: CometChat.MediaMessage)**             | This event is triggered when a Media Message is received.                                                                                                            |
 | **onCustomMessageReceived(message: CometChat.CustomMessage)**           | This event is triggered when a Custom Message is received.                                                                                                           |
+| **onInteractiveMessageReceived(message: CometChat.InteractiveMessage)** | This event is triggered when an Interactive Message is received. |
+| **onInteractionGoalCompleted(receipt: CometChat.InteractionReceipt)** | This event is triggered when the interaction goal of an Interactive Message is completed. |
 | **onTypingStarted(typingIndicator: CometChat.TypingIndicator)**         | This event is triggered when a user starts typing in a user/group conversation                                                                                       |
 | **onTypingEnded(typingIndicator: CometChat.TypingIndicator)**           | This event is triggered when a user stops typing in a user/group conversation.                                                                                       |
 | **onMessagesDelivered(messageReceipt: CometChat.MessageReceipt)**       | This event is triggered when a set of messages are marked as delivered for any particular conversation.                                                              |
@@ -10950,6 +10839,12 @@ const unsubscribe = CometChat.subscribeMessageListener(
     },
     onCustomMessageReceived: (customMessage: CometChat.CustomMessage) => {
       console.log("Custom message received successfully", customMessage);
+    },
+    onInteractiveMessageReceived: (message: CometChat.InteractiveMessage) => {
+      console.log("Interactive message received", message);
+    },
+    onInteractionGoalCompleted: (receipt: CometChat.InteractionReceipt) => {
+      console.log("Interaction goal completed", receipt);
     },
     onMessagesDelivered: (messageReceipt: CometChat.MessageReceipt) => {
       console.log("Message Delivered", messageReceipt);
@@ -11012,6 +10907,12 @@ const unsubscribe = CometChat.subscribeMessageListener(
     onCustomMessageReceived: (customMessage) => {
       console.log("Custom message received successfully", customMessage);
     },
+    onInteractiveMessageReceived: (message) => {
+      console.log("Interactive message received", message);
+    },
+    onInteractionGoalCompleted: (receipt) => {
+      console.log("Interaction goal completed", receipt);
+    },
     onMessagesDelivered: (messageReceipt) => {
       console.log("Message Delivered", messageReceipt);
     },
@@ -11073,26 +10974,6 @@ unsubscribe();
 // unsubscribe is the function that CometChat.subscribeMessageListener() returned.
 unsubscribe();
 ```
-
-## Conversation Listener
-
-This section is now on the [User, group and conversation listeners](https://www.cometchat.com/docs/sdk/react-native/v5/entity-listeners#conversation-listener) page.
-
-## AI Assistant Listener
-
-This section is now on the [AI assistant listeners](https://www.cometchat.com/docs/sdk/react-native/v5/ai-assistant-listeners#ai-assistant-listener) page.
-
-## Login Listener
-
-This section is now on the [Login and connection listeners](https://www.cometchat.com/docs/sdk/react-native/v5/session-listeners#login-listener) page.
-
-## Connection Listener
-
-This section is now on the [Login and connection listeners](https://www.cometchat.com/docs/sdk/react-native/v5/session-listeners#connection-listener) page.
-
-## Offline Listeners
-
-This section is now on the [Offline listeners](https://www.cometchat.com/docs/sdk/react-native/v5/offline-listeners#offline-listeners) page.
 
 ## Method reference
 
@@ -13955,9 +13836,9 @@ let blockedUsersRequest = new CometChat.BlockedUsersRequestBuilder()
 
 Filters by block direction:
 
-- `BLOCKED_BY_ME` — Users blocked by the logged-in user
+- `BLOCKED_BY_ME` — Users blocked by the logged-in user (default)
 - `HAS_BLOCKED_ME` — Users who have blocked the logged-in user
-- `BOTH` — Both directions (default)
+- `BOTH` — Both directions
 
 **TypeScript**
 
@@ -14682,17 +14563,17 @@ The [`Group`](https://www.cometchat.com/docs/sdk/react-native/v5/reference/entit
 | ------------ | --------------------------------------------------------------- | ------------------------------------------------------------------------- |
 | guid         | Needs to be specified at group creation. Cannot be edited later | A unique identifier for a group                                           |
 | name         | Yes                                                             | Name of the group                                                         |
-| type         | No                                                              | Type of the group: Can be 1. Public 2. Password 3. Private                |
-| password     | No                                                              | Password for the group in case the group is of type password.             |
+| type         | Yes | Type of the group: Can be 1. Public 2. Password 3. Private                |
+| password     | Yes | Password for the group in case the group is of type password.             |
 | icon         | Yes                                                             | An URL to group icon                                                      |
 | description  | Yes                                                             | Description about the group                                               |
-| owner        | Yes                                                             | UID of the owner of the group.                                            |
+| owner        | Not with `updateGroup()`. See [Transfer group ownership](https://www.cometchat.com/docs/sdk/react-native/v5/transfer-group-ownership) | UID of the owner of the group.                                            |
 | metadata     | Yes                                                             | Additional data for the group as JSON                                     |
 | createdAt    | No                                                              | The unix timestamp of the time the group was created                      |
 | updatedAt    | No                                                              | The unix timestamp of the time the group was last updated                 |
 | hasJoined    | No                                                              | A boolean to determine if the logged in user is a member of the group.    |
 | joinedAt     | No                                                              | The unix timestamp of the time the logged in user joined the group.       |
-| scope        | Yes                                                             | Scope of the logged in user. Can be: 1. Admin 2. Moderator 3. Participant |
+| scope        | Not with `updateGroup()`. See [Change member scope](https://www.cometchat.com/docs/sdk/react-native/v5/group-change-member-scope) | Scope of the logged in user. Can be: 1. Admin 2. Moderator 3. Participant |
 | membersCount | No                                                              | The number of members in the groups                                       |
 | tags         | Yes                                                             | A list of tags to identify specific groups.                               |
 
@@ -15573,7 +15454,7 @@ There are certain actions that can be performed on the group members:
 3. Unban a member from the group
 4. Update the scope of the member of the group
 
-All the above actions can only be performed by the **Admin** or the **Moderator** of the group.
+Only an **Admin** or a **Moderator** of the group can do this. Which scopes a moderator can change is in [Change member scope](https://www.cometchat.com/docs/sdk/react-native/v5/group-change-member-scope).
 
 ## Kick a Group Member
 
@@ -16065,7 +15946,7 @@ This method takes the below parameters:
 | `GUID`    | The GUID of the group                                                                                                                        |
 | `scope`   | The new scope: `CometChat.GROUP_MEMBER_SCOPE.ADMIN`, `CometChat.GROUP_MEMBER_SCOPE.MODERATOR`, or `CometChat.GROUP_MEMBER_SCOPE.PARTICIPANT` |
 
-The default scope is `participant`. Only Admins can change member scopes.
+The default scope is `participant`. By default, admins can change the scope of any member. Moderators can change the scope of members ranked below them, but not to a scope above their own. Participants can't change scopes.
 
 On success, the method resolves with `true` (boolean).
 
@@ -16136,8 +16017,8 @@ When fetching previous messages, scope changes appear as [Action](https://www.co
 | Methods | `CometChat.subscribeGroupListener` — `static subscribeGroupListener(name: string, groupListener: GroupListener): () => void` |
 |  | `CometChat.updateGroupMemberScope` — `static updateGroupMemberScope(guid: string, uid: string, scope: GroupMemberScope): Promise<boolean>` |
 | Returns | `CometChat.subscribeGroupListener()`: The function that removes this listener. Registration is local.<br/><br/>`CometChat.updateGroupMemberScope()`: Promise resolving boolean; success resolves true. |
-| Prerequisites | `CometChat.subscribeGroupListener()`: A listener object and a registration ID. Listeners can register before `CometChat.init()` and login; events need a live session.<br/><br/>`CometChat.updateGroupMemberScope()`: Signed-in user; valid GUID and UID; at runtime the accepted scopes are `admin`, `moderator`, `participant`. |
-| Errors | `CometChat.subscribeGroupListener()`: Synchronous; a registration error is caught and logged.<br/><br/>`CometChat.updateGroupMemberScope()`: Invalid GUID, UID or scope and API failures reject. The scope is declared as `member`; at runtime `member` is rejected and the accepted values are `admin`, `moderator`, `participant`. |
+| Prerequisites | `CometChat.subscribeGroupListener()`: A listener object and a registration ID. Listeners can register before `CometChat.init()` and login; events need a live session.<br/><br/>`CometChat.updateGroupMemberScope()`: Signed-in user; valid GUID and UID; the scopes are `admin`, `moderator` and `participant`; `CometChat.GroupMemberScope.Member` is sent as `participant`. |
+| Errors | `CometChat.subscribeGroupListener()`: Synchronous; a registration error is caught and logged.<br/><br/>`CometChat.updateGroupMemberScope()`: Invalid GUID, UID or scope and API failures reject. |
 | Related | [SDK overview](https://www.cometchat.com/docs/sdk/react-native/v5/overview) |
 
 ***
@@ -16217,7 +16098,7 @@ CometChat.transferGroupOwnership(GUID, UID).then(
 | `GUID`    | The GUID of the group                         |
 | `UID`     | The UID of the member to become the new owner |
 
-On success, the method resolves with a success message string confirming the operation. The new owner gets admin scope and the previous owner becomes a participant.
+On success, the method resolves with a success message string confirming the operation. The new owner gets admin scope. The previous owner stays in the group with the scope they had. To lower it, use [`updateGroupMemberScope()`](https://www.cometchat.com/docs/sdk/react-native/v5/group-change-member-scope).
 
 ## Method reference
 
@@ -16306,7 +16187,7 @@ See [Stay in sync](https://www.cometchat.com/docs/sdk/react-native/v5/offline-sy
 
 ## How much is kept
 
-By default the cache is bounded by size, not age: it holds up to **100 conversations**, up to **500 messages per conversation**, around **250 MB** of data, and up to **500 MB** of cached media. Older entries are evicted first as these limits are reached. Every limit is tunable — see the [Configuration & API reference](https://www.cometchat.com/docs/sdk/react-native/v5/offline-reference).
+By default the cache holds up to **100 conversations**, up to **500 messages per conversation**, around **250 MB** of data, and up to **500 MB** of cached media. Set `cacheDurationDays` to also remove whole conversations that have had no activity for that many days. Older entries are evicted first as these limits are reached. Every limit is tunable — see the [Configuration & API reference](https://www.cometchat.com/docs/sdk/react-native/v5/offline-reference).
 
 ## Next steps
 
@@ -16929,7 +16810,7 @@ Every message exposes its offline state. `getLocalMessageId()` returns the SDK-g
 | Reason | When |
 |---|---|
 | `TRANSIENT` | A temporary server error (5xx, or 429 rate-limited), no answer after 5 automatic reconnect attempts in a row, or, with `autoSendPendingOnReconnect` off, no answer at all. Retryable. |
-| `PERMANENT` | The server rejected the message, or the error was not recognized. A manual retry will not help. |
+| `PERMANENT` | The server rejected the message, the error was not recognized, or the saved file of a queued media message is gone (`ERROR_OFFLINE_MESSAGE_UNSENDABLE`). A manual retry will not help: the message stays in the queue until you discard it. |
 | `QUEUE_FULL` | A new send was refused because the queue is full (count cap). |
 | `QUEUE_OVERFLOW` | An older queued message was evicted to admit a newer one (`DROP_OLDEST` only). |
 | `BYTE_OVERFLOW` | A media send was refused because its bytes do not fit in `maxMediaCacheSize`, the budget for the whole media cache, even after cached received media is evicted to make room. |
@@ -17308,7 +17189,7 @@ const lastSync = await CometChat.getLastSyncTimestamp(); // server epoch seconds
 
 ## Trigger a manual sync
 
-Call `forceSyncNow` to run a catch-up immediately — for example behind a pull-to-refresh. It routes through the same throttle as the automatic sync, so it will not start a second overlapping sweep or hammer the backend; manual syncs must be at least 10 seconds apart.
+Call `forceSyncNow` to run a catch-up immediately — for example behind a pull-to-refresh. It routes through the same throttle as the automatic sync, so it will not start a second overlapping sweep or hammer the backend. It is refused while a sync runs and until 10 seconds after the last one started, automatic or forced.
 
 The returned Promise resolves when the sweep is **accepted**, not when it completes. The sync's actual progress and outcome arrive on your registered `SyncListener`. You can instead pass an optional `{ onSuccess, onError }` callback object.
 
@@ -17872,7 +17753,7 @@ Construct with `new CometChat.OfflineConfig(options)`; every key is optional and
 | Option | Type | Default | Range / clamp | Effect |
 |---|---|---|---|---|
 | `enabled` | `boolean` | `false` | — | Master gate for the whole offline engine. With it off the SDK behaves exactly as before. |
-| `cacheDurationDays` | `number` (int) | `0` (unlimited) | `>= 0`; negative treated as `0` | Message retention TTL in days. `0` = no age-based prune; eviction is by the byte/count caps instead. |
+| `cacheDurationDays` | `number` (int) | `0` (unlimited) | `>= 0`; negative treated as `0` | Removes whole conversations with no new message, and not opened, for this many days. It isn't an age limit on single messages. `0` = off; only the other caps apply. |
 | `maxStorageSize` | `number` bytes | `262144000` (250 MB) | `<= 0` = unlimited | Byte ceiling for the message/metadata database. |
 | `maxMessagesPerConversation` | `number` | `500` | clamped `[1, 1000]`; `<= 0` or over → `1000` | Per-conversation cached-message window. |
 | `maxConversations` | `number` | `100` | clamped `[1, 1000]`; `<= 0` or over → `1000` | Cached-conversation cap. |
@@ -17903,7 +17784,7 @@ The config object also exposes read-only getters: `isEnabled()`, `isEncryptionEn
 | `retryMessage(localMessageId, listener?)` | `Promise<BaseMessage>` (or `void` with a listener) | Retry one failed or pending message by its local id. |
 | `retryAllFailedMessages(listener?)` | `Promise<void>` (or `void` with a listener) | Retry every `TRANSIENT` failed message in the outbox. |
 | `discardLocalMessage(localMessageId, listener?)` | `Promise<void>` (or `void` with a listener) | Remove one unsent message from the outbox. |
-| `forceSyncNow(callback?)` | `Promise<void>` | Trigger a catch-up sync immediately. Resolves when accepted; rejects (or calls `callback.onError`) with the reason it could not start. A sync already running or one that ran within the last 10 seconds is refused, not queued. |
+| `forceSyncNow(callback?)` | `Promise<void>` | Trigger a catch-up sync immediately. Resolves when accepted; rejects (or calls `callback.onError`) with the reason it could not start. It is refused, not queued, while a sync is running and until 10 seconds after the last one started. |
 | `getSyncState()` | `SyncState` | Whether a catch-up sweep is currently running. |
 | `getLastSyncTimestamp()` | `Promise<number>` | Server time of the last successful sync, in epoch seconds. |
 | `clearOfflineCache()` | `Promise<void>` | Empty the local cache in place (and fail any unsent messages as `DISCARDED`). |
@@ -17993,7 +17874,7 @@ Compare `CometChatException.code` against these values. The offline codes are av
 |---|---|
 | `FAILED_TO_FETCH` | A read reached the server phase with no connection (fires after the cached page on a two-phase fetch, and rejects the Promise). On a send, the same code with `errorParams.queued === true` is the "queued, not failed" notice. |
 | `ERROR_OFFLINE_SYNC_IN_PROGRESS` | `forceSyncNow()` was called while a sync is already running. |
-| `ERROR_OFFLINE_SYNC_COOLDOWN` | `forceSyncNow()` was called within the 10-second throttle cooldown; `details.retryAfterMs` says when to retry. |
+| `ERROR_OFFLINE_SYNC_COOLDOWN` | `forceSyncNow()` was called less than 10 seconds after the last sync started; `details.retryAfterMs` says when to retry. |
 | `ERROR_OFFLINE_DISABLED` | An offline-only operation was called while offline support is not active. |
 | `USER_NOT_LOGED_IN` | `forceSyncNow()` was called with no logged-in user. |
 | `ERROR_OFFLINE_MESSAGE_DISCARDED` | A queued message was removed before it could send: by `clearOfflineCache()`, a cache rebuild, or leaving or deleting its conversation. A logout ends unsent sends without calling any listener. |
@@ -18001,7 +17882,7 @@ Compare `CometChatException.code` against these values. The offline codes are av
 | `ERROR_OFFLINE_MESSAGE_NOT_FOUND` | `retryMessage` / `discardLocalMessage` found no unsent message with the given local id. |
 | `ERROR_OFFLINE_MESSAGE_PERSIST_FAILED` | The local cache was briefly unavailable, so `getPendingMessages`, `retryMessage`, `retryAllFailedMessages` or `discardLocalMessage` changed nothing. Try again. |
 | `REQUEST_IN_PROGRESS` | A fetch was started while an earlier fetch on the same request object is still running. Raised for messages, threads and the notification feed; see [Show cached data](https://www.cometchat.com/docs/sdk/react-native/v5/offline-cached-data#the-two-phase-contract). |
-| `ERROR_OFFLINE_MESSAGE_UNSENDABLE` | A queued message could not be restored for sending (corrupt data or missing media); it fails `PERMANENT`. |
+| `ERROR_OFFLINE_MESSAGE_UNSENDABLE` | A queued message could not be restored for sending (corrupt data, or its saved media file is gone). It stays in the queue as `FAILED` with the reason `PERMANENT` until you discard it. |
 | `ERROR_OUTBOX_AUTO_FLUSH_CAP_REACHED` | A queued message got no answer on 5 reconnects in a row; it is now `FAILED` with reason `TRANSIENT`. |
 | `ERROR_PENDING_QUEUE_LIMIT` | A send was refused or evicted because the outbox is full or the media is too large; the reason is `QUEUE_FULL`, `QUEUE_OVERFLOW` or `BYTE_OVERFLOW`. |
 | `ERROR_OFFLINE_MEDIA_FILE_SYSTEM_IN_USE` | New in 5.0.0. `setOfflineMediaFileSystem()` was called while a user is logged in or a login is under way. |
@@ -19137,7 +19018,6 @@ type ModerationResult = {
 };
 
 class ModerationHandler {
-  private pendingMessages: Map<number, ModeratedMessage> = new Map();
   private onModerationResult: (result: ModerationResult) => void;
   private unsubscribe: () => void = () => {};
 
@@ -19176,8 +19056,6 @@ class ModerationHandler {
         message instanceof CometChat.TextMessage &&
         message.getModerationStatus() === "pending"
       ) {
-        // Track pending message
-        this.pendingMessages.set(message.getId(), message);
         return { success: true as const, pending: true, message };
       }
 
@@ -19190,9 +19068,6 @@ class ModerationHandler {
   onModerated(message: ModeratedMessage): void {
     const messageId = message.getId();
     const status = message.getModerationStatus();
-
-    // Remove from pending
-    this.pendingMessages.delete(messageId);
 
     // Hand the result to the UI
     this.onModerationResult({
@@ -19227,7 +19102,6 @@ if (result.success && result.pending) {
 ```javascript
 class ModerationHandler {
   constructor(onModerationResult) {
-    this.pendingMessages = new Map();
     this.onModerationResult = onModerationResult;
     this.setupListener();
   }
@@ -19262,8 +19136,6 @@ class ModerationHandler {
         message instanceof CometChat.TextMessage &&
         message.getModerationStatus() === "pending"
       ) {
-        // Track pending message
-        this.pendingMessages.set(message.getId(), message);
         return { success: true, pending: true, message };
       }
 
@@ -19276,9 +19148,6 @@ class ModerationHandler {
   onModerated(message) {
     const messageId = message.getId();
     const status = message.getModerationStatus();
-
-    // Remove from pending
-    this.pendingMessages.delete(messageId);
 
     // Hand the result to the UI
     this.onModerationResult({
@@ -20249,7 +20118,7 @@ Raised by the [Upload files](https://www.cometchat.com/docs/sdk/react-native/v5/
 | `ERR_UNAUTHENTICATED` | `onFileError` | No | Nobody is logged in. |
 | `ERR_PRESIGN_REJECTED` | `onFileError` | No | The server declined this file and gave no code of its own. |
 | `ERR_MEDIA_BUDGET_EXCEEDED` | `onFileError` | No | With offline support on: the file does not fit in the media cache. |
-| `ERR_FILE_COUNT_EXCEEDED` | `onFileError`, `sendMediaMessage()` | No | The number of files in the batch, or of attachments in the message, exceeds the allowed limit of `%s`. |
+| `ERR_FILE_COUNT_EXCEEDED` | `onFileError` | No | The number of files in the batch exceeds the allowed limit of `%s`. |
 | `ERR_S3_UPLOAD_FAILED` | `onFileFailure` | Yes | Failed to upload the file to storage. |
 | `ERR_PRESIGN_FETCH_FAILED` | `onFileFailure` | Yes | The SDK could not reach CometChat to start the upload. |
 | `ERR_FILE_COPY_FAILED` | `onFileFailure` | Yes | With offline support on: the file could not be copied into the SDK's storage. |
@@ -20428,7 +20297,7 @@ Check for `ERR_TOO_MANY_REQUESTS` or `ERR_TOO_MANY_REQUESTS_FOR_AN_APP` before r
 
 The functions below are application helpers. This example retries the read up to three times after the first attempt, waiting 1, 2 and 4 seconds. These delays are example choices, not SDK defaults or server reset times. Other errors and the final failed attempt are rethrown unchanged.
 
-Use this wrapper for the illustrated read. Before retrying writes or offline sends, follow the operation-specific guidance to avoid duplicate actions.
+Use this wrapper for the illustrated read. Before retrying writes, follow the operation-specific guidance to avoid duplicate actions.
 
 **TypeScript**
 
@@ -20553,7 +20422,7 @@ Follow these best practices to build reliable, performant, and secure applicatio
 | Practice | Description |
 |----------|-------------|
 | Use unique listener IDs | Use descriptive IDs like `"MESSAGE_LISTENER_CHAT_SCREEN"` to avoid accidental overwrites. |
-| Register early, remove on cleanup | Register listeners after `login()`. Remove them when the component unmounts: return the function from `subscribe…Listener()` in your effect. |
+| Register early, remove on cleanup | You can register listeners before `login()`; events arrive once the user is logged in and connected. Remove them when the component unmounts: return the function from `subscribe…Listener()` in your effect. |
 | Keep callbacks lightweight | Avoid heavy processing inside listener callbacks. Dispatch events to your state management layer. |
 | Use specific listeners | Only register the listener types you need. Don't register a `GroupListener` if your screen only handles messages. |
 
@@ -21336,7 +21205,7 @@ It inherits all properties from `BaseMessage` and adds the following.
 
 ## AIAssistantBaseEvent
 
-`AIAssistantBaseEvent` is the base class for all real-time streaming events from an AI Agent run. It is received via the `onAIAssistantEventReceived` callback of the [AIAssistantListener](https://www.cometchat.com/docs/sdk/react-native/v5/all-real-time-listeners#ai-assistant-listener).
+`AIAssistantBaseEvent` is the base class for all real-time streaming events from an AI Agent run. It is received via the `onAIAssistantEventReceived` callback of the [AIAssistantListener](https://www.cometchat.com/docs/sdk/react-native/v5/ai-assistant-listeners#ai-assistant-listener).
 
 The `type` field identifies the specific event (e.g., `"run_started"`, `"tool_call_started"`, `"text_message_content"`, `"run_finished"`).
 
