@@ -1,0 +1,509 @@
+---
+title: "Server-side rendering"
+sidebarTitle: "Server-side rendering"
+description: "Load the JavaScript SDK only in the browser in Next.js, Nuxt, SvelteKit, Angular SSR, Astro and React Router."
+---
+
+{/* TL;DR for Agents and Quick Reference */}
+<Accordion title="AI Integration Quick Reference">
+
+- The SDK runs in the browser. On a server (Node.js 18 or later), importing it works from 5.0.0, but `CometChat.init()` and `CometChat.login()` reject. Up to 4.3.x the import itself fails.
+- Load it only from code that runs in the browser: a dynamic `import()` inside a mount hook, or the framework's client-only switch.
+- Never call `CometChat.init()` or `CometChat.login()` on the server.
+- Compare a restored session with the user your app has verified before you show it: pass their `uid` to `startChat`.
+- `import type` lines are erased at build time and are safe anywhere.
+
+| Framework | Load the SDK in | Or skip server rendering with |
+| --- | --- | --- |
+| Next.js App Router | `useEffect` in a `"use client"` component | `next/dynamic` with `ssr: false`, called from a client component |
+| Next.js Pages Router | `useEffect` | `next/dynamic` with `ssr: false` |
+| Nuxt | `onMounted` | a `.client.vue` component, `<ClientOnly>`, or a `.client.ts` plugin |
+| SvelteKit | `onMount` | `export const ssr = false` in the route's `+page.ts` |
+| Angular SSR | `afterNextRender` | an `isPlatformBrowser` check in services |
+| Astro | the island's own mount hook | `client:only` |
+| React Router (framework mode), Remix | `useEffect` | a `.client.ts` module, or `ssr: false` in `react-router.config.ts` |
+
+</Accordion>
+
+The SDK runs in the browser: it needs `window`, `WebSocket` and `localStorage`. From 5.0.0 a server can import it (Node.js 18 or later), so an import that a server render or a static build evaluates no longer breaks the build. Using it there still doesn't work:
+
+- **`init()` and `login()` reject on a server.** `init()` says `window is not defined`.
+- **A server must not hold a chat session.** A server process is long-lived and shared by every request. An SDK that ran there would have one logged-in user for all your visitors.
+
+So load and start the SDK only in code that runs in the browser. This also keeps it out of your server bundle. Each recipe below does that.
+
+## One module owns the SDK
+
+Keep every SDK import in one module and import that module only from browser code. `startChat` initializes and logs in once for each user, however many components call it, and the second call for the same user gets the same result. `uid` is the CometChat UID of the user who is signed in to your app, from your own verified session. A session that another account left in the browser is ended, never returned:
+
+```typescript lib/chat.ts
+import { CometChat } from "@cometchat/chat-sdk-javascript";
+
+export interface ChatConfig {
+  appId: string;
+  region: string;
+  /** The user your app has verified: the session that startChat returns is always theirs. */
+  uid: string;
+  getAuthToken: () => Promise<string>;
+}
+
+interface Start {
+  key: string;
+  ready: boolean;
+  user: Promise<CometChat.User>;
+}
+
+let current: Start | null = null;
+let ending = 0; // how many logouts are under way
+let previous: Promise<unknown> = Promise.resolve();
+
+/** Initializes, and logs `uid` in once. Call it only from browser code. */
+export function startChat(config: ChatConfig): Promise<CometChat.User> {
+  const key = JSON.stringify([config.appId, config.region, config.uid.toLowerCase()]);
+  if (current?.key === key) return current.user;
+  // Starts run one after another, so two accounts never log in at the same time.
+  const start: Start = { key, ready: false, user: previous.then(() => run(config, () => current === start)) };
+  current = start;
+  previous = start.user.then(
+    () => {
+      start.ready = true;
+    },
+    () => {
+      if (current === start) current = null; // the next call tries again
+    }
+  );
+  return start.user;
+}
+
+async function run(
+  { appId, region, uid, getAuthToken }: ChatConfig,
+  isCurrent: () => boolean
+): Promise<CometChat.User> {
+  const belongsToUid = (user: CometChat.User) =>
+    user.getUid().toLowerCase() === uid.toLowerCase(); // CometChat stores UIDs in lowercase
+  const replaced = () => new Error("Another sign-in or a sign-out replaced this chat start");
+
+  if (!isCurrent()) throw replaced();
+  const settings = new CometChat.AppSettingsBuilder()
+    .setRegion(region)
+    .subscribePresenceForAllUsers()
+    .autoEstablishSocketConnection(true)
+    .setTokenProvider(getAuthToken) // the SDK asks for a new token when the server refuses the old one
+    .build();
+  await CometChat.init(appId, settings);
+  CometChat.addLoginListener(
+    "start-chat",
+    new CometChat.LoginListener({
+      logoutSuccess: () => {
+        // Also when another tab logs out: the next call logs in again.
+        // A start under way keeps its place: it may be ending the last account's session itself.
+        if (current?.ready) current = null;
+      },
+    })
+  );
+
+  let user: CometChat.User | null = await CometChat.getLoggedinUser();
+  if (ending) user = null; // that session is about to end: log in again
+  if (user && !belongsToUid(user)) {
+    // Another account's session was left in this browser. Don't await this: login() waits for it, 10 seconds at most.
+    endSession().catch(() => {});
+    user = null;
+  }
+  if (!isCurrent()) throw replaced();
+  user ??= await CometChat.login();
+  if (!isCurrent() || !belongsToUid(user)) {
+    endSession().catch(() => {});
+    throw isCurrent() ? new Error("The chat session belongs to another user") : replaced();
+  }
+  return user;
+}
+
+/** Call it when your user signs out, so that the next user is logged in too. */
+export async function stopChat(): Promise<void> {
+  current = null;
+  await endSession();
+}
+
+async function endSession(): Promise<void> {
+  ending++;
+  try {
+    await CometChat.logout();
+  } finally {
+    ending--;
+  }
+}
+```
+
+If the session ends while your chat is on screen, `startChat` doesn't run again by itself. Add a [Login Listener](/sdk/javascript/v5/authentication-overview#login-listener) of your own after `startChat` resolves, and show your sign-in screen in `logoutSuccess`.
+
+- **Switching accounts.** Call `stopChat()` when a user signs out. If that step was missed or the server didn't answer it, `startChat` for the next `uid` still ends the old session first.
+- **A start that was replaced rejects.** If the user signs out, or another `uid` starts, while `startChat` is under way, its promise rejects and nobody else's session is returned. Show no chat for it.
+- **Don't wait for `stopChat()`** before you show your sign-in screen: it can take long or reject when the server gives no answer. Call `stopChat().catch(() => {})`. The next `startChat` waits for the old session to end, 10 seconds at most.
+
+`getAuthToken` asks your backend for an auth token. Create the token on your server, never in the browser: see [Login using Auth Token](/sdk/javascript/v5/authentication-overview).
+
+```typescript lib/token.ts
+export async function getAuthToken(): Promise<string> {
+  const res = await fetch("/api/cometchat/token", { method: "POST", credentials: "include" });
+  if (!res.ok) throw new Error(`CometChat token request failed: ${res.status}`);
+  const { authToken } = await res.json();
+  return authToken;
+}
+```
+
+Create the token for the user in your server's session, the same user whose `uid` you pass. If they differ, `startChat` logs out and rejects.
+
+The App ID and region aren't secrets, but they are configuration, so each recipe reads them from the framework's public environment variables.
+
+## Next.js
+
+### App Router
+
+`"use client"` isn't enough on its own: client components are also rendered on the server. Load the SDK inside `useEffect`, which runs only in the browser:
+
+```tsx app/chat/chat-root.tsx
+"use client";
+
+import { useEffect, useState } from "react";
+
+export default function ChatRoot({ uid }: { uid: string }) {
+  const [chat, setChat] = useState<{ uid: string; name: string } | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    (async () => {
+      const { startChat } = await import("@/lib/chat");
+      const { getAuthToken } = await import("@/lib/token");
+      const user = await startChat({
+        appId: process.env.NEXT_PUBLIC_COMETCHAT_APP_ID!,
+        region: process.env.NEXT_PUBLIC_COMETCHAT_REGION!,
+        uid,
+        getAuthToken,
+      });
+      if (live) setChat({ uid, name: user.getName() });
+    })().catch(console.error);
+    return () => {
+      live = false;
+    };
+  }, [uid]);
+
+  // Show the chat only while it belongs to the user on this page.
+  return chat?.uid === uid ? <p>Chat ready for {chat.name}</p> : <p>Loading chat...</p>;
+}
+```
+
+Render it from a Server Component that reads your own session, here with a `getSession()` of your app:
+
+```tsx app/chat/page.tsx
+import { redirect } from "next/navigation";
+import { getSession } from "@/lib/session"; // your app's own session check
+import ChatRoot from "./chat-root";
+
+export default async function ChatPage() {
+  const session = await getSession();
+  if (!session) redirect("/login");
+  return <ChatRoot uid={session.userId} />;
+}
+```
+
+A page that contains a `uid` belongs to one user, so don't let a cache or a static build share it between users.
+
+To skip server rendering for a whole chat component, use `next/dynamic` with `ssr: false`. Call it from a client component: Server Components reject `ssr: false`.
+
+```tsx app/chat/chat-shell.tsx
+"use client";
+
+import dynamic from "next/dynamic";
+
+// Chat and everything it imports, the SDK included, load only in the browser.
+const Chat = dynamic(() => import("./chat"), { ssr: false, loading: () => <p>Loading chat...</p> });
+
+export default function ChatShell({ uid }: { uid: string }) {
+  return <Chat uid={uid} />;
+}
+```
+
+React's Strict Mode runs effects twice in development. `startChat` returns the same promise the second time, and a listener added again under the same ID replaces the first one, so build listener IDs from stable values, never `Math.random()`.
+
+### Pages Router
+
+Use the same `useEffect`, or `dynamic(() => import("../components/chat"), { ssr: false })` in the page. Pass the `uid` from your session in `getServerSideProps`.
+
+## Nuxt
+
+Load the SDK in `onMounted`, which never runs on the server:
+
+```vue app/components/ChatPane.vue
+<script setup lang="ts">
+import { onMounted, ref } from "vue";
+
+const props = defineProps<{ uid: string }>();
+const config = useRuntimeConfig();
+const userName = ref<string | null>(null);
+const failed = ref(false);
+
+async function start() {
+  const { startChat } = await import("~/lib/chat");
+  const { getAuthToken } = await import("~/lib/token");
+  const user = await startChat({
+    appId: config.public.cometchatAppId,
+    region: config.public.cometchatRegion,
+    uid: props.uid,
+    getAuthToken,
+  });
+  userName.value = user.getName();
+}
+
+onMounted(() => {
+  start().catch((error) => {
+    console.error(error);
+    failed.value = true;
+  });
+});
+</script>
+
+<template>
+  <p v-if="userName">Chat ready for {{ userName }}</p>
+  <p v-else-if="failed">Chat isn't available right now.</p>
+  <p v-else>Loading chat...</p>
+</template>
+```
+
+Pass the `uid` from your app's own session, and use it as the `key` too. Vue then replaces the component when the account changes, and `onMounted` runs for the new user:
+
+```vue
+<ChatPane :key="session.uid" :uid="session.uid" />
+```
+
+In Nuxt 4 the source folder is `app/`, so `~/lib/chat` is `app/lib/chat.ts`; in Nuxt 3, `~` is the project root. Declare the two public values in `nuxt.config.ts` and set them with `NUXT_PUBLIC_COMETCHAT_APP_ID` and `NUXT_PUBLIC_COMETCHAT_REGION`:
+
+```typescript nuxt.config.ts
+export default defineNuxtConfig({
+  runtimeConfig: {
+    public: { cometchatAppId: "", cometchatRegion: "" },
+  },
+});
+```
+
+Other ways to keep the SDK out of the server:
+
+- Name the component `ChatPane.client.vue`, or wrap it in `<ClientOnly>`. Nuxt then renders it only in the browser.
+- Put app-wide setup in a plugin named `cometchat.client.ts` (`app/plugins/` in Nuxt 4). The `.client` suffix keeps it out of the server build.
+
+## SvelteKit
+
+Load the SDK in `onMount`, which runs only in the browser. SvelteKit 3 reads public environment variables from `$app/env/public`, and only the ones you declare in `src/env.ts`:
+
+<Tabs>
+<Tab title="SvelteKit 3">
+```svelte src/lib/ChatPane.svelte
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { PUBLIC_COMETCHAT_APP_ID, PUBLIC_COMETCHAT_REGION } from "$app/env/public";
+
+  let { uid }: { uid: string } = $props();
+  let userName = $state<string | null>(null);
+  let failed = $state(false);
+
+  async function start() {
+    const { startChat } = await import("./chat");
+    const { getAuthToken } = await import("./token");
+    const user = await startChat({
+      appId: PUBLIC_COMETCHAT_APP_ID,
+      region: PUBLIC_COMETCHAT_REGION,
+      uid,
+      getAuthToken,
+    });
+    userName = user.getName();
+  }
+
+  onMount(() => {
+    start().catch((error) => {
+      console.error(error);
+      failed = true;
+    });
+  });
+</script>
+
+{#if userName}<p>Chat ready for {userName}</p>
+{:else if failed}<p>Chat isn't available right now.</p>
+{:else}<p>Loading chat...</p>{/if}
+```
+
+```typescript src/env.ts
+import { defineEnvVars } from "@sveltejs/kit/env";
+
+export const variables = defineEnvVars({
+  PUBLIC_COMETCHAT_APP_ID: { public: true, static: true },
+  PUBLIC_COMETCHAT_REGION: { public: true, static: true },
+});
+```
+</Tab>
+<Tab title="SvelteKit 2">
+The same component, with the environment variables from `$env/static/public` (no `src/env.ts` needed):
+
+```svelte src/lib/ChatPane.svelte
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { PUBLIC_COMETCHAT_APP_ID, PUBLIC_COMETCHAT_REGION } from "$env/static/public";
+
+  let { uid }: { uid: string } = $props();
+  let userName = $state<string | null>(null);
+  let failed = $state(false);
+
+  async function start() {
+    const { startChat } = await import("./chat");
+    const { getAuthToken } = await import("./token");
+    const user = await startChat({
+      appId: PUBLIC_COMETCHAT_APP_ID,
+      region: PUBLIC_COMETCHAT_REGION,
+      uid,
+      getAuthToken,
+    });
+    userName = user.getName();
+  }
+
+  onMount(() => {
+    start().catch((error) => {
+      console.error(error);
+      failed = true;
+    });
+  });
+</script>
+
+{#if userName}<p>Chat ready for {userName}</p>
+{:else if failed}<p>Chat isn't available right now.</p>
+{:else}<p>Loading chat...</p>{/if}
+```
+</Tab>
+</Tabs>
+
+Return the `uid` of your app's own session from the server, and key the component by it, so that `onMount` runs again when the account changes:
+
+```typescript src/routes/chat/+page.server.ts
+import { redirect } from "@sveltejs/kit";
+import type { PageServerLoad } from "./$types";
+
+export const load: PageServerLoad = ({ locals }) => {
+  if (!locals.user) redirect(303, "/login"); // locals.user: set by your own hooks.server.ts
+  return { uid: locals.user.id };
+};
+```
+
+```svelte src/routes/chat/+page.svelte
+<script lang="ts">
+  import ChatPane from "../../lib/ChatPane.svelte";
+
+  let { data }: { data: { uid: string } } = $props();
+</script>
+
+{#key data.uid}<ChatPane uid={data.uid} />{/key}
+```
+
+Put `chat.ts` and `token.ts` in `src/lib/`. The relative imports work in both versions (SvelteKit 3 removed the `$lib` alias).
+
+Or render the chat route only in the browser:
+
+```typescript src/routes/chat/+page.ts
+export const ssr = false;
+```
+
+## Angular SSR
+
+With `@angular/ssr`, load the SDK in `afterNextRender`, which runs only in the browser, after the first render:
+
+```typescript src/app/chat/chat.component.ts
+import { Component, afterNextRender, input, signal } from "@angular/core";
+import { environment } from "../../environments/environment";
+
+@Component({
+  selector: "app-chat",
+  template: `
+    @if (userName()) {
+      <p>Chat ready for {{ userName() }}</p>
+    } @else if (failed()) {
+      <p>Chat isn't available right now.</p>
+    } @else {
+      <p>Loading chat...</p>
+    }
+  `,
+})
+export class ChatComponent {
+  readonly uid = input.required<string>();
+  readonly userName = signal<string | null>(null);
+
+  readonly failed = signal(false);
+
+  constructor() {
+    afterNextRender(() => {
+      this.start().catch((error) => {
+        console.error(error);
+        this.failed.set(true);
+      });
+    });
+  }
+
+  private async start() {
+    const { startChat } = await import("../lib/chat");
+    const { getAuthToken } = await import("../lib/token");
+    const user = await startChat({
+      appId: environment.cometchatAppId,
+      region: environment.cometchatRegion,
+      uid: this.uid(),
+      getAuthToken,
+    });
+    this.userName.set(user.getName());
+  }
+}
+```
+
+Pass the `uid` from your app's own session. `afterNextRender` runs once for each component, so create a new one when the account changes. In the parent's template, `@for` with `track` does that:
+
+```html
+@for (uid of [session.uid()]; track uid) {
+  <app-chat [uid]="uid" />
+}
+```
+
+In a service, check `isPlatformBrowser(inject(PLATFORM_ID))` before the dynamic import. If your app has no `src/environments/` folder, create it with `ng generate environments`.
+
+## Astro
+
+An island with `client:only` is never rendered on the server, so its component can import the SDK at the top of the file:
+
+```astro src/pages/chat.astro
+---
+import Chat from "../components/Chat";
+
+export const prerender = false; // the page contains the signed-in user's uid
+---
+
+<Chat client:only="react" uid={Astro.locals.user.id} />
+```
+
+`Astro.locals.user` is what your own middleware sets for the signed-in user. Use the value for your component's framework: `"react"`, `"vue"`, `"svelte"`, `"solid-js"` or `"preact"`. `client:load` and `client:visible` still render the component on the server first, so with those, load the SDK in the component's mount hook as in the recipes above.
+
+## React Router (framework mode) and Remix
+
+Load the SDK in `useEffect`, as in the [Next.js](#app-router) example, and pass the `uid` from a `loader` that reads your own session. Make two changes: read the values from `import.meta.env.VITE_COMETCHAT_APP_ID` and `import.meta.env.VITE_COMETCHAT_REGION` (Vite doesn't provide `process.env` in the browser), and import `lib/chat` through your own path, since `@/` isn't defined by default. Two more options:
+
+- A module named `*.client.ts` is left out of the server build. Its exports are `undefined` on the server, so still call it only from effects or a `clientLoader`.
+- In React Router, `ssr: false` in `react-router.config.ts` turns off server rendering at runtime. The root route is still rendered at build time into `index.html`, so keep SDK imports out of `root.tsx`.
+
+## Check it
+
+- `npm run build` succeeds, and prints no error from `CometChat.init()`. Prerendered and statically exported pages run your components at build time, so an `init()` outside a mount hook shows here first.
+- Request a chat page from the server (`curl` the route, or view the page source) and you get HTML, not an error page.
+- The browser console shows one `init` and one login, even with Strict Mode or after a hot reload.
+- Two test accounts never see each other's chat. Sign in as the first and open the chat, then try each of these and sign in as the second: sign out normally; sign out with the network off; and end only your app's session, then reload. Each time the chat must belong to the second account, before and after a reload.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Authentication" icon="lock" href="/sdk/javascript/v5/authentication-overview">
+    Create auth tokens on your server and log users in
+  </Card>
+  <Card title="Content Security Policy" icon="shield-halved" href="/sdk/javascript/v5/content-security-policy">
+    The CSP directives the SDK needs
+  </Card>
+</CardGroup>
