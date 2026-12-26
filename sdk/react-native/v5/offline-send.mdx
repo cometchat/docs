@@ -1,0 +1,361 @@
+---
+title: "Send while offline"
+sidebarTitle: "Send while offline"
+description: "Queue messages sent without a connection, track their status, and retry failed sends with the CometChat React Native SDK."
+---
+
+```javascript
+CometChat.sendMessage(textMessage, {
+  onMessagePending: (message) => {}, // on the device: show it, and unlock the composer
+  onMessageSent: (message) => {}, // the server has it
+  onError: (error, reason) => {}, // no reason: queued, not failed
+}).catch(() => {});
+```
+
+With offline support enabled, a message you send while the device has no connection is **durably queued on the device** instead of failing. It keeps its place across an app restart and is sent automatically once the connection is back and stable (with `autoSendPendingOnReconnect` on, the default). This page shows the offline-aware send listener, how to read a message's status, how to inspect and recover the send queue, and the queue limits.
+
+<Note>
+Queuing needs two things: offline support [turned on](/sdk/react-native/v5/offline-enable), and a `MessageSentListener` on the send. A bare `await CometChat.sendMessage(message)` is never queued: offline, it rejects at once.
+</Note>
+
+## Send a message
+
+Pass a `MessageSentListener` as the second argument to `sendMessage`. Its lifecycle is normally `onMessagePending` first (the message is durably queued), then its outcome: `onMessageSent` (the server accepted it) or `onError`. Offline, `onError` is a queued-not-failed notice and `onMessageSent` still fires later on reconnect, so both can fire for one send (see below). If the message cannot be queued at all, for example because its media could not be copied (reason `PERMANENT`), only `onError` fires.
+
+<Tabs>
+<Tab title="TypeScript">
+```typescript
+const textMessage: CometChat.TextMessage = new CometChat.TextMessage(
+  "UID",
+  "Hello!",
+  CometChat.RECEIVER_TYPE.USER
+);
+
+CometChat.sendMessage(textMessage, {
+  onMessagePending: (message: CometChat.BaseMessage) => {
+    // Queued and persisted; message.getMessageStatus() === CometChat.MessageStatus.PENDING
+    console.log("Pending, local id:", message.getLocalMessageId());
+  },
+  onMessageSent: (message: CometChat.BaseMessage) => {
+    // Server ack: message now carries its real id and sentAt
+    console.log("Sent:", message.getId());
+  },
+  onError: (error: CometChat.CometChatException, reason?: CometChat.MessageFailureReason | null) => {
+    // reason == null: queued, not failed. Otherwise a real failure.
+    console.log("Send error:", error.code, reason);
+  },
+}).catch(() => {}); // onError has already reported it
+```
+</Tab>
+<Tab title="JavaScript">
+```javascript
+const textMessage = new CometChat.TextMessage(
+  "UID",
+  "Hello!",
+  CometChat.RECEIVER_TYPE.USER
+);
+
+CometChat.sendMessage(textMessage, {
+  onMessagePending: (message) => {
+    // Queued and persisted; message.getMessageStatus() === CometChat.MessageStatus.PENDING
+    console.log("Pending, local id:", message.getLocalMessageId());
+  },
+  onMessageSent: (message) => {
+    // Server ack: message now carries its real id and sentAt
+    console.log("Sent:", message.getId());
+  },
+  onError: (error, reason) => {
+    // reason == null: queued, not failed. Otherwise a real failure.
+    console.log("Send error:", error.code, reason);
+  },
+}).catch(() => {}); // onError has already reported it
+```
+</Tab>
+</Tabs>
+
+The same `MessageSentListener` is accepted by all four send methods:
+
+```typescript
+CometChat.sendMessage(textMessage, listener).catch(() => {});                   // TextMessage
+CometChat.sendMediaMessage(mediaMessage, listener).catch(() => {});             // MediaMessage
+CometChat.sendCustomMessage(customMessage, listener).catch(() => {});           // CustomMessage
+CometChat.sendInteractiveMessage(interactiveMessage, listener).catch(() => {}); // InteractiveMessage
+```
+
+<Note>
+Passing a listener does not change the return value — each method still returns its Promise, and the Promise settles on the server outcome. Consume the final result from **one** channel, the Promise or the listener, not both. `onMessagePending` fires only while offline support is active.
+
+Only a send **with a listener** is queued. A send with no listener goes straight to the server and is never queued, so while offline it rejects and is not sent later. If you pass a listener and do not use the Promise, add a `.catch(() => {})` to it so a rejection is not reported as unhandled.
+</Note>
+
+## Queued, not failed
+
+When the device is offline, the send still fires `onMessagePending`, then fires `onError` **once** with the not-connected error: code `FAILED_TO_FETCH`, `errorParams.queued === true`, and `reason` equal to `null`. The Promise rejects with the same error. This is a **notification, not a failure**: the message stays durably `PENDING`, and `onMessageSent` fires **later**, on reconnect, when it actually goes. Do not send it again. This is the default behaviour, with `autoSendPendingOnReconnect` on. With it off, an offline send becomes `FAILED` (`TRANSIENT`) right away: `onError` fires with a reason, and you recover the message with `retryMessage`.
+
+So for a single send, `onError` and `onMessageSent` can **both** fire (offline, then reconnect), and `onError` does not always mean the message failed. Use `reason` (or `error.errorParams.queued`) to tell the two apart:
+
+| `onError` arguments | Meaning | What to do |
+|---|---|---|
+| `reason == null`, `error.errorParams.queued === true` | Queued; not sent yet. Auto-sends on reconnect (with `autoSendPendingOnReconnect` on, the default). | Show as sending/queued; nothing to do. |
+| `reason` is a `MessageFailureReason` | A real failure; will not retry on its own. | Offer the user a manual retry (see below). |
+
+<Tabs>
+<Tab title="TypeScript">
+```typescript
+const onError = (error: CometChat.CometChatException, reason?: CometChat.MessageFailureReason | null) => {
+  if (reason == null) {
+    // Queued offline: it sends itself on reconnect
+  } else {
+    // Real failure: offer a retry
+  }
+};
+```
+</Tab>
+<Tab title="JavaScript">
+```javascript
+const onError = (error, reason) => {
+  if (reason == null) {
+    // Queued offline: it sends itself on reconnect
+  } else {
+    // Real failure: offer a retry
+  }
+};
+```
+</Tab>
+</Tabs>
+
+### Message status and failure reason
+
+Every message exposes its offline state. `getLocalMessageId()` returns the SDK-generated handle that is stamped at compose (while offline is running) and stays stable across the whole lifecycle — use it to retry or discard the message.
+
+| Accessor | Type | Notes |
+|---|---|---|
+| `getLocalMessageId()` | `string \| undefined` | Client handle; present while offline is running. |
+| `getMessageStatus()` | `MessageStatus` | `PENDING`, `SENDING`, `SENT`, `DELIVERED`, `READ`, `FAILED`. |
+| `getFailureReason()` | `MessageFailureReason \| undefined` | Set only while `FAILED`; otherwise `undefined`. |
+
+<Warning>
+Read the offline status with `getMessageStatus()`. `BaseMessage.getStatus()` is the existing call/message status field and is **not** the offline status.
+</Warning>
+
+`MessageFailureReason` values:
+
+| Reason | When |
+|---|---|
+| `TRANSIENT` | A temporary server error (5xx, or 429 rate-limited), no answer after 5 automatic reconnect attempts in a row, or, with `autoSendPendingOnReconnect` off, no answer at all. Retryable. |
+| `PERMANENT` | The server rejected the message, the error was not recognized, or the saved file of a queued media message is gone (`ERROR_OFFLINE_MESSAGE_UNSENDABLE`). A manual retry will not help: the message stays in the queue until you discard it. |
+| `QUEUE_FULL` | A new send was refused because the queue is full (count cap). |
+| `QUEUE_OVERFLOW` | An older queued message was evicted to admit a newer one (`DROP_OLDEST` only). |
+| `BYTE_OVERFLOW` | A media send was refused because its bytes do not fit in `maxMediaCacheSize`, the budget for the whole media cache, even after cached received media is evicted to make room. |
+| `DISCARDED` | A queued message was removed before it could send: by `clearOfflineCache()`, by a cache rebuild, or by leaving or deleting its conversation. Reported with code `ERROR_OFFLINE_MESSAGE_DISCARDED`. (`discardLocalMessage` reports `onSuccess` instead. A logout ends unsent sends without calling any listener.) |
+
+## Inspect the queue
+
+`getPendingMessages` returns the **entire un-acked outbox** — every `PENDING`, `SENDING`, and `FAILED` message, ordered by local compose time. Sent messages are not included. Read each message's status to group them. It returns an empty list when offline support is off.
+
+<Tabs>
+<Tab title="TypeScript">
+```typescript
+CometChat.getPendingMessages().then(
+  (messages: CometChat.BaseMessage[]) => {
+    messages.forEach((m) => console.log(m.getLocalMessageId(), "->", m.getMessageStatus()));
+  },
+  (error: CometChat.CometChatException) => {
+    console.log("Could not read the outbox:", error.code);
+  }
+);
+```
+</Tab>
+<Tab title="JavaScript">
+```javascript
+CometChat.getPendingMessages().then(
+  (messages) => {
+    messages.forEach((m) => console.log(m.getLocalMessageId(), "->", m.getMessageStatus()));
+  },
+  (error) => {
+    console.log("Could not read the outbox:", error.code);
+  }
+);
+```
+</Tab>
+</Tabs>
+
+If the local store is briefly unavailable, the call rejects with `ERROR_OFFLINE_MESSAGE_PERSIST_FAILED` rather than returning an empty list — try again.
+
+### Observe the queue app-wide
+
+The per-call `MessageSentListener` lives only as long as the call. To watch every queue transition — a live send, a reconnect auto-flush, a manual retry, or a resumed send after an app restart — register a global `OfflineMessageListener`. Its failed callback carries the `MessageFailureReason`.
+
+After an app relaunch with a saved login, add this listener straight after `await CometChat.init(...)` resolves, before you await anything else. Messages that fail during startup, for example when the SDK has to rebuild the cache, are delivered just after `init` resolves. A listener added later does not receive them.
+
+<Tabs>
+<Tab title="TypeScript">
+```typescript
+const unsubscribe = CometChat.subscribeOfflineMessageListener("LISTENER_ID", {
+  onOutboxMessagePending: (message: CometChat.BaseMessage) => {},
+  onOutboxMessageSent: (message: CometChat.BaseMessage) => {},
+  onOutboxMessageFailed: (message: CometChat.BaseMessage, reason: CometChat.MessageFailureReason) => {
+    console.log("Failed:", message.getLocalMessageId(), reason);
+  },
+});
+
+// Remove it when no longer needed
+unsubscribe();
+```
+</Tab>
+<Tab title="JavaScript">
+```javascript
+const unsubscribe = CometChat.subscribeOfflineMessageListener("LISTENER_ID", {
+  onOutboxMessagePending: (message) => {},
+  onOutboxMessageSent: (message) => {},
+  onOutboxMessageFailed: (message, reason) => {
+    console.log("Failed:", message.getLocalMessageId(), reason);
+  },
+});
+
+// Remove it when no longer needed
+unsubscribe();
+```
+</Tab>
+</Tabs>
+
+## Retry and discard
+
+There is no automatic retry of a `FAILED` message — recovery is explicit and user-invoked. A `FAILED` message stays in the outbox until you retry or discard it. Use the message's local id. Each method takes an optional listener as a second argument; omit it and you get a Promise instead (never both).
+
+- **`retryMessage(localMessageId)`** re-attempts one message. A `FAILED` message is reset to `PENDING` and sent; a `PENDING` message is attempted now rather than waiting for a reconnect. The result is that attempt's outcome.
+- **`retryAllFailedMessages()`** retries **transient** failures only; permanent ones are skipped. The Promise form resolves once the retries are issued; pass a `MessageSentListener` to see each outcome.
+- **`discardLocalMessage(localMessageId)`** deletes an unsent (`PENDING` or `FAILED`) message from the device, including its copied media. The discard's own listener (`DiscardMessageListener`) gets `onSuccess(localMessageId)`; the original send's listener is released with no final outcome.
+
+<Tabs>
+<Tab title="TypeScript">
+```typescript
+await CometChat.retryMessage(localMessageId);
+
+await CometChat.retryAllFailedMessages();
+
+CometChat.discardLocalMessage(localMessageId).then(
+  () => console.log("Discarded"),
+  (error: CometChat.CometChatException) => console.log("Discard rejected:", error.code)
+);
+```
+</Tab>
+<Tab title="JavaScript">
+```javascript
+await CometChat.retryMessage(localMessageId);
+
+await CometChat.retryAllFailedMessages();
+
+CometChat.discardLocalMessage(localMessageId).then(
+  () => console.log("Discarded"),
+  (error) => console.log("Discard rejected:", error.code)
+);
+```
+</Tab>
+</Tabs>
+
+`retryMessage` and `discardLocalMessage` reject, changing nothing, when:
+
+| Error code | Reason |
+|---|---|
+| `ERROR_OFFLINE_MESSAGE_IN_FLIGHT` | The message is already sending (`SENDING`). |
+| `ERROR_OFFLINE_MESSAGE_NOT_FOUND` | No unsent message has that id (unknown, or already sent). |
+| `ERROR_OFFLINE_DISABLED` | Offline support is not running. |
+| `ERROR_OFFLINE_MESSAGE_PERSIST_FAILED` | The local cache was briefly unavailable. Try again. |
+
+These codes are available as `CometChat.OfflineErrorCode.MESSAGE_IN_FLIGHT`, `MESSAGE_NOT_FOUND`, `DISABLED` and `MESSAGE_PERSIST_FAILED`.
+
+## Auto-send on reconnect
+
+By default, queued `PENDING` messages are sent automatically when the realtime connection is re-established. This is controlled by `OfflineConfig.autoSendPendingOnReconnect` (default `true`); see [Enable offline support](/sdk/react-native/v5/offline-enable) and the [reference](/sdk/react-native/v5/offline-reference). A queued message that keeps getting no answer is retried on each reconnect, up to 5 times, then becomes `FAILED` (`TRANSIENT`). With it off, nothing retries a queued message on reconnect — a send that gets no answer becomes `FAILED` (`TRANSIENT`), which you recover with `retryMessage`.
+
+Reconnect also runs a catch-up sync for received messages — see [Stay in sync](/sdk/react-native/v5/offline-sync).
+
+## Queue limits
+
+The outbox holds at most `maxPendingMessages` messages still trying to send (`PENDING` + `SENDING`); `FAILED` messages do not count. When the queue is full, `OfflineConfig.pendingQueueOverflowPolicy` decides what happens:
+
+| `PendingMessageOverflowPolicy` | Behaviour on overflow |
+|---|---|
+| `REJECT_NEWEST` (**default**) | The new send is refused and reported with reason `QUEUE_FULL`. Nothing already queued is lost. |
+| `DROP_OLDEST` | The oldest `PENDING` message is evicted to admit the new one, and reported with `onError` (code `ERROR_PENDING_QUEUE_LIMIT`, reason `QUEUE_OVERFLOW`). If there is no `PENDING` message to evict, the new send is refused with `QUEUE_FULL`. |
+
+A media send whose bytes do not fit in `maxMediaCacheSize`, even after cached received media is evicted, is refused with reason `BYTE_OVERFLOW`. Queued media is never evicted to make room.
+
+A **refused** send (`QUEUE_FULL` / `BYTE_OVERFLOW`) is never queued, so it fires **no** `onMessagePending`; it reports `onError` with the code `ERROR_PENDING_QUEUE_LIMIT`, and the global `OfflineMessageListener` receives `onOutboxMessageFailed(message, reason)` carrying the exact reason.
+
+<Warning>
+A refused or evicted message (`QUEUE_FULL`, `QUEUE_OVERFLOW`, `BYTE_OVERFLOW`) has **no durable row** — it does not appear in `getPendingMessages`, and calling `retryMessage` on its id rejects with `ERROR_OFFLINE_MESSAGE_NOT_FOUND`. Capture these from the failure callback and handle them at that moment. Prefer the default `REJECT_NEWEST`, which never silently drops an already-queued message from another conversation.
+</Warning>
+
+## Edits, deletes and reactions need a connection
+
+Offline queuing applies to **sending new messages** only. Changes to existing messages (edit, delete, add or remove a reaction) and other own actions are **not queued offline**. They are sent to the server whenever you trigger them, and they reject with the not-connected error if the request gets no answer. Their effect reaches the cache only once the server accepts them.
+
+## Durable media uploads
+
+A multi-attachment upload survives an app restart, but it never resumes on its own. Fetch the existing request for a conversation with `getExistingUploadFileRequest` (a Promise that resolves `null` when there is none), and read each file's progress through `getItems()`, which returns a list of items, each with a `state` of `QUEUED`, `UPLOADING`, `UPLOADED`, `FAILED`, or `REJECTED` (which cannot be retried). Retry an individual file with `retryAttachment(fileId)`. With offline on, each item also carries `localCopyPath`, the SDK's copy of the bytes, for previews of a restored tray.
+
+<Tabs>
+<Tab title="TypeScript">
+```typescript
+const request = await CometChat.getExistingUploadFileRequest("UID", CometChat.RECEIVER_TYPE.USER);
+
+request?.getItems().forEach((item) => {
+  console.log(item.fileId, "->", item.state);
+  if (item.state === "FAILED") {
+    request.retryAttachment(item.fileId);
+  }
+});
+```
+</Tab>
+<Tab title="JavaScript">
+```javascript
+const request = await CometChat.getExistingUploadFileRequest("UID", CometChat.RECEIVER_TYPE.USER);
+
+request?.getItems().forEach((item) => {
+  console.log(item.fileId, "->", item.state);
+  if (item.state === "FAILED") {
+    request.retryAttachment(item.fileId);
+  }
+});
+```
+</Tab>
+</Tabs>
+
+See [Media caching](/sdk/react-native/v5/offline-media-caching) for downloading and caching received attachments.
+
+<Tip>
+For the full list of offline methods, listeners, enums, model fields, and error codes, see the [Offline Configuration & API reference](/sdk/react-native/v5/offline-reference).
+</Tip>
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | `@cometchat/chat-sdk-react-native` · `import { CometChat } from "@cometchat/chat-sdk-react-native";` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/react-native-v5.json) |
+| Methods | `BaseMessage.getFailureReason` — `getFailureReason(): MessageFailureReason \| undefined` |
+|  | `BaseMessage.getMessageStatus` — `getMessageStatus(): MessageStatus` |
+|  | `CometChat.subscribeOfflineMessageListener` — `static subscribeOfflineMessageListener(id: string, listener: OfflineMessageListener): () => void` |
+|  | `CometChat.discardLocalMessage` — `static discardLocalMessage(localMessageId: string): Promise<void>` |
+|  | `CometChat.discardLocalMessage` — `static discardLocalMessage(localMessageId: string, listener: DiscardMessageListener): void` |
+|  | `CometChat.getExistingUploadFileRequest` — `static getExistingUploadFileRequest(receiverId: string, receiverType: string, parentMessageId?: string \| number): Promise<UploadFileRequest \| null>` |
+|  | `CometChat.getPendingMessages` — `static getPendingMessages(): Promise<BaseMessage[]>` |
+|  | `CometChat.retryAllFailedMessages` — `static retryAllFailedMessages(): Promise<void>` |
+|  | `CometChat.retryAllFailedMessages` — `static retryAllFailedMessages(listener: MessageSentListener): void` |
+|  | `CometChat.retryMessage` — `static retryMessage(localMessageId: string): Promise<BaseMessage>` |
+|  | `CometChat.retryMessage` — `static retryMessage(localMessageId: string, listener: MessageSentListener): void` |
+|  | `CometChat.sendCustomMessage` — `static sendCustomMessage(message: CustomMessage, listener?: MessageSentListener): Promise<TextMessage \| BaseMessage \| MediaMessage \| CustomMessage>` |
+|  | `CometChat.sendInteractiveMessage` — `static sendInteractiveMessage(message: InteractiveMessage, listener?: MessageSentListener): Promise<TextMessage \| BaseMessage \| MediaMessage \| CustomMessage>` |
+|  | `CometChat.sendMediaMessage` — `static sendMediaMessage(message: Object, listener?: MessageSentListener): Promise<TextMessage \| BaseMessage \| MediaMessage \| CustomMessage>` |
+|  | `CometChat.sendMessage` — `static sendMessage(message: TextMessage \| MediaMessage \| CustomMessage \| InteractiveMessage \| any, listener?: MessageSentListener): Promise<TextMessage \| MediaMessage \| CustomMessage \| InteractiveMessage \| BaseMessage>` |
+|  | `UploadFileRequest.getItems` — `getItems(): UploadFileInfo[]` |
+|  | `UploadFileRequest.retryAttachment` — `retryAttachment(fileId: string, listener?: UploadFileListener): void` |
+| Returns | `BaseMessage.getFailureReason()` · `BaseMessage.getMessageStatus()`: `getFailureReason()` is `undefined` unless the message failed.<br/><br/>`CometChat.subscribeOfflineMessageListener()`: The function that removes this listener. Registration is local.<br/><br/>`CometChat.discardLocalMessage()`: Promise of void. With a listener it returns nothing, and `onSuccess` receives the local ID.<br/><br/>`CometChat.getExistingUploadFileRequest()`: Promise of UploadFileRequest or null; null when no stored batch matches and whenever offline support is off.<br/><br/>`CometChat.getPendingMessages()`: Promise of an array of pending, sending and failed messages; empty with no outbox.<br/><br/>`CometChat.retryAllFailedMessages()`: Promise that resolves once the retries are issued. With a listener it returns nothing.<br/><br/>`CometChat.retryMessage()`: Promise of the sent message. With a listener it returns nothing, and the outcome reaches the listener.<br/><br/>`CometChat.sendCustomMessage()` · `CometChat.sendInteractiveMessage()`: Declared as a Promise of the message union; at runtime delegates to `CometChat.sendMessage()`.<br/><br/>`CometChat.sendMediaMessage()` · `CometChat.sendMessage()`: Promise resolving the declared message union, also from the listener overload; success resolves the accepted message.<br/><br/>`UploadFileRequest.getItems()`: Sync UploadFileInfo[]: one entry per file of this request's batch.<br/><br/>`UploadFileRequest.retryAttachment()`: Void; a batch action, not a send acknowledgement. |
+| Prerequisites | `BaseMessage.getFailureReason()` · `BaseMessage.getMessageStatus()`: Call it on an instance of its class.<br/><br/>`CometChat.subscribeOfflineMessageListener()`: A listener object and a registration ID. Listeners can register before `CometChat.init()` and login; events need a live session.<br/><br/>`CometChat.discardLocalMessage()` · `CometChat.getPendingMessages()` · `CometChat.retryAllFailedMessages()` · `CometChat.retryMessage()`: Active offline support (an outbox). The retry and discard calls take the local ID.<br/><br/>`CometChat.getExistingUploadFileRequest()`: The earlier batch's receiver ID and type (and parent message ID, when used); active offline support for a non-null result.<br/><br/>`CometChat.sendCustomMessage()` · `CometChat.sendInteractiveMessage()` · `CometChat.sendMediaMessage()` · `CometChat.sendMessage()`: Signed-in user; a valid message of the declared class. Offline queuing also needs active offline support and a MessageSentListener.<br/><br/>`UploadFileRequest.getItems()`: A request with a batch; pending and failed files are not attachments yet.<br/><br/>`UploadFileRequest.retryAttachment()`: A request, and the files or file IDs the call names. |
+| Errors | `BaseMessage.getFailureReason()` · `BaseMessage.getMessageStatus()` · `UploadFileRequest.getItems()`: Synchronous; no rejection.<br/><br/>`CometChat.subscribeOfflineMessageListener()`: Synchronous; a registration error is caught and logged.<br/><br/>`CometChat.discardLocalMessage()` · `CometChat.retryMessage()`: Disabled, in-flight, not-found and store refusals reject, or reach the listener's `onError` when you pass one.<br/><br/>`CometChat.getExistingUploadFileRequest()`: A missing batch is not an error (it resolves null); a failed store read can reject.<br/><br/>`CometChat.getPendingMessages()`: A store that is opening, unavailable or unreadable rejects.<br/><br/>`CometChat.retryAllFailedMessages()`: Store failures reject; an empty or inactive outbox is not an error.<br/><br/>`CometChat.sendCustomMessage()` · `CometChat.sendInteractiveMessage()`: Send errors reject.<br/><br/>`CometChat.sendMediaMessage()`: The number of attachments isn't checked before sending; send and API failures reject.<br/><br/>`CometChat.sendMessage()`: Validation, API and send failures reject. For a message queued offline this Promise can reject while the queue still sends it later.<br/><br/>`UploadFileRequest.retryAttachment()`: Synchronous; outcomes arrive on the UploadFileListener. |
+| Related | [enable it](/sdk/react-native/v5/offline-enable) · [Enable offline support](/sdk/react-native/v5/offline-enable) · [reference](/sdk/react-native/v5/offline-reference) · [Stay in sync](/sdk/react-native/v5/offline-sync) |
+
+</Accordion>
