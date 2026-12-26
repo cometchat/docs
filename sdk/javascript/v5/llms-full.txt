@@ -2178,9 +2178,7 @@ CometChat.getUser(uid).catch((error) => {
 });
 ```
 
-v5 never returns the old spelling. Compare with both only in code that also runs with SDK 4.x, for example while you release v5 in steps, and drop the old one when no 4.x is left.
-
-Code that has to work with both versions, such as a library, checks for both.
+v5 never returns the old spelling. Compare with both only in code that also runs with SDK 4.x, such as a library, or while you release v5 in steps, and drop the old one when no 4.x is left.
 
 ### The attachment key
 
@@ -2618,7 +2616,8 @@ Compiling changes the syntax only. The SDK also calls these built-ins, without a
 | Built-in | Standard |
 | --- | --- |
 | `Promise`, `Map`, `Set`, `WeakMap` | ES2015 |
-| `Object.assign`, `Array.from`, `String.prototype.startsWith` | ES2015 |
+| `Object.assign`, `Array.from`, `Array.prototype.find`, `Array.prototype.findIndex` | ES2015 |
+| `String.prototype.startsWith`, `String.prototype.endsWith`, `Math.trunc` | ES2015 |
 | `Array.prototype.includes` | ES2016 |
 | `Object.values`, `String.prototype.padStart` | ES2017 |
 
@@ -2665,7 +2664,8 @@ To check a browser or web view your app supports, run this in its console. It te
 ```javascript
 [
   typeof Promise, typeof Map, typeof Set, typeof WeakMap,
-  typeof Object.assign, typeof Array.from, typeof [].includes,
+  typeof Object.assign, typeof Array.from, typeof [].find, typeof [].findIndex,
+  typeof "".startsWith, typeof "".endsWith, typeof Math.trunc, typeof [].includes,
   typeof Object.values, typeof "".padStart,
   typeof WebSocket, typeof fetch, typeof FormData, typeof XMLHttpRequest,
 ].every((t) => t === "function") && !!window.localStorage && !!window.sessionStorage;
@@ -5692,7 +5692,7 @@ With offline support enabled, `fetchPrevious()` / `fetchNext()` accept a `Messag
 
 `setPinned` and `setSaved` are served from separate pinned and saved lists, not the message cache, so the other filters in this table do not apply to a pinned or saved read.
 
-`setMessageId`, `setUpdatedAfter`, `setLimit`, `setUID` and `setGUID` are scope and paging inputs, not filters, and do not change what the cache can answer. Set one of `setUID` and `setGUID`, not both: with both, the request returns the group's messages from every sender, and the cached page is empty. A read with no UID, GUID or parent message id (a cross-conversation read) is answered from the cache only when it also uses `setUnread`, `hasAttachments`, `hasMentions`, `setAttachmentTypes`, mentions of only the logged-in user, or only the `call` and `custom` categories.
+`setMessageId`, `setUpdatedAfter`, `setLimit`, `setUID` and `setGUID` are scope and paging inputs, not filters, and do not change what the cache can answer. Set one of `setUID` and `setGUID`, not both: with both, the request returns the group's messages from every sender, and the cached page is empty. A read with no UID, GUID or parent message id (a cross-conversation read) is answered from the cache only when it also uses `setUnread`, `hasAttachments`, `hasMentions`, `setAttachmentTypes` or `setMentionedUIDs`, or when its category or list of categories includes `call` or `custom`.
 
 ## Cancel a fetch
 
@@ -7849,7 +7849,7 @@ CometChat.addMessageListener(
 );
 ```
 
-A custom message moves its thread up only if its metadata has `incrementUnreadCount`, so handle `onCustomMessageReceived` too if you send such replies.
+A custom message moves its thread up only if its metadata has `incrementUnreadCount` or you called `shouldUpdateConversation(true)` on it before sending, so handle `onCustomMessageReceived` too if you send such replies.
 
 Using `MessageListener` also gets you `onMessageEdited` and `onMessageDeleted` for replies, which a thread-only channel would not.
 
@@ -18258,6 +18258,8 @@ CometChat.getConversation(
   })
 ).catch(() => {});
 
+const messageId: string = "MESSAGE_ID";
+
 CometChat.getMessageDetails(
   messageId,
   new CometChat.MessageDetailsListener({
@@ -18284,6 +18286,8 @@ CometChat.getConversation(
     onError: (error) => console.log("Lookup failed:", error.code),
   })
 ).catch(() => {});
+
+const messageId = "MESSAGE_ID";
 
 CometChat.getMessageDetails(
   messageId,
@@ -18526,7 +18530,7 @@ Messages tracked by the offline layer expose their offline state. `getLocalMessa
 | Reason | When |
 |---|---|
 | `TRANSIENT` | A temporary server error (5xx, or 429 rate-limited), no answer after five automatic reconnect attempts, or, with `autoSendPendingOnReconnect` off, no answer at all. Retryable. |
-| `PERMANENT` | The server rejected the message, the error was not recognized, copying an attachment into the store timed out, or the saved file of a queued media message is gone (`ERROR_OFFLINE_MESSAGE_UNSENDABLE`). A manual retry will not help: the message stays in the queue until you discard it. |
+| `PERMANENT` | The server rejected the message, the error was not recognized, or the saved file of a queued media message is gone (`ERROR_OFFLINE_MESSAGE_UNSENDABLE`). A manual retry will not help: the message stays in the queue until you discard it. Also when an attachment could not be copied into the store. That message was never queued, so there is nothing to retry or discard: send it again. |
 | `QUEUE_FULL` | A new send was refused because the queue is full (count cap). |
 | `QUEUE_OVERFLOW` | An older queued message was evicted to admit a newer one (`DROP_OLDEST` only). |
 | `BYTE_OVERFLOW` | A media send was refused because one of its files is larger than `maxMediaCacheSize`, the budget for the media cache. |
@@ -18648,7 +18652,7 @@ A retry is never refused for the queue cap and never evicts other messages, so a
 
 | Error code | Reason |
 |---|---|
-| `ERROR_OFFLINE_MESSAGE_IN_FLIGHT` | The message is already sending (`SENDING`, or a timed-out request still awaiting its answer). |
+| `ERROR_OFFLINE_MESSAGE_IN_FLIGHT` | The message is `SENDING`. A message whose request timed out is `PENDING`, so it isn't refused: a retry sends it again, and it can arrive twice if the first request did reach the server. After a discard it can still be delivered for the same reason. |
 | `ERROR_OFFLINE_MESSAGE_NOT_FOUND` | No unsent message has that id (unknown, or already sent). |
 | `ERROR_OFFLINE_DISABLED` | Offline support is not running. |
 | `ERROR_OFFLINE_MESSAGE_PERSIST_FAILED` | The local cache was briefly unavailable. Try again. |
@@ -18842,7 +18846,7 @@ CometChat.addSyncListener(
 >
 > Do not wait on the `onMessageSync*` callbacks after first login, `clearOfflineCache()`, or a cache reset. A sync with no saved sync point runs only the conversation phase, so `onConversationSyncCompleted` or `onConversationSyncError` is its last callback.
 
-The two phases are independent — a conversation-phase error does not stop the message phase. A phase error is informational: the cache is never left in a wrong state and the sweep resumes automatically. The error always carries a `code`: `FAILED_TO_FETCH` when the request got no answer, `ERROR_JSON_EXCEPTION` when the server answered 2xx with an unreadable body (`details.httpStatus` holds the status), otherwise the server's own code.
+The two phases are independent — a conversation-phase error does not stop the message phase. A phase error is informational: the cache is never left in a wrong state and the sweep resumes automatically. The error always carries a `code`: `FAILED_TO_FETCH` when the request got no answer, `ERROR_JSON_EXCEPTION` when the server answered 2xx with an unreadable body (`details.httpStatus` holds the status), otherwise the server's own code. Two codes come from the SDK itself: `ERROR_OFFLINE_CONVERSATION_FETCH_DEGRADED` when only part of a conversation page could be read, and `ERROR_OFFLINE_CHANGELOG_CURSOR_MISSING` when a page of message changes came without a valid position to continue from.
 
 `onMessageSyncCompleted` reports the outcome:
 
@@ -23232,7 +23236,7 @@ It inherits all properties from `BaseMessage` and adds the following.
 
 `AIAssistantBaseEvent` is the base class for all real-time streaming events from an AI Agent run. It is received via the `onAIAssistantEventReceived` callback of the [AIAssistantListener](https://www.cometchat.com/docs/sdk/javascript/v5/ai-assistant-listeners#ai-assistant-listener).
 
-The `type` field identifies the specific event (e.g., `"run_started"`, `"tool_call_started"`, `"text_message_content"`, `"run_finished"`).
+The `type` field identifies the specific event (e.g., `"run_started"`, `"tool_call_start"`, `"text_message_content"`, `"run_finished"`).
 
 ### Properties
 
