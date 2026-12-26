@@ -1,0 +1,229 @@
+---
+title: "Upload files"
+description: "Upload several files with progress, retry and removal for each one, then send them as one media message."
+---
+
+`send(_:)` uploads files for you. Use an **`UploadFileRequest`** instead when your composer shows a tray of files: each file gets its own progress, and the user can remove or retry one before sending.
+
+```swift
+let request = CometChat.createUploadFileRequest(receiverId: "cometchat-uid-2", receiverType: .user)
+
+let items = [
+    UploadFileItem(fileId: "photo-1", file: File(name: "one.jpg", data: photoData)),
+    UploadFileItem(fileId: "photo-2", file: File(name: "two.jpg", data: photoData))
+]
+
+// 1. Upload
+for await event in await request.uploadAttachments(items) {
+    switch event {
+    case .progress(let fileId, _, _, let percent):
+        print("\(fileId): \(percent)%")
+    case .uploaded(let fileId, let attachment):
+        print("\(fileId) is at \(attachment.fileUrl)")
+    case .rejected(let fileId, let error):
+        print("\(fileId) can't be sent: \(error)")
+    case .failed(let fileId, let error):
+        print("\(fileId) failed, offer a retry: \(error)")
+    case .complete:
+        print("Nothing is uploading any more")
+    @unknown default:
+        break
+    }
+}
+
+// 2. Send, when the user taps Send
+var message = MediaMessage(receiverUid: "cometchat-uid-2", fileurl: nil, messageType: .image, receiverType: .user)
+message.attachments = await request.getAttachments()
+let sent = try await CometChat.send(message)
+
+// 3. Clean up
+await request.clearAll()
+```
+
+The upload is separate from the send. The files are already on the server when the user taps Send, so the message leaves at once.
+
+## Create the request
+
+Create one request for each composer: one receiver, one batch of files. The receiver must be the one you send to, because the server checks whether the user may send files there before it accepts an upload.
+
+`UploadFileRequest` is an actor, so its methods need `await`. Configure it before the first upload:
+
+```swift
+let request = CometChat.createUploadFileRequest(receiverId: "cometchat-guid-1", receiverType: .group)
+await request.setConcurrency(3)                 // files at the same time, 1 by default
+await request.setParentMessageId(message.id)    // only for a thread
+```
+
+## The file ID
+
+You choose each `fileId`. It comes back with every event, so use the ID of the row in your tray. An ID that is already uploading or uploaded in this batch is rejected.
+
+To add files later, call `uploadAttachments(_:)` or `uploadAttachment(fileId:file:)` again on the same request.
+
+## Upload events
+
+| Case | Description |
+| --- | --- |
+| `.progress(fileId: String, loaded: Int64, total: Int64, percent: Int)` | Sent when the whole percent changes. |
+| `.uploaded(fileId: String, attachment: Attachment)` | The file is on the server. The attachment is ready to send. |
+| `.rejected(fileId: String, error: CometChatError)` | The file was refused (empty, too large, over the count, already in the batch, not logged in, or refused by the server). Not retryable. |
+| `.failed(fileId: String, error: CometChatError)` | The transfer failed. `retryAttachment(fileId:)` tries again. |
+| `.complete(UploadResult)` | Nothing in the batch is moving; sent each time the batch settles. |
+
+**Rejected and failed are different.** A rejected file breaks a rule, such as the size limit, and will be rejected again. Ask the user to remove it. A failed file had a transport problem and can be retried.
+
+The stream of one call ends when its batch settles. To hear about every file in the request, whichever call started it, read `events()`:
+
+```swift
+let request = CometChat.createUploadFileRequest(receiverId: "cometchat-uid-2", receiverType: .user)
+let progress = Task {
+    for await event in await request.events() { render(event) }
+}
+```
+
+## Remove, retry and clear
+
+| Method | What it does |
+| --- | --- |
+| `removeAttachment(fileId:)` | Takes one file out of the batch, and stops it if it is uploading |
+| `retryAttachment(fileId:)` | Uploads a **failed** file again, and returns a new event stream. Does nothing for other files |
+| `clearAll()` | Stops everything and empties the batch. Call it after the send, or when the user closes the composer |
+
+Retry on the request that uploaded the file. Another request doesn't know its ID:
+
+```swift
+func retry(_ fileId: String, in request: UploadFileRequest) async {
+    for await event in await request.retryAttachment(fileId: fileId) {
+        if case .uploaded = event { print("Uploaded this time") }
+    }
+}
+```
+
+## Read the batch
+
+| Member | Description |
+| --- | --- |
+| `func setParentMessageId(_ messageId: Int) -> UploadFileRequest` | The batch belongs to this thread; sent with every presign call. |
+| `func setBatchId(_ batchId: String) -> UploadFileRequest` | The id every file of the batch shares. Without it the SDK makes a UUID when first needed. |
+| `func getBatchId() -> String` | The batch id (set, or generated now). |
+| `func setConcurrency(_ count: Int) -> UploadFileRequest` | Uploads at once, at least 1 (default 1). |
+| `func uploadAttachments(_ files: [UploadFileItem]) -> AsyncStream<UploadFileEvent>` | Adds files to the batch. The stream carries these files' events and every `complete`, and finishes once the batch settles (at once when every file was refused). |
+| `func uploadAttachment(fileId: String, file: File) -> AsyncStream<UploadFileEvent>` | `uploadAttachments` for one file. A failed file's id retries it. |
+| `func retryAttachment(fileId: String) -> AsyncStream<UploadFileEvent>` | Re-presigns and re-uploads a failed file from the bytes the SDK kept. The returned stream follows that file until the batch settles; it finishes at once (and nothing happens) for an unknown id or a file that is not `failed`. |
+| `func getAttachment(fileId: String) -> Attachment?` | The file's attachment once uploaded. |
+| `func getAttachments() -> [Attachment]` | Every uploaded attachment, in the order the files were added. |
+| `func getItems() -> [UploadFileItemStatus]` | Every file in the batch, in any state, in the order added. |
+| `func getAttachmentsByType(_ type: String) -> [Attachment]` | Uploaded attachments of one kind (`image`, `video`, `audio`, `file`). |
+| `func getAttachmentCount() -> Int` | Files in the batch in any state. |
+| `func getStatus() -> UploadStatus` | `.inProgress` while a file is queued or uploading, else `.idle`. |
+| `func events() -> AsyncStream<UploadFileEvent>` | Every file's events and every `complete`, until the iterating task ends or `clearAll()`. |
+| `func removeAttachment(fileId: String)` | Drops one file, cancelling its upload if it is still moving. |
+| `func clearAll() async` | Drops every file and cancels every upload; the streams finish. Call after the send. |
+
+## Send the files
+
+Send from the user's tap, not from `.complete`: that event comes each time the batch settles, also after a retry. Enable the Send button when every file in the tray is uploaded:
+
+```swift
+func canSend(_ request: UploadFileRequest) async -> Bool {
+    let total = await request.getAttachmentCount()
+    return await request.getAttachments().count == total && total > 0
+}
+```
+
+To keep each message's type true to its content, send one message for each kind of file:
+
+```swift
+func sendAll(_ request: UploadFileRequest) async throws {
+    let kinds: [(name: String, type: CometChat.MessageType)] = [
+        ("image", .image), ("video", .video), ("audio", .audio), ("file", .file)
+    ]
+    for kind in kinds {
+        let attachments = await request.getAttachmentsByType(kind.name)
+        if attachments.isEmpty { continue }
+        var message = MediaMessage(
+            receiverUid: "cometchat-uid-2", fileurl: nil, messageType: kind.type, receiverType: .user
+        )
+        message.attachments = attachments
+        append(try await CometChat.send(message))
+    }
+    await request.clearAll()
+}
+```
+
+If one of these sends throws, the ones before it have gone out. Remove their files from the request before you let the user try again, so they aren't sent twice.
+
+## Restore a batch after a restart
+
+With [offline support](/sdk/ios/v5/offline-overview) on, the SDK saves the batch on the device, with a copy of each file. If the app is closed while the user is still composing, bring the tray back:
+
+```swift
+if let request = await CometChat.getExistingUploadFileRequest(
+    receiverId: "cometchat-uid-2", receiverType: .user
+) {
+    for item in await request.getItems() {
+        print(item.fileId, item.state, item.localCopyPath ?? "")
+    }
+}
+```
+
+A file that was still uploading comes back as `.failed`. Call `retryAttachment(fileId:)` for it: the SDK uses its own copy. Without offline support this returns `nil`.
+
+## Limits and errors
+
+A batch takes 10 files, each at most 100 MB, unless your app has other limits. `CometChat.getMaxFileCount()` and `CometChat.getMaxFileSize()` give the current ones.
+
+| Code | Event | Meaning |
+| --- | --- | --- |
+| `.invalidFileObject` | `.rejected` | The file ID is already in use, or the file is invalid |
+| `.uploadFileDataEmpty` | `.rejected` | The file has no bytes |
+| `.fileSizeExceeded` | `.rejected` | The file is too large |
+| `.fileCountExceeded` | `.rejected` | The batch is full |
+| `.permissionDenied` | `.rejected` | The user may not send files to this receiver |
+| `.s3UploadFailed` | `.failed` | The storage refused the upload, or the connection broke |
+| `.uploadStalled` | `.failed` | No progress for 30 seconds |
+| `.presignedURLExpired` | `.failed` | The upload link ran out. A retry gets a new one |
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Methods | `CometChat.createUploadFileRequest(receiverId:receiverType:)`: `static func createUploadFileRequest(receiverId: String, receiverType: CometChatReceiverType) -> UploadFileRequest` |
+|  | `CometChat.getExistingUploadFileRequest(receiverId:receiverType:parentMessageId:)`: `static func getExistingUploadFileRequest(receiverId: String, receiverType: CometChatReceiverType, parentMessageId: Int) async -> UploadFileRequest?` |
+|  | `CometChat.getExistingUploadFileRequest(receiverId:receiverType:)`: `static func getExistingUploadFileRequest(receiverId: String, receiverType: CometChatReceiverType) async -> UploadFileRequest?` |
+|  | `CometChat.getMaxFileCount()`: `static func getMaxFileCount() -> Int` |
+|  | `CometChat.getMaxFileSize()`: `static func getMaxFileSize() -> Int` |
+|  | `UploadFileRequest.uploadAttachments(_:)`: `func uploadAttachments(_ files: [UploadFileItem]) -> AsyncStream<UploadFileEvent>` |
+|  | `UploadFileRequest.uploadAttachment(fileId:file:)`: `func uploadAttachment(fileId: String, file: File) -> AsyncStream<UploadFileEvent>` |
+|  | `UploadFileRequest.retryAttachment(fileId:)`: `func retryAttachment(fileId: String) -> AsyncStream<UploadFileEvent>` |
+|  | `UploadFileRequest.events()`: `func events() -> AsyncStream<UploadFileEvent>` |
+|  | `UploadFileRequest.getAttachments()`: `func getAttachments() -> [Attachment]` |
+|  | `UploadFileRequest.clearAll()`: `func clearAll() async` |
+| Returns | `CometChat.createUploadFileRequest(receiverId:receiverType:)`: `UploadFileRequest`. A request for one conversation and one batch. Concurrent composers (main and thread) use separate requests.<br/><br/>`CometChat.getExistingUploadFileRequest(receiverId:receiverType:parentMessageId:)`: `UploadFileRequest?`. The request whose batch for this conversation and thread (`parentMessageId` 0 for the main composer) still holds files, so a composer can redraw its tray. `nil` when offline is off, when nobody is logged in, or when there is no batch.<br/><br/>`CometChat.getExistingUploadFileRequest(receiverId:receiverType:)`: `UploadFileRequest?`. The main composer's batch (`parentMessageId` 0).<br/><br/>`CometChat.getMaxFileCount()`: `Int`. The most attachments one message may carry, from the app's `file.count.max` setting; 10 when the setting is missing (also before login).<br/><br/>`CometChat.getMaxFileSize()`: `Int`. The largest file in bytes, from the app's `file.size.max` setting; 100 MB when the setting is missing or under 1 KB (also before login).<br/><br/>`UploadFileRequest.uploadAttachments(_:)`: `AsyncStream<UploadFileEvent>`. Adds files to the batch. The stream carries these files' events and every `complete`, and finishes once the batch settles (at once when every file was refused).<br/><br/>`UploadFileRequest.uploadAttachment(fileId:file:)`: `AsyncStream<UploadFileEvent>`. `uploadAttachments` for one file. A failed file's id retries it.<br/><br/>`UploadFileRequest.retryAttachment(fileId:)`: `AsyncStream<UploadFileEvent>`. Re-presigns and re-uploads a failed file from the bytes the SDK kept. The returned stream follows that file until the batch settles; it finishes at once (and nothing happens) for an unknown id or a file that is not `failed`.<br/><br/>`UploadFileRequest.events()`: `AsyncStream<UploadFileEvent>`. Every file's events and every `complete`, until the iterating task ends or `clearAll()`.<br/><br/>`UploadFileRequest.getAttachments()`: `[Attachment]`. Every uploaded attachment, in the order the files were added.<br/><br/>`UploadFileRequest.clearAll()`: nothing. Drops every file and cancels every upload; the streams finish. Call after the send. |
+| Prerequisites | A logged-in user who may send files to the receiver. |
+| Errors | Uploads don't throw. Problems arrive as `.rejected` and `.failed` events with a `CometChatError`. |
+| Related | [Send a media message](/sdk/ios/v5/send-message#media-message) · [Send while offline](/sdk/ios/v5/offline-send) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Send a message" icon="paper-plane" href="/sdk/ios/v5/send-message">
+    Media, custom and interactive messages
+  </Card>
+  <Card title="Send while offline" icon="cloud-arrow-up" href="/sdk/ios/v5/offline-send">
+    Keep sends made without a connection
+  </Card>
+  <Card title="Media caching" icon="images" href="/sdk/ios/v5/offline-media-caching">
+    Keep received files on the device
+  </Card>
+  <Card title="Error codes" icon="triangle-exclamation" href="/sdk/ios/v5/error-codes">
+    Every code and its meaning
+  </Card>
+</CardGroup>

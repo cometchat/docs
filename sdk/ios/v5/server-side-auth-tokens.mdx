@@ -1,0 +1,337 @@
+---
+title: "Server-side auth tokens"
+sidebarTitle: "Server-side auth tokens"
+description: "Create a CometChat auth token on your server with the REST API, return it in your login response and log the iOS SDK in with it. Node.js and PHP examples."
+---
+
+This page shows the production way to log a user in to the iOS SDK. Your server creates an auth token for the user with the [Create Auth Token](/rest-api/auth-tokens/create) REST API and returns it in your app's login response. The app then passes it to `CometChat.login(authToken:)`.
+
+The REST API key stays on your server. The app never sees it, and it never builds a token itself.
+
+## Prerequisites
+
+- Your app already verifies its users at login. The token is created only after that check passes, for the user it verified.
+- The user exists in CometChat. Create users with the [Create User](/rest-api/users/create) REST API when they sign up; this page doesn't create them.
+- You know each user's CometChat `uid`, from your own user record.
+- Your server has your app ID, region and REST API key, from the [CometChat dashboard](https://app.cometchat.com), in its environment.
+- Your app has the SDK installed and initialized with [`CometChat.initialize(appID:settings:)`](/sdk/ios/v5/setup).
+
+## How it works
+
+1. The app sends the login form to your server.
+2. Your server checks the credentials the way it already does.
+3. Your server calls `POST /users/{uid}/auth_tokens` with its REST API key and reads the token from `data.authToken`.
+4. Your server returns the token in the login response, next to the user's other details.
+5. The app opens the CometChat session with it.
+
+## Step 1: set the server environment
+
+Set these variables where your server runs. Keep the REST API key out of the app, your repository and your logs.
+
+```bash
+export COMETCHAT_APP_ID="YOUR_APP_ID"
+export COMETCHAT_REGION="us"            # us, eu or in
+export COMETCHAT_REST_API_KEY="YOUR_REST_API_KEY"
+```
+
+## Step 2: create the token on your server
+
+Both files do the same thing. `createCometChatAuthToken(uid)` sends `POST https://{appId}.api-{region}.cometchat.io/v3/users/{uid}/auth_tokens` with the `apikey` header and returns `data.authToken`. A failed request, an error status or a response without a token raises an error with CometChat's error code, such as `ERR_UID_NOT_FOUND`, instead of returning an empty token.
+
+The endpoint returns the user's existing token when there is one. To get a new token each time, for example because you rotate tokens, send `{ "force": true }` in the body. See [Create Auth Token](/rest-api/auth-tokens/create).
+
+`loginResponse()` shows where the token goes: call it from your login handler after your own check has passed, with the user record that check returned. The `uid` comes from that record, never from the request.
+
+Run either file from the command line with the `uid` of an existing user to check your setup. It prints a token, so run it only against a test app.
+
+<Tabs>
+<Tab title="Node.js">
+```javascript
+// cometchat-auth-token.mjs (Node.js 20)
+import { pathToFileURL } from "node:url";
+
+function requireEnv(name) {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`${name} is not set`);
+  }
+  return value;
+}
+
+export async function createCometChatAuthToken(uid) {
+  const appId = requireEnv("COMETCHAT_APP_ID");
+  const region = requireEnv("COMETCHAT_REGION");
+  const restApiKey = requireEnv("COMETCHAT_REST_API_KEY"); // server-side only
+
+  const url = `https://${appId}.api-${region}.cometchat.io/v3/users/${encodeURIComponent(uid)}/auth_tokens`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      apikey: restApiKey,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: "{}", // { "force": true } always creates a new token
+    signal: AbortSignal.timeout(10000),
+  });
+
+  let json = null;
+  try {
+    json = await response.json();
+  } catch {
+    // Not JSON: handled below.
+  }
+  if (!response.ok) {
+    throw new Error(json?.error?.code ?? `HTTP ${response.status}`);
+  }
+  const authToken = json?.data?.authToken;
+  if (typeof authToken !== "string" || authToken === "") {
+    throw new Error("ERR_UNEXPECTED_RESPONSE");
+  }
+  return authToken;
+}
+
+// Call from your login handler after your own check has passed.
+// verifiedUser is the record that check returned.
+export async function loginResponse(verifiedUser) {
+  return {
+    user: { id: verifiedUser.id, name: verifiedUser.name },
+    chatUid: verifiedUser.cometchatUid,
+    chatAuthToken: await createCometChatAuthToken(verifiedUser.cometchatUid),
+  };
+}
+
+// Setup check: node cometchat-auth-token.mjs <uid>
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const uid = process.argv[2];
+  if (!uid) {
+    console.error("Usage: node cometchat-auth-token.mjs <uid>");
+    process.exit(1);
+  }
+  createCometChatAuthToken(uid).then(
+    (authToken) => console.log(JSON.stringify({ uid, authToken })),
+    (error) => {
+      console.error("Auth token failed:", error.message);
+      process.exit(1);
+    }
+  );
+}
+```
+</Tab>
+<Tab title="PHP">
+```php
+<?php
+// cometchat_auth_token.php (PHP 8 with the curl extension)
+
+function requireEnv(string $name): string
+{
+    $value = getenv($name);
+    if ($value === false || $value === '') {
+        throw new RuntimeException("$name is not set");
+    }
+    return $value;
+}
+
+function createCometChatAuthToken(string $uid): string
+{
+    $appId      = requireEnv('COMETCHAT_APP_ID');
+    $region     = requireEnv('COMETCHAT_REGION');
+    $restApiKey = requireEnv('COMETCHAT_REST_API_KEY'); // server-side only
+
+    $url = sprintf('https://%s.api-%s.cometchat.io/v3/users/%s/auth_tokens', $appId, $region, rawurlencode($uid));
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => '{}', // { "force": true } always creates a new token
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT        => 10,
+        CURLOPT_HTTPHEADER     => ['apikey: ' . $restApiKey, 'Content-Type: application/json', 'Accept: application/json'],
+    ]);
+    $body = curl_exec($ch);
+    if ($body === false) {
+        throw new RuntimeException('Request failed: ' . curl_error($ch));
+    }
+    $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+
+    $json = json_decode($body, true);
+    if ($status < 200 || $status >= 300) {
+        throw new RuntimeException($json['error']['code'] ?? "HTTP $status");
+    }
+    $authToken = $json['data']['authToken'] ?? null;
+    if (!is_string($authToken) || $authToken === '') {
+        throw new RuntimeException('ERR_UNEXPECTED_RESPONSE');
+    }
+    return $authToken;
+}
+
+// Call from your login handler after your own check has passed.
+// $verifiedUser is the record that check returned.
+function loginResponse(array $verifiedUser): array
+{
+    return [
+        'user'          => ['id' => $verifiedUser['id'], 'name' => $verifiedUser['name']],
+        'chatUid'       => $verifiedUser['cometchatUid'],
+        'chatAuthToken' => createCometChatAuthToken($verifiedUser['cometchatUid']),
+    ];
+}
+
+// Setup check: php cometchat_auth_token.php <uid>
+if (PHP_SAPI === 'cli' && isset($argv[0]) && realpath($argv[0]) === __FILE__) {
+    if (!isset($argv[1])) {
+        fwrite(STDERR, "Usage: php cometchat_auth_token.php <uid>\n");
+        exit(1);
+    }
+    try {
+        echo json_encode(['uid' => $argv[1], 'authToken' => createCometChatAuthToken($argv[1])]), "\n";
+    } catch (RuntimeException $e) {
+        fwrite(STDERR, 'Auth token failed: ' . $e->getMessage() . "\n");
+        exit(1);
+    }
+}
+```
+</Tab>
+</Tabs>
+
+Check the setup with an existing user:
+
+```bash
+node cometchat-auth-token.mjs cometchat-uid-1
+php cometchat_auth_token.php cometchat-uid-1
+```
+
+Each prints `{"uid":"cometchat-uid-1","authToken":"..."}`. A failed request prints `Auth token failed:` and the error code, such as `ERR_UID_NOT_FOUND` for a `uid` that doesn't exist.
+
+Your login handler then sends the result of `loginResponse()` as JSON:
+
+```json
+{
+  "user": { "id": "42", "name": "Kevin" },
+  "chatUid": "cometchat-uid-1",
+  "chatAuthToken": "cometchat-uid-1_..."
+}
+```
+
+## Step 3: log in from the app
+
+A fresh login and a later launch both use [`openSession(for:)`](/sdk/ios/v5/authentication-overview#open-the-session). It keeps the login that is saved on the device only when it belongs to `chatUid`, ends anyone else's, and asks your server for a token when it needs one.
+
+The user can still be signed in to your app when the CometChat login is gone, for example after a token was revoked. So your server needs two small endpoints. Both read the user from your app's own session, and answer with an error when nobody is signed in:
+
+- `GET /me` returns `{ "chatUid": "..." }`.
+- `POST /chat-token` returns `{ "chatAuthToken": "..." }`, from `createCometChatAuthToken()`.
+
+```swift
+import Foundation
+import CometChatSDK
+
+struct Credentials: Encodable {
+    let email: String
+    let password: String
+}
+
+enum BackendError: Error { case refused }
+
+/// Your server. `openSession(for:)` calls `cometChatAuthToken()` on it.
+@MainActor
+final class ChatBackend {
+    private struct Reply: Decodable {
+        var chatUid: String?
+        var chatAuthToken: String?
+    }
+
+    private let baseURL = URL(string: "https://api.example.com")!
+    private var tokenFromLogin: String?
+
+    /// Signs the user in to your app and returns their CometChat UID.
+    func signIn(_ credentials: Credentials) async throws -> String {
+        let reply = try await send("POST", "login", body: JSONEncoder().encode(credentials))
+        guard let uid = reply.chatUid else { throw BackendError.refused }
+        tokenFromLogin = reply.chatAuthToken
+        return uid
+    }
+
+    /// The CometChat UID of the user who is signed in to your app.
+    func currentChatUID() async throws -> String {
+        guard let uid = try await send("GET", "me").chatUid else { throw BackendError.refused }
+        return uid
+    }
+
+    /// The token from the login response, or a new request when there is none.
+    func cometChatAuthToken() async throws -> String {
+        if let token = tokenFromLogin {
+            tokenFromLogin = nil
+            return token
+        }
+        guard let token = try await send("POST", "chat-token").chatAuthToken else { throw BackendError.refused }
+        return token
+    }
+
+    private func send(_ method: String, _ path: String, body: Data? = nil) async throws -> Reply {
+        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        request.httpMethod = method
+        request.httpBody = body
+        if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        // Your app's own session goes here, if it isn't a cookie.
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw BackendError.refused }
+        return try JSONDecoder().decode(Reply.self, from: data)
+    }
+}
+
+/// Call from your login form. `CometChat.initialize` has already returned.
+@MainActor
+func loginToApp(_ credentials: Credentials, backend: ChatBackend) async throws -> User {
+    try await openSession(for: backend.signIn(credentials))
+}
+
+/// Call at launch, after `CometChat.initialize`. Show your login form when it throws `BackendError.refused`.
+@MainActor
+func resumeChat(backend: ChatBackend) async throws -> User {
+    try await openSession(for: backend.currentChatUID())
+}
+```
+
+In `openSession(for:)`, `myBackend` is this `ChatBackend`: use one object for both.
+
+`login(authToken:)` returns the logged-in [`User`](/sdk/ios/v5/reference/entities#user) and throws a [`CometChatError`](/sdk/ios/v5/reference/auxiliary#cometchaterror).
+
+## Log out and revoke
+
+Call `CometChat.logout()` from your app's own logout and account switch, so the CometChat user never outlives your app's login. To cut off a user's access from the server, for example after a password reset, revoke their tokens with [Delete Auth Token](/rest-api/auth-tokens/delete) or [Flush Auth Tokens](/rest-api/auth-tokens/flush). The SDK ends the session on the device when the server next refuses the token, and [`loginEvents()`](/sdk/ios/v5/session-events) tells you.
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Methods | `CometChat.login(authToken:)`: `static func login(authToken: String) async throws -> User` |
+|  | `CometChat.loggedInUser`: `static var loggedInUser: User?` |
+|  | `CometChat.logout()`: `static func logout() async throws -> String` |
+| Returns | `CometChat.login(authToken:)`: `User`. Logs in with an auth token.<br/><br/>`CometChat.loggedInUser`: `User?`. The logged-in user, or `nil`. Same as `getLoggedInUser()`.<br/><br/>`CometChat.logout()`: `String`. Logs out: the socket closes, every event stream finishes, work still running for the old session throws `.sessionEnded`, and local session data is removed. |
+| Prerequisites | The SDK is initialized, and your server has created a token for a user that exists in CometChat. |
+| Errors | `CometChat.login(authToken:)`: `.blankAuthToken`, `.authTokenWithSpace`, `.requestInProgress`, a server or transport error.<br/><br/>`CometChat.logout()`: `.notLoggedIn`.<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](/sdk/ios/v5/error-codes). |
+| Related | [Authentication](/sdk/ios/v5/authentication-overview) · [Session and token storage](/sdk/ios/v5/session-and-token-storage) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Authentication" icon="key" href="/sdk/ios/v5/authentication-overview">
+    Saved logins, logout and errors
+  </Card>
+  <Card title="Session and token storage" icon="lock" href="/sdk/ios/v5/session-and-token-storage">
+    Where the login is kept on the device
+  </Card>
+  <Card title="Session events" icon="right-to-bracket" href="/sdk/ios/v5/session-events">
+    Know when a token is refused
+  </Card>
+  <Card title="Setup" icon="gear" href="/sdk/ios/v5/setup">
+    Initialize the SDK
+  </Card>
+</CardGroup>

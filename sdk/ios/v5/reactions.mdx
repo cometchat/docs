@@ -1,0 +1,185 @@
+---
+title: "Reactions"
+description: "Add and remove emoji reactions, show their counts, list who reacted and follow reactions live."
+---
+
+Users can react to a message with an emoji. A message carries the number of reactions for each emoji. The names of the people who reacted come from a separate request.
+
+## Add and remove a reaction
+
+```swift
+let updated = try await CometChat.addReaction("👍", to: message)
+replace(updated)
+
+let without = try await CometChat.removeReaction("👍", from: message)
+replace(without)
+```
+
+Both return the message with its new reactions. Messages are values, so write the returned one back into your list.
+
+If you have only the ID, use `addReaction(messageId:reaction:)` and `removeReaction(messageId:reaction:)`.
+
+## Show the reactions
+
+`message.reactions` has one `ReactionCount` for each emoji, and is empty when nobody has reacted. Use `reactedByMe` to highlight the user's own emoji and to decide what a tap does:
+
+```swift
+import SwiftUI
+import CometChatSDK
+
+struct ReactionBar: View {
+    let message: any BaseMessage
+    let onChange: (any BaseMessage) -> Void
+
+    var body: some View {
+        HStack {
+            ForEach(message.reactions, id: \.reaction) { item in
+                Button("\(item.reaction) \(item.count)") { toggle(item) }
+                    .fontWeight(item.reactedByMe ? .bold : .regular)
+            }
+        }
+    }
+
+    private func toggle(_ item: ReactionCount) {
+        Task {
+            do {
+                let updated = item.reactedByMe
+                    ? try await CometChat.removeReaction(item.reaction, from: message)
+                    : try await CometChat.addReaction(item.reaction, to: message)
+                onChange(updated)
+            } catch {
+                print("The reaction wasn't changed: \(error)")
+            }
+        }
+    }
+}
+```
+
+## Follow reactions live
+
+The event has the reaction, not the message. `updateMessageWithReactionInfo` puts it into your copy and returns the result:
+
+```swift
+import CometChatSDK
+
+@MainActor
+final class ReactionUpdates {
+    var messages: [any BaseMessage] = []
+
+    func follow(_ conversation: ConversationID) async {
+        for await event in CometChat.messageEvents(in: conversation) {
+            switch event {
+            case .messageReactionAdded(let change): apply(change, .reactionAdded)
+            case .messageReactionRemoved(let change): apply(change, .reactionRemoved)
+            default: break
+            }
+        }
+    }
+
+    private func apply(_ change: ReactionEvent, _ action: CometChat.ReactionAction) {
+        guard let reaction = change.reaction,
+              let index = messages.firstIndex(where: { $0.id == reaction.messageId })
+        else { return }                                  // the message isn't loaded: nothing to do
+
+        if reaction.uid == CometChat.loggedInUser?.uid {
+            let isMine = messages[index].reactions.contains { $0.reaction == reaction.reaction && $0.reactedByMe }
+            if isMine == (action == .reactionAdded) { return }      // your copy has this change already
+        }
+        messages[index] = CometChat.updateMessageWithReactionInfo(
+            baseMessage: messages[index],
+            messageReaction: reaction,
+            action: action
+        )
+    }
+}
+```
+
+The function adds or subtracts one each time you call it. That is why the example skips the user's own change when the message from `addReaction` is in the list already.
+
+## List who reacted
+
+```swift
+let request = ReactionsRequest.ReactionsRequestBuilder()
+    .set(messageId: message.id)
+    .set(limit: 30)
+    .build()
+
+for reaction in try await request.fetchNext() {
+    print(reaction.reaction, reaction.reactedBy?.name ?? reaction.uid)
+}
+```
+
+| Method | What it does |
+| --- | --- |
+| `set(messageId:)` | The message. Required |
+| `set(reaction:)` | Only this emoji |
+| `set(limit:)` | Reactions for each page. Default 10, at most 1,000 |
+
+Call `fetchNext()` again on the same request for more. A page with fewer reactions than the limit is the last one. `fetchPrevious()` goes the other way.
+
+## Find messages with reactions
+
+```swift
+let request = MessagesRequest.MessageRequestBuilder()
+    .set(guid: "cometchat-guid-1")
+    .has(reactions: true)
+    .set(limit: 30)
+    .build()
+let withReactions = try await request.fetchPrevious()
+```
+
+This filter needs a plan with [Conversation & Advanced Search](/sdk/ios/v5/message-filtering-content).
+
+## Without a connection
+
+With [offline support](/sdk/ios/v5/offline-send) on, a reaction that can't reach the server is kept and sent later, if you passed the **message**. The call then throws `.internetUnavailable` with `details["queued"]` set to `true`. The calls that take a `messageId` don't wait: they fail, and you can offer a retry.
+
+The list of who reacted comes from the device too, if the same request was loaded online before.
+
+## Choose who gets a push
+
+`reactionsPreference` in the [notification preferences](/sdk/ios/v5/notifications#notification-preferences) sets whether a user gets a push for reactions to all messages, only to their own, or none.
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Methods | `CometChat.addReaction(messageId:reaction:)`: `static func addReaction(messageId: Int, reaction: String) async throws -> any BaseMessage` |
+|  | `CometChat.addReaction(_:to:)`: `static func addReaction(_ reaction: String, to message: any BaseMessage) async throws -> any BaseMessage` |
+|  | `CometChat.removeReaction(messageId:reaction:)`: `static func removeReaction(messageId: Int, reaction: String) async throws -> any BaseMessage` |
+|  | `CometChat.removeReaction(_:from:)`: `static func removeReaction(_ reaction: String, from message: any BaseMessage) async throws -> any BaseMessage` |
+|  | `CometChat.updateMessageWithReactionInfo(baseMessage:messageReaction:action:)`: `static func updateMessageWithReactionInfo(baseMessage: any BaseMessage, messageReaction: Reaction, action: CometChat.ReactionAction) -> any BaseMessage` |
+|  | `ReactionsRequest.ReactionsRequestBuilder.set(messageId:)`: `func set(messageId: Int) -> Self` |
+|  | `ReactionsRequest.ReactionsRequestBuilder.set(reaction:)`: `func set(reaction: String) -> Self` |
+|  | `ReactionsRequest.ReactionsRequestBuilder.set(limit:)`: `func set(limit: Int) -> Self` |
+|  | `ReactionsRequest.fetchNext()`: `func fetchNext() async throws -> [Reaction]` |
+|  | `ReactionsRequest.fetchPrevious()`: `func fetchPrevious() async throws -> [Reaction]` |
+|  | `CometChat.messageEvents(in:)`: `static func messageEvents(in conversation: ConversationID? = nil) -> AsyncStream<MessageEvent>` |
+| Returns | `CometChat.addReaction(messageId:reaction:)`: `any BaseMessage`. Adds `reaction` to the message with `messageId` and returns the updated message.<br/><br/>`CometChat.addReaction(_:to:)`: `any BaseMessage`. Adds `reaction` to `message` and returns the updated message.<br/><br/>`CometChat.removeReaction(messageId:reaction:)`: `any BaseMessage`. Removes `reaction` from the message with `messageId` and returns the updated message.<br/><br/>`CometChat.removeReaction(_:from:)`: `any BaseMessage`. Removes `reaction` from `message` and returns the updated message.<br/><br/>`CometChat.updateMessageWithReactionInfo(baseMessage:messageReaction:action:)`: `any BaseMessage`. `baseMessage` with one reaction added to or removed from its `reactions`, as a reaction event changes them.<br/><br/>`ReactionsRequest.ReactionsRequestBuilder.set(messageId:)`: `Self`. The message to list reactions for (required).<br/><br/>`ReactionsRequest.ReactionsRequestBuilder.set(reaction:)`: `Self`. Only reactions with this emoji.<br/><br/>`ReactionsRequest.ReactionsRequestBuilder.set(limit:)`: `Self`. Reactions per page.<br/><br/>`ReactionsRequest.fetchNext()`: `[Reaction]`. The next page of reactions.<br/><br/>`ReactionsRequest.fetchPrevious()`: `[Reaction]`. The previous page of reactions.<br/><br/>`CometChat.messageEvents(in:)`: `AsyncStream<MessageEvent>`. `conversation`: only events of that conversation (`alice_user_bob`, `group_<guid>`, as `Conversation.conversationId` and `BaseMessage.conversationId` carry it); `nil`: all. |
+| Prerequisites | A logged-in user who can see the message. The message has a server `id`. |
+| Errors | `.invalidReaction` for an empty emoji, `.invalidMessageID` for a request without a message. See [Error codes](/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](/sdk/ios/v5/error-codes). |
+| Related | [Reaction types](/sdk/ios/v5/reference/auxiliary#reaction) · [Send while offline](/sdk/ios/v5/offline-send) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Message events" icon="tower-broadcast" href="/sdk/ios/v5/all-real-time-events">
+    Every message event
+  </Card>
+  <Card title="Mentions" icon="at" href="/sdk/ios/v5/mentions">
+    Mention users in a message
+  </Card>
+  <Card title="Threaded messages" icon="reply" href="/sdk/ios/v5/threaded-messages">
+    Replies under a message
+  </Card>
+  <Card title="Filter content" icon="magnifying-glass" href="/sdk/ios/v5/message-filtering-content">
+    Links, attachments, mentions and reactions
+  </Card>
+</CardGroup>

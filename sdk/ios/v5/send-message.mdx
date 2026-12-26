@@ -1,0 +1,310 @@
+---
+title: "Send a message"
+description: "Send text, media, custom and interactive messages, show them at once, and handle failures and retries."
+---
+
+There are two ways to send:
+
+- `send(_:)` waits for the server and returns its copy of the message. Use it when you don't show a pending row.
+- `enqueue(_:)` returns at once with a pending message, and reports each step. Use it in a chat screen.
+
+```swift
+// Wait for the server
+let sent = try await CometChat.send(
+    TextMessage(receiverUid: "cometchat-uid-2", text: "Hello!", receiverType: .user)
+)
+print("Sent with ID \(sent.id)")
+
+// Or show the message at once
+let outgoing = CometChat.enqueue(
+    TextMessage(receiverUid: "cometchat-uid-2", text: "Hello!", receiverType: .user)
+)
+append(outgoing.pending)
+```
+
+Both work for every message type, and both give back the type you passed in.
+
+| Message | Use it for |
+| --- | --- |
+| [`TextMessage`](#text-message) | Text |
+| [`MediaMessage`](#media-message) | Images, videos, audio and files |
+| [`CustomMessage`](#custom-message) | Your own data, for example a location |
+| [`InteractiveMessage`](#interactive-message) | Forms and other content the receiver acts on |
+
+## Text message
+
+<Tabs>
+  <Tab title="To a user">
+    ```swift
+    let message = TextMessage(receiverUid: "cometchat-uid-2", text: "Are you coming?", receiverType: .user)
+    let sent = try await CometChat.send(message)
+    ```
+  </Tab>
+  <Tab title="To a group">
+    ```swift
+    let message = TextMessage(receiverUid: "cometchat-guid-1", text: "Who is coming?", receiverType: .group)
+    let sent = try await CometChat.send(message)
+    ```
+  </Tab>
+</Tabs>
+
+The logged-in user must be a member of the group. An empty text throws `MESSAGE_TEXT_EMPTY` before any request, so disable the send button while the field is empty.
+
+## Show the message at once
+
+`enqueue(_:)` isn't `async` and never throws. It gives you the pending message to draw, and a stream of what happens to it:
+
+```swift
+let outgoing = CometChat.enqueue(textMessage)
+append(outgoing.pending)
+
+do {
+    for try await status in outgoing.updates {
+        switch status {
+        case .pending, .sending:
+            break
+        case .uploading(let fraction):          // media: 0...1
+            print("Uploading \(Int(fraction * 100))%")
+        case .sent(let message):
+            replace(outgoing.pending, message)  // now it has a server ID
+        case .queued:
+            print("No connection. It goes out later")   // offline support only
+        case .discarded:
+            remove(outgoing.pending)
+        @unknown default:
+            break
+        }
+    }
+} catch {
+    print("Not sent: \(error)")                 // keep the row and offer a retry
+}
+```
+
+- The pending message has `id == 0`, the user as its `sender`, and a `muid` made on the device. The server's copy has the same `muid`.
+- You can set your own `muid`. It must be new for each message: a second send with the `muid` of one that isn't finished fails with `.invalidMessage`.
+- Use **`stableId`** as the row's identity. It is the same before and after the server accepts the message, so the row updates in place.
+- Cancelling the task that reads `updates` doesn't cancel the send. It is safe to start a send and close the screen.
+
+In a chat screen you often don't need to read `updates` at all. The same steps arrive on [`messageEvents()`](/sdk/ios/v5/receive-message) as `.messagePending`, `.messageSent` and `.messageFailed`, for sends made anywhere in the app. [SwiftUI and UIKit](/sdk/ios/v5/swiftui-and-uikit) shows that version.
+
+## Media message
+
+Give the message one or more files. The SDK uploads them and sends the message.
+
+<Tabs>
+  <Tab title="From data">
+    ```swift
+    let photo = File(name: "beach.jpg", data: photoData)
+    var message = MediaMessage(
+        receiverUid: "cometchat-uid-2",
+        files: [photo],
+        messageType: .image,
+        receiverType: .user
+    )
+    message.caption = "Look at this"
+
+    let sent = try await CometChat.send(message)
+    print(sent.attachment?.fileUrl ?? "")
+    ```
+  </Tab>
+  <Tab title="From a file URL">
+    ```swift
+    let fileURL = URL(filePath: "/path/to/report.pdf")
+    let message = MediaMessage(
+        receiverUid: "cometchat-guid-1",
+        fileurl: fileURL.absoluteString,
+        messageType: .file,
+        receiverType: .group
+    )
+    let sent = try await CometChat.send(message)
+    ```
+
+    The file is read when you send, not when you create the message, so it must still exist then.
+  </Tab>
+  <Tab title="Already hosted">
+    ```swift
+    var message = MediaMessage(
+        receiverUid: "cometchat-uid-2",
+        fileurl: nil,
+        messageType: .image,
+        receiverType: .user
+    )
+    message.attachments = [
+        Attachment(
+            fileName: "beach",
+            fileExtension: "jpg",
+            fileMimeType: "image/jpeg",
+            fileUrl: "https://example.com/beach.jpg"
+        )
+    ]
+    let sent = try await CometChat.send(message)
+    ```
+  </Tab>
+</Tabs>
+
+Choose the `messageType` that matches the content: `.image`, `.video`, `.audio` or `.file`.
+
+### Several files
+
+Pass several files, or set several attachments. Read them back from `attachments`:
+
+```swift
+let files = [
+    File(name: "one.jpg", data: photoData),
+    File(name: "two.jpg", data: photoData)
+]
+let message = MediaMessage(receiverUid: "cometchat-uid-2", files: files, messageType: .image, receiverType: .user)
+let sent = try await CometChat.send(message)
+for attachment in sent.attachments ?? [] {
+    print(attachment.fileName, attachment.fileUrl)
+}
+```
+
+A message can hold 10 files, together at most 100 MB, unless your app has other limits. Read them with `CometChat.getMaxFileCount()` and `CometChat.getMaxFileSize()` (in bytes). To show progress, retry and removal for each file, use [Upload files](/sdk/ios/v5/upload-files).
+
+## Custom message
+
+A custom message carries your own data under a type that you choose:
+
+```swift
+var message = CustomMessage(
+    receiverUid: "cometchat-uid-2",
+    receiverType: .user,
+    customData: ["latitude": 48.8584, "longitude": 2.2945, "name": "Eiffel Tower"],
+    type: "location"
+)
+message.conversationText = "Shared a location"   // shown in the chat list and in pushes
+message.updateConversation = true                // becomes the conversation's last message
+message.sendNotification = true                  // sends a push
+
+let sent = try await CometChat.send(message)
+print(sent.customData?["name"]?.stringValue ?? "")
+```
+
+`customData` is `[String: JSONValue]`. Swift literals work as shown. See [JSONValue](/sdk/ios/v5/reference/auxiliary#jsonvalue) for reading values.
+
+## Interactive message
+
+An interactive message holds content with elements that the receiver acts on, such as a form. You decide what `interactiveData` contains and how to draw it.
+
+```swift
+var goal = InteractionGoal()
+goal.interactionType = .anyOf
+goal.elementIds = ["accept", "decline"]
+
+var message = InteractiveMessage()
+message.receiverUid = "cometchat-uid-2"
+message.receiverType = .user
+message.type = "invitation"
+message.interactiveData = [
+    "title": "Lunch on Friday?",
+    "buttons": [["elementId": "accept", "text": "Yes"], ["elementId": "decline", "text": "No"]]
+]
+message.interactionGoal = goal
+let sent = try await CometChat.send(message)
+```
+
+When the receiver uses an element, report it. The sender gets `.interactionGoalCompleted` on [`messageEvents()`](/sdk/ios/v5/all-real-time-events) when the goal is met:
+
+```swift
+try await CometChat.markAsInteracted(messageId: message.id, interactedElementId: "accept")
+```
+
+## Metadata and tags
+
+Every message can carry your own metadata, and text, media, custom and interactive messages can carry tags. Messages are structs, so use `var`.
+
+```swift
+var message = TextMessage(receiverUid: "cometchat-guid-1", text: "Server is down", receiverType: .group)
+message.metaData = ["priority": "high", "ticket": 4821]
+message.tags = ["incident"]
+let sent = try await CometChat.send(message)
+print(sent.metaData?["ticket"]?.intValue ?? 0)
+```
+
+## Reply to a message
+
+Set `quotedMessageId` to answer one specific message in the main conversation. The reply comes back with `quotedMessage` filled in, so you can draw the quote:
+
+```swift
+var reply = TextMessage(receiverUid: "cometchat-guid-1", text: "Yes, at noon", receiverType: .group)
+reply.quotedMessageId = message.id
+let sent = try await CometChat.send(reply)
+```
+
+To answer inside a thread instead, set `parentMessageId`. See [Threaded messages](/sdk/ios/v5/threaded-messages).
+
+## When a send fails
+
+```swift
+do {
+    append(try await CometChat.send(textMessage))
+} catch let error as CometChatError where error.details["queued"]?.boolValue == true {
+    print("Kept for later")              // offline support: don't send it again
+} catch let error as CometChatError where error.isTransient {
+    showRetry()                          // no answer arrived
+} catch {
+    print("The server refused it: \(error)")
+}
+```
+
+| Case | What it means | What to do |
+| --- | --- | --- |
+| `details["queued"]` is `true` | [Offline support](/sdk/ios/v5/offline-send) is on and the SDK keeps the message | Nothing. Sending it again would send it twice |
+| `isTransient` is `true` | The network failed | Offer a retry |
+| Any other error | The message itself was refused, or the user may not send here | Show the reason. A retry gives the same result |
+| `CancellationError` | You cancelled the task | Nothing. A message that had already left may still arrive |
+
+The SDK never repeats a send by itself without offline support, because the server may have received the first one.
+
+| Code | Cause |
+| --- | --- |
+| `.blankUID`, or `.invalidUID` for a media message | The receiver is empty |
+| `.invalidFileCount`, `.invalidFileSize`, `.invalidFileSizeMultiple` | Too many files, one file too large, or all of them together |
+| `.fileDataEmpty` | A file has no bytes |
+| `.invalidMessage` | A file URL couldn't be read |
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Methods | `CometChat.send(_:)`: `static func send(_ message: TextMessage) async throws -> TextMessage` |
+|  | `CometChat.send(_:)`: `static func send(_ message: MediaMessage) async throws -> MediaMessage` |
+|  | `CometChat.send(_:)`: `static func send(_ message: CustomMessage) async throws -> CustomMessage` |
+|  | `CometChat.send(_:)`: `static func send(_ message: InteractiveMessage) async throws -> InteractiveMessage` |
+|  | `CometChat.enqueue(_:)`: `static func enqueue(_ message: TextMessage) -> OutgoingSend<TextMessage>` |
+|  | `CometChat.enqueue(_:)`: `static func enqueue(_ message: MediaMessage) -> OutgoingSend<MediaMessage>` |
+|  | `CometChat.enqueue(_:)`: `static func enqueue(_ message: CustomMessage) -> OutgoingSend<CustomMessage>` |
+|  | `CometChat.enqueue(_:)`: `static func enqueue(_ message: some BaseMessage) -> OutgoingSend<CustomMessage>` |
+|  | `CometChat.enqueue(_:)`: `static func enqueue(_ message: InteractiveMessage) -> OutgoingSend<InteractiveMessage>` |
+|  | `CometChat.markAsInteracted(messageId:interactedElementId:)`: `static func markAsInteracted(messageId: Int, interactedElementId: String) async throws` |
+|  | `CometChat.getMaxFileCount()`: `static func getMaxFileCount() -> Int` |
+|  | `CometChat.getMaxFileSize()`: `static func getMaxFileSize() -> Int` |
+| Returns | `CometChat.send(_:)`: `TextMessage`. Sends a text message and returns the server's copy.<br/><br/>`CometChat.send(_:)`: `MediaMessage`. Uploads the files and sends a media message; returns the server's copy.<br/><br/>`CometChat.send(_:)`: `CustomMessage`. Sends a custom message and returns the server's copy.<br/><br/>`CometChat.send(_:)`: `InteractiveMessage`. Sends an interactive message and returns the server's copy.<br/><br/>`CometChat.enqueue(_:)`: `OutgoingSend<TextMessage>`. Queues a text message and returns its pending copy and send updates at once.<br/><br/>`CometChat.enqueue(_:)`: `OutgoingSend<MediaMessage>`. Queues a media message and returns its pending copy and send updates (with upload progress) at once.<br/><br/>`CometChat.enqueue(_:)`: `OutgoingSend<CustomMessage>`. Queues a custom message and returns its pending copy and send updates at once.<br/><br/>`CometChat.enqueue(_:)`: `OutgoingSend<CustomMessage>`. An app's own type, queued as a `CustomMessage`.<br/><br/>`CometChat.enqueue(_:)`: `OutgoingSend<InteractiveMessage>`. Queues an interactive message and returns its pending copy and send updates at once.<br/><br/>`CometChat.markAsInteracted(messageId:interactedElementId:)`: nothing. Records that the logged-in user interacted with an element of an interactive message.<br/><br/>`CometChat.getMaxFileCount()`: `Int`. The most attachments one message may carry, from the app's `file.count.max` setting; 10 when the setting is missing (also before login).<br/><br/>`CometChat.getMaxFileSize()`: `Int`. The largest file in bytes, from the app's `file.size.max` setting; 100 MB when the setting is missing or under 1 KB (also before login). |
+| Prerequisites | A logged-in user. For a group, the user is a member of it. |
+| Errors | A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](/sdk/ios/v5/error-codes). |
+| Related | [Upload files](/sdk/ios/v5/upload-files) · [Send while offline](/sdk/ios/v5/offline-send) · [Message models](/sdk/ios/v5/reference/messages) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Receive messages" icon="inbox" href="/sdk/ios/v5/receive-message">
+    Live messages, history and missed ones
+  </Card>
+  <Card title="Upload files" icon="file-arrow-up" href="/sdk/ios/v5/upload-files">
+    Progress, retry and removal for each file
+  </Card>
+  <Card title="Threaded messages" icon="reply" href="/sdk/ios/v5/threaded-messages">
+    Reply in a thread
+  </Card>
+  <Card title="Mentions" icon="at" href="/sdk/ios/v5/mentions">
+    Mention users in a message
+  </Card>
+</CardGroup>
