@@ -349,12 +349,14 @@ function convertBody(text, ctx) {
       const lead = opening.length - opening.trimStart().length;
       const frame = frameOf();
       const extra = ' '.repeat(Math.max(0, lead - (frame.indent ?? lead)));
+      // In a snippet, `{prop}` is filled in inside code too. Any other brace there is code and stays.
+      const code = b.code.replace(/\{\s*([A-Za-z_]\w*)\s*\}/g, (all, name) => (ctx.props && Object.hasOwn(ctx.props, name) ? String(ctx.props[name]) : all));
       let ticks = 3;
-      for (const m of b.code.matchAll(/^\s*(`{3,})\s*$/gm)) ticks = Math.max(ticks, m[1].length + 1);
+      for (const m of code.matchAll(/^\s*(`{3,})\s*$/gm)) ticks = Math.max(ticks, m[1].length + 1);
       const fence = '`'.repeat(ticks);
       afterCards();
       out.push({ prefix: prefix() + extra, text: `${fence}${b.language}${b.metadata ? ` ${b.metadata}` : ''}`, code: true });
-      for (const c of b.code.split('\n')) out.push({ prefix: prefix() + extra, text: c, code: true });
+      for (const c of code.split('\n')) out.push({ prefix: prefix() + extra, text: c, code: true });
       out.push({ prefix: prefix() + extra, text: fence, code: true });
       continue;
     }

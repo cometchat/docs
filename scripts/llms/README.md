@@ -222,7 +222,7 @@ of its own. A fence is re-written with its container's prefix and, when the code
    table cells only. An empty `<span id>` and `{/* */}` comments are dropped. The container's own indentation is
    removed; deeper indentation (a nested list) stays.
 3. A snippet `import` line is removed and each `<Snippet prop="…" />` is replaced by the snippet's converted
-   content with `{prop}` filled in, recursively.
+   content with `{prop}` filled in, recursively, inside code blocks too. There, other braces are code and stay.
 4. Link, Card `href` and image targets become absolute URLs, resolved against the page the text is rendered on
    (for a snippet, the page that imports it): `/x#y` is `https://www.cometchat.com/docs/x#y`, `#y` is
    `https://www.cometchat.com/docs/<page>#y`, any other relative target is resolved against the page URL. A target
