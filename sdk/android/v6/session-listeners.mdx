@@ -1,0 +1,265 @@
+---
+title: "Session listeners"
+sidebarTitle: "Session listeners"
+description: "Get a callback on Android when a CometChat login or logout succeeds or fails, and log the user in again when a session ends by itself."
+---
+
+A `LoginListener` tells every part of your app when a CometChat session starts or ends, also when another screen started it.
+
+<Tabs>
+<Tab title="Kotlin">
+```kotlin
+CometChat.addLoginListener("app-session", object : CometChat.LoginListener() {
+    override fun loginSuccess(user: User?) {
+        Log.d(TAG, "Session started for ${user?.uid}")
+    }
+
+    override fun loginFailure(e: CometChatException?) {
+        Log.e(TAG, "Login failed: ${e?.code}")
+    }
+
+    override fun logoutSuccess() {
+        Log.d(TAG, "Session ended")
+    }
+
+    override fun logoutFailure(e: CometChatException?) {
+        Log.e(TAG, "Logout failed: ${e?.code}")
+    }
+})
+```
+</Tab>
+<Tab title="Java">
+```java
+CometChat.addLoginListener("app-session", new CometChat.LoginListener() {
+    @Override
+    public void loginSuccess(User user) {
+        Log.d(TAG, "Session started for " + user.getUid());
+    }
+
+    @Override
+    public void loginFailure(CometChatException e) {
+        Log.e(TAG, "Login failed: " + e.getCode());
+    }
+
+    @Override
+    public void logoutSuccess() {
+        Log.d(TAG, "Session ended");
+    }
+
+    @Override
+    public void logoutFailure(CometChatException e) {
+        Log.e(TAG, "Logout failed: " + e.getCode());
+    }
+});
+```
+</Tab>
+</Tabs>
+
+| Callback | Called when |
+| --- | --- |
+| `loginSuccess(User)` | A user has logged in |
+| `loginFailure(CometChatException)` | A login failed |
+| `logoutSuccess()` | A session has ended: you called `logout()`, you logged in with another token, or the server no longer accepts the token |
+| `logoutFailure(CometChatException)` | Declared for a failed logout. `logout()` ends the session on the device even without a connection, so don't rely on this one |
+
+The callbacks arrive on the main thread. When `init()` is called with another App ID, the SDK logs the old user out without calling the listener.
+
+## Remove the listener
+
+Remove it with the same ID when its owner goes away, or it keeps the owner in memory.
+
+<Tabs>
+<Tab title="Kotlin">
+```kotlin
+CometChat.removeLoginListener("app-session")
+```
+</Tab>
+<Tab title="Java">
+```java
+CometChat.removeLoginListener("app-session");
+```
+</Tab>
+</Tabs>
+
+## Log in again when a session ends
+
+An auth token can expire or be deleted while the app is open. The SDK then ends the session and calls `logoutSuccess()`, the same callback as for your own logout. Set a flag around your own logins and logouts, and treat any other call as a session that ended by itself. Start this listener after [`openSession()`](/sdk/android/v6/authentication-overview#check-whose-session-it-is) reports that it is ready, because that function can log an old session out:
+
+<Tabs>
+<Tab title="Kotlin">
+```kotlin
+import com.cometchat.chat.core.CometChat
+import com.cometchat.chat.exceptions.CometChatException
+import com.cometchat.chat.models.User
+
+/** Create one in your Application class. Use it from the main thread. */
+class SessionKeeper(
+    private val fetchAuthToken: (onResult: (String?) -> Unit) -> Unit,
+    private val onSignInNeeded: () -> Unit,
+) {
+    private var expected = false // true while this class logs in or out itself
+
+    fun start() {
+        CometChat.addLoginListener(ID, object : CometChat.LoginListener() {
+            override fun loginSuccess(user: User?) {}
+            override fun loginFailure(e: CometChatException?) {}
+            override fun logoutFailure(e: CometChatException?) {}
+            override fun logoutSuccess() {
+                if (!expected) logIn()
+            }
+        })
+    }
+
+    fun logIn() {
+        expected = true
+        fetchAuthToken { authToken ->
+            if (authToken == null) {
+                fail()
+                return@fetchAuthToken
+            }
+            CometChat.login(authToken, object : CometChat.CallbackListener<User>() {
+                override fun onSuccess(user: User) {
+                    expected = false
+                }
+
+                // Don't retry here in a loop: a refused token would repeat for ever.
+                override fun onError(e: CometChatException) = fail()
+            })
+        }
+    }
+
+    fun logOut(onDone: () -> Unit) {
+        expected = true
+        CometChat.logout(object : CometChat.CallbackListener<String>() {
+            override fun onSuccess(result: String?) = finish()
+            override fun onError(e: CometChatException) = finish()
+
+            private fun finish() {
+                expected = false
+                onDone()
+            }
+        })
+    }
+
+    private fun fail() {
+        expected = false
+        onSignInNeeded()
+    }
+
+    private companion object {
+        const val ID = "session-keeper"
+    }
+}
+```
+</Tab>
+<Tab title="Java">
+```java
+import com.cometchat.chat.core.CometChat;
+import com.cometchat.chat.exceptions.CometChatException;
+import com.cometchat.chat.models.User;
+
+/** Create one in your Application class. Use it from the main thread. */
+public class SessionKeeper {
+    public interface TokenCallback { void onResult(String authTokenOrNull); }
+    public interface TokenSource { void fetch(TokenCallback callback); }
+
+    private static final String ID = "session-keeper";
+
+    private final TokenSource tokens;
+    private final Runnable onSignInNeeded;
+    private boolean expected; // true while this class logs in or out itself
+
+    public SessionKeeper(TokenSource tokens, Runnable onSignInNeeded) {
+        this.tokens = tokens;
+        this.onSignInNeeded = onSignInNeeded;
+    }
+
+    public void start() {
+        CometChat.addLoginListener(ID, new CometChat.LoginListener() {
+            @Override public void loginSuccess(User user) { }
+            @Override public void loginFailure(CometChatException e) { }
+            @Override public void logoutFailure(CometChatException e) { }
+
+            @Override
+            public void logoutSuccess() {
+                if (!expected) logIn();
+            }
+        });
+    }
+
+    public void logIn() {
+        expected = true;
+        tokens.fetch(authToken -> {
+            if (authToken == null) {
+                fail();
+                return;
+            }
+            CometChat.login(authToken, new CometChat.CallbackListener<User>() {
+                @Override
+                public void onSuccess(User user) {
+                    expected = false;
+                }
+
+                // Don't retry here in a loop: a refused token would repeat for ever.
+                @Override
+                public void onError(CometChatException e) {
+                    fail();
+                }
+            });
+        });
+    }
+
+    public void logOut(Runnable onDone) {
+        expected = true;
+        CometChat.logout(new CometChat.CallbackListener<String>() {
+            @Override public void onSuccess(String result) { finish(); }
+            @Override public void onError(CometChatException e) { finish(); }
+
+            private void finish() {
+                expected = false;
+                onDone.run();
+            }
+        });
+    }
+
+    private void fail() {
+        expected = false;
+        onSignInNeeded.run();
+    }
+}
+```
+</Tab>
+</Tabs>
+
+`fetchAuthToken` is your own request to [your server](/sdk/android/v6/server-side-auth-tokens). Call its callback on the main thread.
+
+With offline support on, a session that ends this way also deletes the user's saved chats and unsent messages from the device. The SDK loads the chats again after the new login.
+
+## Method reference
+
+<Accordion title="Signatures and errors">
+
+| Field | Value |
+| --- | --- |
+| Library | `com.cometchat:chat-sdk-android` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/android-v6.json) |
+| Import | `com.cometchat.chat.core.CometChat` |
+| Methods | `CometChat.addLoginListener(String listenerId, LoginListener loginListener)` |
+|  | `CometChat.login(String uid, String apiKey, CallbackListener<User> listener)` |
+|  | `CometChat.login(String authToken, CallbackListener<User> listener)` |
+|  | `CometChat.logout(CallbackListener<String> listener)` |
+|  | `CometChat.removeLoginListener(String listenerId)` |
+| Prerequisites | `CometChat.init()` has succeeded |
+| Errors from the SDK | `CometChat.login()`: `ERROR_API_KEY_NOT_FOUND`, `ERROR_BLANK_AUTHTOKEN`, `ERROR_INVALID_UID`, `ERROR_LOGIN_IN_PROGRESS`, `ERROR_LOGOUT_FAIL`, `ERROR_UID_WITH_SPACE`<br/><br/>The server can send more. See [Error codes](/sdk/android/v6/error-codes) |
+
+</Accordion>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Authentication" icon="key" href="/sdk/android/v6/authentication-overview">
+    Login, logout and error codes
+  </Card>
+  <Card title="All real-time listeners" icon="tower-broadcast" href="/sdk/android/v6/all-real-time-listeners">
+    Every listener of the SDK in one place
+  </Card>
+</CardGroup>
