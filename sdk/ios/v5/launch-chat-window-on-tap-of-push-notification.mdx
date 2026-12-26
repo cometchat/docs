@@ -1,0 +1,136 @@
+---
+title: "Open a chat from a push"
+description: "Take the user to the right chat when they tap a CometChat push notification, also when the app was closed."
+---
+
+A CometChat push says who sent the message and where. Read that when the user taps, then open the chat after the login is ready.
+
+## Read the push
+
+```swift
+import CometChatSDK
+
+struct ChatTarget: Sendable, Equatable {
+    let id: String                              // UID or GUID
+    let type: CometChat.ReceiverType
+    let messageID: Int?
+    let threadID: Int?
+    let user: String?                           // whom the push was for, in a 1:1 chat
+
+    init?(userInfo: [AnyHashable: Any]) {
+        guard userInfo["type"] as? String == "chat",
+              let sender = userInfo["sender"] as? String,
+              let receiver = userInfo["receiver"] as? String else { return nil }
+
+        let isGroup = userInfo["receiverType"] as? String == "group"
+        id = isGroup ? receiver : sender        // in a 1:1 chat the other person is the sender
+        type = isGroup ? .group : .user
+        messageID = (userInfo["tag"] as? String).flatMap(Int.init)
+        threadID = (userInfo["parentId"] as? String).flatMap(Int.init)
+        user = isGroup ? nil : receiver
+    }
+}
+```
+
+## Open the chat
+
+Keep the target until your app has a session, because a tap can start the app:
+
+```swift
+import Observation
+import UIKit
+import UserNotifications
+
+
+
+@MainActor
+@Observable
+final class Router {
+    static let shared = Router()
+    private var waiting: ChatTarget?
+    private var me: String?                     // the user whose session is open
+    var chat: ChatTarget?                       // your navigation shows this chat
+
+    func open(_ target: ChatTarget) {
+        waiting = target
+        showIfReady()
+    }
+
+    /// Call this after `openSession(for:)` returns, and with `nil` when the user logs out.
+    func sessionChanged(to uid: String?) {
+        me = uid
+        if uid == nil { chat = nil }
+        showIfReady()
+    }
+
+    private func showIfReady() {
+        guard let target = waiting, let me else { return }
+        waiting = nil
+        if let user = target.user, user.lowercased() != me.lowercased() { return }
+        chat = target
+    }
+}
+
+final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let userInfo = response.notification.request.content.userInfo
+        if let target = ChatTarget(userInfo: userInfo) {
+            Task { @MainActor in Router.shared.open(target) }
+        }
+        completionHandler()
+    }
+}
+```
+
+- **Set the delegate in `didFinishLaunchingWithOptions`.** If you set it later, the app misses the tap that started it.
+- **Two accounts:** a push for the previous user can still be on the screen after someone else logs in. The code drops it when the UID doesn't match.
+- **Wait for the session.** `loggedInUser` can hold another person's saved login until you have checked it. So the router waits for `sessionChanged(to:)`, which your login code calls after [`openSession(for:)`](/sdk/ios/v5/authentication-overview).
+
+In the chat, load the messages as always, and use `messageID` to scroll to the message. For a push from a thread, `threadID` is the ID of the parent message. See [Threads](/sdk/ios/v5/threaded-messages).
+
+## Don't show a push for the open chat
+
+Implement `userNotificationCenter(_:willPresent:withCompletionHandler:)` in the same delegate. Read a `ChatTarget` from the notification, compare it with the chat on the screen, and pass `[]` when they are the same.
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Prerequisites | A device registered with [`registerPushToken`](/sdk/ios/v5/notifications). |
+| Related | [Notifications](/sdk/ios/v5/notifications) · [SwiftUI and UIKit](/sdk/ios/v5/swiftui-and-uikit) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Call screen from a push" icon="phone" href="/sdk/ios/v5/launch-call-screen-on-tap-of-push-notification">
+    Ring while the app is closed
+  </Card>
+  <Card title="Remove delivered notifications" icon="trash" href="/sdk/ios/v5/remove-delivered-notifications">
+    Clear what the user has read
+  </Card>
+  <Card title="SwiftUI and UIKit" icon="mobile" href="/sdk/ios/v5/swiftui-and-uikit">
+    A complete chat screen
+  </Card>
+  <Card title="Authentication" icon="key" href="/sdk/ios/v5/authentication-overview">
+    Open the session safely
+  </Card>
+</CardGroup>

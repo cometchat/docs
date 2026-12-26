@@ -1,0 +1,136 @@
+---
+title: "Stay in sync"
+description: "Load what changed while the device was offline, and handle cache resets."
+---
+
+After a time offline, the SDK catches up by itself with [offline support](/sdk/ios/v5/offline-enable) on. It first loads the conversation list, then every message that arrived or changed, and stores them in the cache. Your part is to put the result on the screen.
+
+## Show what arrived
+
+These messages come through `offlineEvents()`, **not** through `messageEvents()`:
+
+```swift
+for await event in CometChat.offlineEvents() {
+    switch event {
+    case .conversationSyncCompleted(let conversations):
+        render(conversations)                 // the newest page of the chat list
+    case .messageSyncCompleted(let messages, let outcome):
+        append(messages)                      // new and changed messages
+        if outcome == .partial { await reload() }
+    case .resyncRequired:
+        await reload()
+    default:
+        break
+    }
+}
+```
+
+Match messages by `id`: replace one you already show, and add the others.
+
+A simpler way that is right for most chat screens: when `.messageSyncCompleted` comes, load the open chat again with `.cacheOnly`. The cache is up to date then, and it costs no request:
+
+```swift
+for await event in CometChat.offlineEvents() {
+    if case .messageSyncCompleted = event {
+        let request = MessagesRequest.MessageRequestBuilder().set(uid: "cometchat-uid-2").set(limit: 50).build()
+        for try await page in request.fetchPrevious(policy: .cacheOnly) { render(page.messages) }
+    }
+}
+```
+
+Create a new request for each reload, as here. A request that has already loaded a page continues with the next older one.
+
+| Outcome | Meaning |
+| --- | --- |
+| `.caughtUp` | The cache has everything |
+| `.partial` | More changes are waiting than one run loads (1,000). The next run continues |
+| `.failed` | It was stopped. The next reconnect tries again |
+
+The first login on a device has nothing to catch up with, so only the conversation list is loaded.
+
+## Sync now
+
+For a "pull to refresh":
+
+```swift
+do {
+    let outcome = try await CometChat.forceSyncNow()
+    print(outcome == .caughtUp ? "Up to date" : "More to come")
+} catch let error as CometChatError where error.code == .offlineSyncInProgress || error.code == .offlineSyncCooldown {
+    // A sync is running, or one started less than 10 seconds ago. Nothing to do.
+}
+```
+
+It doesn't send waiting messages. `getSyncState()` is `.syncing` while a run is active, and `getLastSyncTimestamp()` gives the time of the last one in seconds.
+
+## Clear the cache
+
+```swift
+let discarded = try await CometChat.clearOfflineCache()
+print("\(discarded.count) unsent messages were removed too")
+```
+
+The user stays logged in. You don't need it for a logout: that clears the cache itself. `getCacheSize()` gives the size in bytes, for a storage screen in your settings.
+
+## When the cache is rebuilt
+
+If the cache can't be opened, the SDK deletes it, starts an empty one and tells you:
+
+```swift
+for await event in CometChat.offlineEvents() {
+    if case .cacheReset(let reason, let lost) = event {
+        if lost != 0 { show("Some messages that weren't sent were lost", reason) }
+        await reload()
+    }
+}
+```
+
+`lost` is `-1` when the SDK couldn't count them.
+
+| Case | Description |
+| --- | --- |
+| `.keyLost` | The key was gone from the Keychain. |
+| `.wrongKey` | The key didn't open the cache. |
+| `.corrupted` | The file was damaged. |
+| `.escalated` | The cache failed to open several times for an unknown reason. |
+| `.encryptionChanged` | Your app turned encryption on or off. |
+| `.schemaReset` | A newer version of the SDK wrote the cache, for example after the user went back to an older app version. |
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Methods | `CometChat.offlineEvents()`: `static func offlineEvents() -> AsyncStream<OfflineEvent>` |
+|  | `CometChat.forceSyncNow()`: `static func forceSyncNow() async throws -> OfflineSyncOutcome` |
+|  | `CometChat.getSyncState()`: `static func getSyncState() async -> CometChat.SyncState` |
+|  | `CometChat.getLastSyncTimestamp()`: `static func getLastSyncTimestamp() async -> Int` |
+|  | `CometChat.clearOfflineCache()`: `static func clearOfflineCache() async throws -> [String]` |
+|  | `CometChat.getCacheSize()`: `static func getCacheSize() async -> Int64` |
+| Returns | `CometChat.offlineEvents()`: `AsyncStream<OfflineEvent>`. The offline layer's events, until the iterating task ends or the session ends. The subscription is made when the call returns: every event published after that is delivered. Before `initialize` the stream finishes at once.<br/><br/>`CometChat.forceSyncNow()`: `OfflineSyncOutcome`. Runs a catch-up sweep now and returns its outcome (the sweep's events arrive on `offlineEvents()`). Never an outbox flush.<br/><br/>`CometChat.getSyncState()`: `CometChat.SyncState`. `.syncing` while a catch-up sweep runs, `.idle` otherwise; always `.idle` while offline is not active (`isOfflineEnabled()`).<br/><br/>`CometChat.getLastSyncTimestamp()`: `Int`. The server time (epoch seconds) of the last sweep; 0 if none.<br/><br/>`CometChat.clearOfflineCache()`: `[String]`. Empties the user's offline cache in place. Each unsent send ends `.discarded`. A no-op unless offline is active. Returns the discarded local ids.<br/><br/>`CometChat.getCacheSize()`: `Int64`. The current user's offline cache on disk, in bytes: every file of their store (the database and its journal) and their media. A physical size, so it can read above the logical `OfflineSettings.maxStorageSize`, which counts cached content. `0` while offline is not active. Walks the user's directories off the caller's thread. |
+| Prerequisites | Offline support is on and a user is logged in. |
+| Errors | `CometChat.forceSyncNow()`: `.notInitialized`, `.notLoggedIn`, `.offlineDisabled`, `.offlineSyncInProgress`, `.offlineSyncCooldown`.<br/><br/>`forceSyncNow` throws `.offlineDisabled`, `.offlineSyncInProgress`, `.offlineSyncCooldown` or `.notLoggedIn`. See [Error codes](/sdk/ios/v5/error-codes).<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](/sdk/ios/v5/error-codes). |
+| Related | [Offline events](/sdk/ios/v5/offline-events) · [Connection status](/sdk/ios/v5/connection-status) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Show cached data" icon="database" href="/sdk/ios/v5/offline-cached-data">
+    Read from the cache
+  </Card>
+  <Card title="Send while offline" icon="paper-plane" href="/sdk/ios/v5/offline-send">
+    Waiting and failed messages
+  </Card>
+  <Card title="Connection status" icon="wifi" href="/sdk/ios/v5/connection-status">
+    Catch up without offline support
+  </Card>
+  <Card title="Offline events" icon="bell" href="/sdk/ios/v5/offline-events">
+    Every event
+  </Card>
+</CardGroup>

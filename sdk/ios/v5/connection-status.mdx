@@ -1,0 +1,138 @@
+---
+title: "Connection status"
+description: "Read the CometChat iOS SDK's connection status, follow connection events, and show an offline banner that recovers by itself."
+---
+
+The SDK keeps one WebSocket open for live events. This page shows how to read its state and how to tell the user when it is down.
+
+## Read the status now
+
+```swift
+let status = await CometChat.connectionStatus
+if status != .connected { showOfflineBanner() }
+```
+
+| Case | Description |
+| --- | --- |
+| `.connecting` | The SDK is opening the connection. |
+| `.connected` | Live events are arriving. |
+| `.disconnected` | There is no connection. In automatic mode the SDK keeps trying. |
+| `.onfeatureThrottled` | The server throttled a realtime feature (`ConnectionEvent.featureThrottled`). |
+
+The status is `.disconnected` before `initialize` and before login. Between two reconnect attempts it is `.disconnected` too.
+
+## Follow changes
+
+`connectionEvents()` yields an event for every change:
+
+```swift
+import SwiftUI
+import CometChatSDK
+
+@MainActor @Observable
+final class ConnectionModel {
+    private(set) var isOffline = false
+
+    func observe() async {
+        let events = CometChat.connectionEvents()               // 1. subscribe
+        isOffline = await CometChat.connectionStatus != .connected   // 2. then read the status now
+        for await event in events {                             // 3. then follow
+            switch event {
+            case .connected:
+                isOffline = false
+            case .disconnected, .connectionError:
+                isOffline = true
+            default:
+                break
+            }
+        }
+    }
+}
+
+struct OfflineBanner: View {
+    @State private var model = ConnectionModel()
+
+    var body: some View {
+        Text("Waiting for network…")
+            .opacity(model.isOffline ? 1 : 0)
+            .task { await model.observe() }
+    }
+}
+```
+
+Subscribing before the read matters. The other way round, a change between the two lines would be missed.
+
+| Case | Description |
+| --- | --- |
+| `.connecting` | The SDK started to connect. |
+| `.connected` | Connected. After a gap, catch up as shown below. |
+| `.featureThrottled` | Connected, but the server has turned some live features down. |
+| `.disconnected` | The connection closed. |
+| `.connectionError(CometChatError)` | An attempt failed. The SDK tries again by itself in automatic mode. |
+| `.resyncRequired` | Your loop fell too far behind and events were dropped. Read `CometChat.connectionStatus` again. |
+
+## Catch up after a lost connection
+
+Events that happened while the socket was down are not sent again. When `.connected` arrives after a gap, load what each screen shows again. For an open chat, that is what came after the last message on the screen:
+
+```swift
+func loadMissed(after lastMessageID: Int) async throws -> [any BaseMessage] {
+    let request = MessagesRequest.MessageRequestBuilder()
+        .set(uid: "cometchat-uid-2")
+        .set(messageID: lastMessageID)
+        .set(limit: 50)
+        .build()
+    var missed: [any BaseMessage] = []
+    for try await page in request.pages(.next) { missed += page }
+    return missed
+}
+```
+
+This returns new messages. Edits, deletes and receipts of older messages are changes to rows you already have, so refetch the visible page to bring those in too. With [offline support](/sdk/ios/v5/offline-sync) on, the SDK catches up for you and you can read the cache instead.
+
+## What the SDK does by itself
+
+- It reconnects at once after a drop, then waits longer between attempts: up to 1, 2, 4, 8, 16 and then 30 seconds. There is no limit on attempts.
+- While the device has no network it waits, and connects when the network comes back.
+- In the background it closes the socket, and opens it again in the foreground. See [Connection behaviour](/sdk/ios/v5/web-socket-connection-behaviour).
+
+A revoked token stops the reconnecting and ends the session.
+
+## Feature throttling
+
+`.featureThrottled` means the connection works, but the server has turned some live features down for the moment, such as presence or typing. Don't show an error. Sending and fetching still work.
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Methods | `CometChat.connectionStatus`: `static var connectionStatus: CometChat.ConnectionStatus` |
+|  | `CometChat.connectionEvents()`: `static func connectionEvents() -> AsyncStream<ConnectionEvent>` |
+| Returns | `CometChat.connectionStatus`: `CometChat.ConnectionStatus`. The realtime connection's state now. `.disconnected` before `initialize`. For changes, iterate `connectionEvents()`.<br/><br/>`CometChat.connectionEvents()`: `AsyncStream<ConnectionEvent>`. Starts with the current state when one is known. |
+| Prerequisites | The SDK is initialized. The connection opens once a user is logged in. |
+| Errors | Neither throws. Connection problems arrive as `.connectionError`. |
+| Related | [Connection behaviour](/sdk/ios/v5/web-socket-connection-behaviour) · [Manage the connection yourself](/sdk/ios/v5/managing-web-socket-connections-manually) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Connection behaviour" icon="plug" href="/sdk/ios/v5/web-socket-connection-behaviour">
+    What happens at login, in the background and on return
+  </Card>
+  <Card title="Manual connections" icon="sliders" href="/sdk/ios/v5/managing-web-socket-connections-manually">
+    Decide yourself when to connect
+  </Card>
+  <Card title="All real-time events" icon="tower-broadcast" href="/sdk/ios/v5/all-real-time-events">
+    Every stream the SDK has
+  </Card>
+  <Card title="Offline support" icon="database" href="/sdk/ios/v5/offline-overview">
+    Show chats without a connection
+  </Card>
+</CardGroup>

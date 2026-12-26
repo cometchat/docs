@@ -1,0 +1,237 @@
+---
+title: "Push notifications"
+sidebarTitle: "Tokens, preferences and mute"
+description: "Register an APNs or FCM token, change the user's notification preferences, mute conversations and set the time zone."
+---
+
+CometChat sends the pushes. Your app asks iOS for a token and registers it for the logged-in user:
+
+```swift
+try await CometChatNotifications.registerPushToken(
+    pushToken: "APNS_TOKEN",
+    platform: .apnsIOSDevice,
+    providerId: "PROVIDER_ID"          // from the dashboard
+)
+```
+
+Your APNs key, the provider and the push templates are set up in the dashboard. Follow [iOS APNs setup](/notifications/ios-apns-push-notifications) for those steps, and use the code on this page: that guide's code is for v4.
+
+<Note>
+**The [Push Notifications SDK](/notifications/ios-push-notifications-sdk) with v5:** its **Core** and **Calls** products don't use the Chat SDK, so you can ring calls with them. Its **Chat** product brings in Chat SDK v4. Don't add that product to an app on v5 until its release notes say that it supports v5.
+</Note>
+
+## Prepare the app
+
+1. In **Signing & Capabilities**, add **Push Notifications**.
+2. In the CometChat dashboard, turn on push notifications and add an APNs provider. Note its provider ID.
+3. Match the provider to the build: a build run from Xcode gets a sandbox token, TestFlight and the App Store get production tokens.
+
+## Register the token
+
+Ask for permission when the user understands why, then ask iOS for the token. iOS hands it to the app delegate:
+
+```swift
+import UIKit
+import UserNotifications
+import CometChatSDK
+
+@MainActor
+final class PushTokens {
+    static let shared = PushTokens()
+    private var token: String?
+    private var sessionIsOpen = false
+
+    /// Call this after your login code has finished.
+    func start() async {
+        sessionIsOpen = true
+        let options: UNAuthorizationOptions = [.alert, .badge, .sound]
+        let allowed = try? await UNUserNotificationCenter.current().requestAuthorization(options: options)
+        guard allowed == true else { return }
+        UIApplication.shared.registerForRemoteNotifications()
+        await register()
+    }
+
+    /// iOS gives a token at every launch. It can change.
+    func received(_ deviceToken: Data) async {
+        token = deviceToken.map { String(format: "%02x", $0) }.joined()
+        await register()
+    }
+
+    /// Call this before `logout()`.
+    func stop() async {
+        sessionIsOpen = false
+        _ = try? await CometChatNotifications.unregisterPushToken()
+    }
+
+    private func register() async {
+        guard let token, sessionIsOpen else { return }
+        do {
+            try await CometChatNotifications.registerPushToken(
+                pushToken: token,
+                platform: .apnsIOSDevice,
+                providerId: "PROVIDER_ID"
+            )
+        } catch {
+            print("Push registration failed: \(error)")
+        }
+    }
+}
+
+final class AppDelegate: UIResponder, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        Task { await PushTokens.shared.received(deviceToken) }
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: Error
+    ) {
+        print("No push token: \(error.localizedDescription)")
+    }
+}
+```
+
+The token and the login can come in either order, so this code registers when it has both. Call `start()` after [`openSession(for:)`](/sdk/ios/v5/authentication-overview) returns, at every launch. Don't register just because `loggedInUser` isn't `nil`: until you have checked, the saved login can be another person's, and this device would then get their pushes.
+
+| Platform | Token |
+| --- | --- |
+| `.apnsIOSDevice` | The APNs token for alerts, as above |
+| `.apnsIOSVoIP` | The PushKit token for calls. See [Call screen from a push](/sdk/ios/v5/launch-call-screen-on-tap-of-push-notification) |
+| `.fcmIOS` | The token from Firebase Messaging, if you send through FCM |
+
+The `Flutter` cases are for CometChat's Flutter SDK.
+
+## Log out
+
+```swift
+_ = try? await CometChatNotifications.unregisterPushToken()      // or PushTokens.shared.stop()
+try await CometChat.logout()
+```
+
+Unregister **before** you log out, while the session can still make the request. Otherwise the device can keep getting the old user's pushes.
+
+## Handle a push
+
+| You want to | Page |
+| --- | --- |
+| Mark the message as delivered | [Mark as delivered from a push](/sdk/ios/v5/marking-delivered-with-push-notification) |
+| Open the chat when the user taps | [Open a chat from a push](/sdk/ios/v5/launch-chat-window-on-tap-of-push-notification) |
+| Ring for a call | [Call screen from a push](/sdk/ios/v5/launch-call-screen-on-tap-of-push-notification) |
+| Show an unread badge | [Badge count](/sdk/ios/v5/increment-app-icon-badge-count) |
+| Clear read notifications | [Remove delivered notifications](/sdk/ios/v5/remove-delivered-notifications) |
+
+## Notification preferences
+
+These calls let a user choose what notifies them. [Notification preferences](/notifications/preferences) explains each one, and which of them your dashboard lets users change.
+
+```swift
+let current = try await CometChatNotifications.fetchPreferences()
+print(current.groupPreferences?.messagesPreference as Any)
+
+var groups = CometChatNotifications.GroupPreferences()
+groups.set(messagesPreference: .SUBSCRIBE_TO_MENTIONS)
+groups.set(memberJoinedPreference: .DONT_SUBSCRIBE)
+
+var changes = CometChatNotifications.NotificationPreferences()
+changes.set(groupPreferences: groups)
+
+let saved = try await CometChatNotifications.updatePreferences(changes)
+```
+
+Only what you set is sent; the rest stays as it was. Show the values of `saved`, not the ones you sent: a preference that users may not change keeps its old value without an error.
+
+| Part | Preferences | Values |
+| --- | --- | --- |
+| `oneOnOnePreferences`, `groupPreferences` | `messagesPreference` | `.DONT_SUBSCRIBE`, `.SUBSCRIBE_TO_ALL`, `.SUBSCRIBE_TO_MENTIONS` |
+| | `repliesPreference` | The same, and `.SUBSCRIBE_TO_SUBSCRIBED_THREADS` |
+| | `quotedRepliesPreference` | As messages, and `.SUBSCRIBE_TO_QUOTES_ON_OWN_MESSAGES` |
+| | `reactionsPreference` | `.DONT_SUBSCRIBE`, `.SUBSCRIBE_TO_REACTIONS_ON_OWN_MESSAGES`, `.SUBSCRIBE_TO_REACTIONS_ON_ALL_MESSAGES` |
+| `groupPreferences` | `memberAddedPreference`, `memberJoinedPreference`, `memberLeftPreference`, `memberKickedPreference`, `memberBannedPreference`, `memberUnbannedPreference`, `memberScopeChangedPreference` | `.SUBSCRIBE`, `.DONT_SUBSCRIBE` |
+| `mutePreferences` | `DNDPreference`, `schedulePreference` | See below |
+| `usePrivacyTemplate` | Its own setting, not a group | `true` uses your [privacy template](/notifications/templates-and-sounds), which leaves the message text out |
+
+`resetPreferences()` goes back to your dashboard's defaults and returns them.
+
+### Do not disturb and quiet hours
+
+```swift
+var mute = CometChatNotifications.MutePreferences()
+mute.set(DNDPreference: .DISABLED)
+mute.setScheduleFor(
+    day: .MONDAY,
+    schedule: CometChatNotifications.DaySchedule(from: 900, to: 1800, dnd: false)
+)
+
+var changes = CometChatNotifications.NotificationPreferences()
+changes.set(mutePreferences: mute)
+try await CometChatNotifications.updatePreferences(changes)
+```
+
+`from` and `to` are times as numbers from `0` to `2359`: `900` is 9:00. Notifications arrive between them. `dnd: true` silences the whole day. The times are in the user's time zone:
+
+```swift
+try await CometChatNotifications.updateTimezone(.current)
+let zone = try await CometChatNotifications.getTimezone()
+```
+
+## Mute conversations
+
+```swift
+let tomorrow = Int(Date().addingTimeInterval(24 * 60 * 60).timeIntervalSince1970 * 1000)
+
+try await CometChatNotifications.muteConversations([
+    MutedConversation(id: "cometchat-guid-1", type: .group, until: tomorrow),
+    MutedConversation(id: "cometchat-uid-2", type: .oneOnOne)
+])
+
+let muted = try await CometChatNotifications.getMutedConversations()
+try await CometChatNotifications.unmuteConversations(muted)
+```
+
+`until` is in **milliseconds**. Leave it out to mute until the user unmutes. The `id` is the UID or GUID, not the conversation ID. Muting stops the notifications only: messages still arrive in the app.
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | [Swift package](https://github.com/cometchat/chat-sdk-ios) `chat-sdk-ios`, product `CometChatSDK` · `import CometChatSDK` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/ios-v5.json) |
+| Methods | `CometChatNotifications.registerPushToken(pushToken:platform:providerId:)`: `static func registerPushToken(pushToken: String, platform: PushPlatform, providerId: String? = nil) async throws -> String` |
+|  | `CometChatNotifications.unregisterPushToken()`: `static func unregisterPushToken() async throws -> String` |
+|  | `CometChatNotifications.fetchPreferences()`: `static func fetchPreferences() async throws -> CometChatNotifications.NotificationPreferences` |
+|  | `CometChatNotifications.updatePreferences(_:)`: `static func updatePreferences(_ preferences: CometChatNotifications.NotificationPreferences) async throws -> CometChatNotifications.NotificationPreferences` |
+|  | `CometChatNotifications.resetPreferences()`: `static func resetPreferences() async throws -> CometChatNotifications.NotificationPreferences` |
+|  | `CometChatNotifications.muteConversations(_:)`: `static func muteConversations(_ conversations: [MutedConversation]) async throws -> String` |
+|  | `CometChatNotifications.unmuteConversations(_:)`: `static func unmuteConversations(_ conversations: [MutedConversation]) async throws -> String` |
+|  | `CometChatNotifications.getMutedConversations()`: `static func getMutedConversations() async throws -> [MutedConversation]` |
+|  | `CometChatNotifications.updateTimezone(_:)`: `static func updateTimezone(_ timezone: TimeZone) async throws -> String` |
+|  | `CometChatNotifications.getTimezone()`: `static func getTimezone() async throws -> TimeZone` |
+| Returns | `CometChatNotifications.registerPushToken(pushToken:platform:providerId:)`: `String`. Logout unregisters it again.<br/><br/>`CometChatNotifications.unregisterPushToken()`: `String`.<br/><br/>`CometChatNotifications.fetchPreferences()`: `CometChatNotifications.NotificationPreferences`. The user's stored notification preferences.<br/><br/>`CometChatNotifications.updatePreferences(_:)`: `CometChatNotifications.NotificationPreferences`. Sends only the parts of `preferences` that are set, so everything else stays as stored. Returns every stored preference after the change.<br/><br/>`CometChatNotifications.resetPreferences()`: `CometChatNotifications.NotificationPreferences`. Back to the app's defaults. Returns them.<br/><br/>`CometChatNotifications.muteConversations(_:)`: `String`.<br/><br/>`CometChatNotifications.unmuteConversations(_:)`: `String`.<br/><br/>`CometChatNotifications.getMutedConversations()`: `[MutedConversation]`.<br/><br/>`CometChatNotifications.updateTimezone(_:)`: `String`.<br/><br/>`CometChatNotifications.getTimezone()`: `TimeZone`. |
+| Prerequisites | Push notifications and a provider are set up in the dashboard, and a user is logged in. |
+| Errors | `CometChatNotifications.registerPushToken(pushToken:platform:providerId:)`: `.invalidFCMToken` (empty token), `.unsuccessTokenRegister` (the server said no).<br/><br/>`CometChatNotifications.unregisterPushToken()`: `.unsuccessTokenUnregister`.<br/><br/>`CometChatNotifications.fetchPreferences()`: `.notLoggedIn`, server and transport errors.<br/><br/>`CometChatNotifications.updatePreferences(_:)`: `.notLoggedIn`, server and transport errors.<br/><br/>`CometChatNotifications.resetPreferences()`: `.notLoggedIn`, server and transport errors.<br/><br/>`CometChatNotifications.muteConversations(_:)`: `.arrayIsEmpty`.<br/><br/>`CometChatNotifications.unmuteConversations(_:)`: `.arrayIsEmpty`.<br/><br/>`CometChatNotifications.updateTimezone(_:)`: `.unsuccessTimezonePreference` when the server does not confirm it.<br/><br/>`CometChatNotifications.getTimezone()`: `.unsuccessTimezonePreference` when the server has none or an unknown one.<br/><br/>`.invalidFCMToken` for an empty token of any kind, `.arrayIsEmpty` when there is nothing to mute, `.notLoggedIn`, and network and server errors.<br/><br/>A call that throws gives a `CometChatError`, or `CancellationError` when its task is cancelled. See [Error codes](/sdk/ios/v5/error-codes). |
+| Related | [Notification preferences](/notifications/preferences) · [iOS APNs setup](/notifications/ios-apns-push-notifications) |
+
+</Accordion>
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Mark as delivered" icon="check-double" href="/sdk/ios/v5/marking-delivered-with-push-notification">
+    Delivery receipts from a push
+  </Card>
+  <Card title="Open a chat from a push" icon="message" href="/sdk/ios/v5/launch-chat-window-on-tap-of-push-notification">
+    Go to the right chat on a tap
+  </Card>
+  <Card title="App extensions" icon="puzzle-piece" href="/sdk/ios/v5/app-extensions">
+    Set up the Notification Service Extension
+  </Card>
+  <Card title="Campaigns" icon="bullhorn" href="/sdk/ios/v5/campaigns">
+    An in-app feed of announcements
+  </Card>
+</CardGroup>

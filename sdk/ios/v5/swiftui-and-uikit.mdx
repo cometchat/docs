@@ -1,0 +1,257 @@
+---
+title: "SwiftUI and UIKit"
+description: "Build a working chat screen in SwiftUI or UIKit: load history, follow live events, send, and recover after a lost connection."
+---
+
+The SDK has no UI. This page shows one small model that drives a chat screen, and the same model used from SwiftUI and from UIKit. Copy it and grow it from there.
+
+## The chat model
+
+The model keeps the rows of one conversation. Every message goes through `upsert`, whether it was fetched, received or sent, so a message can never appear twice.
+
+```swift
+import Observation
+import CometChatSDK
+
+@MainActor @Observable
+final class ChatModel {
+    private(set) var messages: [any BaseMessage] = []   // oldest first
+    private(set) var failed: Set<String> = []           // muids of sends that failed
+
+    let peerUID: String
+    private var history: MessagesRequest
+
+    init(peerUID: String) {
+        self.peerUID = peerUID
+        history = Self.makeRequest(peerUID)
+    }
+
+    private static func makeRequest(_ uid: String) -> MessagesRequest {
+        MessagesRequest.MessageRequestBuilder()
+            .set(uid: uid)
+            .hideReplies(hide: true)
+            .set(limit: 30)
+            .build()
+    }
+
+    // MARK: Load
+
+    /// Runs until its task is cancelled. Take the stream first, then fetch, so nothing is missed in between.
+    func run() async {
+        let events = CometChat.messageEvents()
+        await loadOlder()
+        for await event in events { await handle(event) }
+    }
+
+    /// Also call this when the user scrolls to the top.
+    func loadOlder() async {
+        do {
+            let page = try await history.fetchPrevious()
+            for message in page.reversed() where index(of: message) == nil {
+                messages.insert(message, at: 0)
+            }
+        } catch {
+            print("Could not load messages: \(error)")
+        }
+    }
+
+    /// Loads the newest page again: after a lost connection, or when events were dropped.
+    func refresh() async {
+        history = Self.makeRequest(peerUID)
+        guard let page = try? await history.fetchPrevious() else { return }
+        // Keep what isn't on the page: unsent messages, and those that came while it was loading.
+        let newest = page.last?.id ?? 0
+        let kept = messages.filter { row in
+            (row.id == 0 || row.id > newest) && !page.contains { $0.stableId == row.stableId }
+        }
+        messages = page + kept
+    }
+
+    // MARK: Live events
+
+    private func handle(_ event: MessageEvent) async {
+        switch event {
+        case .textMessageReceived(let message):
+            receive(message)
+        case .mediaMessageReceived(let message):
+            receive(message)
+        case .customMessageReceived(let message):
+            receive(message)
+        case .interactiveMessageReceived(let message):
+            receive(message)
+        case .messageReceived(let message), .messageEdited(let message), .messageDeleted(let message):
+            receive(message)
+        case .messagePending(let message):
+            receive(message)
+        case .messageSent(let message, replacingMuid: let muid):
+            failed.remove(muid)
+            receive(message)
+        case .messageFailed(muid: let muid, _):
+            failed.insert(muid)
+        case .resyncRequired:
+            await refresh()
+        default:
+            break
+        }
+    }
+
+    private func receive(_ message: any BaseMessage) {
+        let isThisChat = message.receiverType == .user
+            && (message.senderUid == peerUID || message.receiverUid == peerUID)
+        guard isThisChat, message.parentMessageId == 0 else { return }
+        if let row = index(of: message) {
+            messages[row] = message
+        } else {
+            messages.append(message)
+        }
+    }
+
+    private func index(of message: any BaseMessage) -> Int? {
+        messages.firstIndex { $0.stableId == message.stableId || ($0.id != 0 && $0.id == message.id) }
+    }
+
+    // MARK: Send
+
+    /// The row appears through `.messagePending`, and is replaced by the server's copy on `.messageSent`.
+    func send(_ text: String) {
+        _ = CometChat.enqueue(TextMessage(receiverUid: peerUID, text: text, receiverType: .user))
+    }
+}
+```
+
+Three details are worth knowing:
+
+- **`stableId`** is the same for a message before and after the server accepts it. Use it as the row's identity. A message's `id` is `0` until then.
+- **`enqueue`** doesn't wait. The SDK reports what happens to the send on the message stream, so a message sent from another screen shows up here too.
+- **Edits and deletes** arrive as the full updated message, so replacing the row is enough. A deleted message has `deletedAt` set: draw it as "This message was deleted", or filter it out.
+
+For a group, use `set(guid:)` in the request, and `message.receiverType == .group && message.receiverUid == guid` in the check.
+
+## SwiftUI
+
+```swift
+import SwiftUI
+import Observation
+import CometChatSDK
+
+struct ChatView: View {
+    @State private var model: ChatModel
+    @State private var text = ""
+
+    init(peerUID: String) {
+        _model = State(initialValue: ChatModel(peerUID: peerUID))
+    }
+
+    var body: some View {
+        VStack {
+            List {
+                ForEach(model.messages, id: \.stableId) { message in
+                    MessageRow(message: message, failed: model.failed.contains(message.muid))
+                }
+            }
+            HStack {
+                TextField("Message", text: $text)
+                Button("Send") {
+                    model.send(text)
+                    text = ""
+                }
+                .disabled(text.isEmpty)
+            }
+        }
+        .task { await model.run() }
+        .task {
+            for await event in CometChat.connectionEvents() {
+                if event == .connected { await model.refresh() }
+            }
+        }
+    }
+}
+
+struct MessageRow: View {
+    let message: any BaseMessage
+    let failed: Bool
+
+    var body: some View {
+        HStack {
+            Text(label)
+            if failed { Text("Not sent") }
+        }
+    }
+
+    private var label: String {
+        if message.deletedAt > 0 { return "This message was deleted" }
+        switch message {
+        case let text as TextMessage: return text.text
+        case let media as MediaMessage: return media.attachment?.fileName ?? "File"
+        default: return "Unsupported message"
+        }
+    }
+}
+```
+
+`.task` cancels its work when the view goes away, and that ends both subscriptions. There is nothing to remove.
+
+<Note>
+Both SwiftUI and the SDK have a type called `Group`. In a file that imports both, write `CometChatSDK.Group` or `SwiftUI.Group`.
+</Note>
+
+## UIKit
+
+Use the same model. Hold the tasks yourself: start them when the screen appears, and cancel them when it goes away.
+
+```swift
+import UIKit
+import CometChatSDK
+
+final class ChatViewController: UIViewController {
+    private let model = ChatModel(peerUID: "cometchat-uid-2")
+    private var tasks: [Task<Void, Never>] = []
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        let model = model
+        tasks = [
+            Task { await model.run() },
+            Task {
+                for await event in CometChat.connectionEvents() where event == .connected {
+                    await model.refresh()
+                }
+            }
+        ]
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        tasks.forEach { $0.cancel() }
+        tasks = []
+    }
+}
+```
+
+The model is `@Observable`, so draw your table or collection view from it with `withObservationTracking`, or give the model a closure that it calls after every change.
+
+## Where to put the SDK in your app
+
+- **Initialize once,** at the top of the app, before any screen that uses chat. See [Setup](/sdk/ios/v5/setup#initialize-the-sdk).
+- **Open the session once,** after your own login, and show chat screens only then. [Authentication](/sdk/ios/v5/authentication-overview#open-the-session) has a function that also checks a saved login.
+- **Subscribe in each screen.** Streams are cheap, and each screen's subscription ends with it.
+- **Start again after a login.** Message streams end at logout, so build the chat screens new for the next user.
+
+---
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Send a message" icon="paper-plane" href="/sdk/ios/v5/send-message">
+    Media, custom data and send status
+  </Card>
+  <Card title="Receive messages" icon="inbox" href="/sdk/ios/v5/receive-message">
+    Live messages, history and missed ones
+  </Card>
+  <Card title="Connection status" icon="signal" href="/sdk/ios/v5/connection-status">
+    Offline banner and catching up
+  </Card>
+  <Card title="Retrieve conversations" icon="comments" href="/sdk/ios/v5/retrieve-conversations">
+    Build the chat list
+  </Card>
+</CardGroup>
