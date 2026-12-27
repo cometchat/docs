@@ -1,21 +1,21 @@
 ---
 title: "Threaded Messages"
 sidebarTitle: "Threaded Messages"
-description: "Add threaded messages in CometChat Android UI Kit with parent message context, reply views, composers, and thread navigation."
+description: "Implement threaded replies so users can respond to specific messages in a focused sub-conversation."
 ---
 
 <Accordion title="AI Integration Quick Reference">
 
 | Field | Value |
 | --- | --- |
-| Package | `com.cometchat:chat-uikit-android` |
+| Packages | `com.cometchat:chatuikit-kotlin-android` · `com.cometchat:chatuikit-compose-android` |
 | Key components | `CometChatThreadHeader`, `CometChatMessageList`, `CometChatMessageComposer` |
 | Purpose | Implement threaded replies so users can respond to specific messages in a focused sub-conversation. |
 | Related | [Threaded Messages Header](/ui-kit/android/threaded-messages-header), [Message List](/ui-kit/android/message-list), [Message Composer](/ui-kit/android/message-composer), [All Guides](/ui-kit/android/guide-overview) |
 
 </Accordion>
 
-Implement threaded replies in your Android chat app using CometChat’s UI Kit, enabling users to reply to specific messages in a focused sub-conversation.
+Implement threaded replies in your Android chat app using CometChat's UI Kit, enabling users to reply to specific messages in a focused sub-conversation.
 
 ## Overview
 
@@ -30,10 +30,10 @@ Users tap a message → open thread screen → view parent message + replies →
 ## Prerequisites
 
 - Android project in Android Studio.  
-- CometChat Android UI Kit v5 added to your `build.gradle`.  
+- CometChat Android UI Kit v6 (`com.cometchat:chatuikit-kotlin-android` or `com.cometchat:chatuikit-compose-android`) added to your `build.gradle`.  
 - Valid CometChat **App ID**, **Auth Key**, and **Region** initialized.  
 - `<uses-permission android:name="android.permission.INTERNET"/>` in `AndroidManifest.xml`.  
-- Logged-in user via `CometChat.login()`.  
+- Logged-in user via `CometChatUIKit.login()`.  
 - Existing `MessagesActivity` using `CometChatMessageList`.
 
 ## Components
@@ -43,10 +43,9 @@ Users tap a message → open thread screen → view parent message + replies →
 | `activity_thread_message.xml` | Defines thread UI: header, message list, composer, unblock. |
 | `ThreadMessageActivity`    | Hosts thread screen; initializes UI & ViewModel.             |
 | `ThreadMessageViewModel`   | Fetches parent message & thread replies; manages state.       |
-| `CometChatMessageList`     | Displays threaded replies when given parent message ID.      |
-| `CometChatMessageComposer` | Composes and sends replies with `parentMessageId`.           |
-| `CometChatMessageOption`   | Defines “Message Privately” in message context menus.        |
-| `UserDetailActivity`       | Handles blocked-user UI; hides composer & shows unblock.     |
+| `CometChatMessageList`     | Displays threaded replies when given parent message ID **and** the conversation target (`user`/`group`). |
+| `CometChatMessageComposer` | Composes and sends replies with `parentMessageId` **and** the same target — without it replies never send. |
+| `CometChatThreadHeader`    | Displays the parent message context at the top of the thread.|
 
 ## Integration Steps
 
@@ -61,12 +60,12 @@ Create `res/layout/activity_thread_message.xml`:
     android:layout_height="match_parent"
     android:orientation="vertical">
 
-    <com.cometchat.chatuikit.threadheader.CometChatThreadHeader
+    <com.cometchat.uikit.kotlin.presentation.threadheader.ui.CometChatThreadHeader
         android:id="@+id/threadHeader"
         android:layout_width="match_parent"
         android:layout_height="wrap_content" />
 
-    <com.cometchat.chatuikit.messagelist.CometChatMessageList
+    <com.cometchat.uikit.kotlin.presentation.messagelist.ui.CometChatMessageList
         android:id="@+id/threadMessageList"
         android:layout_width="match_parent"
         android:layout_height="0dp"
@@ -87,7 +86,7 @@ Create `res/layout/activity_thread_message.xml`:
             android:text="Unblock" />
     </LinearLayout>
 
-    <com.cometchat.chatuikit.messagecomposer.CometChatMessageComposer
+    <com.cometchat.uikit.kotlin.presentation.messagecomposer.ui.CometChatMessageComposer
         android:id="@+id/threadComposer"
         android:layout_width="match_parent"
         android:layout_height="wrap_content" />
@@ -95,16 +94,17 @@ Create `res/layout/activity_thread_message.xml`:
 </LinearLayout>
 ```
 
-**File reference:**  
-[`activity_thread_message.xml`](https://github.com/cometchat/cometchat-uikit-android/blob/v5/sample-app-java/src/main/res/layout/activity_thread_message.xml)
-
 ### Step 2: Set up ThreadMessageActivity
 
 Initialize UI & handle blocked-user flows:
 
 <Tabs>
-<Tab title="Kotlin">
+<Tab title="Kotlin (XML Views)">
 ```kotlin lines
+import com.cometchat.uikit.kotlin.presentation.threadheader.ui.CometChatThreadHeader
+import com.cometchat.uikit.kotlin.presentation.messagelist.ui.CometChatMessageList
+import com.cometchat.uikit.kotlin.presentation.messagecomposer.ui.CometChatMessageComposer
+
 class ThreadMessageActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -113,17 +113,33 @@ class ThreadMessageActivity : AppCompatActivity() {
         val messageList = findViewById<CometChatMessageList>(R.id.threadMessageList)
         val composer = findViewById<CometChatMessageComposer>(R.id.threadComposer)
         val unblock = findViewById<View>(R.id.unblockLayout)
+        // A thread view: until the parent message arrives (below), the list shows its empty state
+        // instead of the whole conversation. From UI Kit v6.1.1.
+        messageList.setThreaded(true)
 
         val rawMessage = intent.getStringExtra("raw_json")
+        // The thread screen needs the conversation TARGET as well as the parent id — carry the
+        // same user/group the message screen was bound to.
+        val user = intent.getParcelableExtra<User>("user")
+        val group = intent.getParcelableExtra<Group>("group")
         val viewModel = ViewModelProvider(this)[ThreadMessageViewModel::class.java]
         if (rawMessage != null) {
             val parentMessage = BaseMessage.processMessage(JSONObject(rawMessage))
             viewModel.setParentMessage(parentMessage)
         }
-        viewModel.parentMessage.observe(this) { msg ->
-            header.setParentMessage(msg)
-            messageList.setParentMessage(msg.id)
-            composer.setParentMessageId(msg.id)
+
+        lifecycleScope.launch {
+            viewModel.parentMessage.collect { msg ->
+                msg?.let {
+                    header.setParentMessage(it)
+                    messageList.setParentMessageId(it.id)
+                    composer.setParentMessageId(it.id)
+                    // Required. With only the parent id the composer has no recipient, so replies
+                    // silently never send.
+                    user?.let { u -> messageList.setUser(u); composer.setUser(u) }
+                    group?.let { g -> messageList.setGroup(g); composer.setGroup(g) }
+                }
+            }
         }
 
         // Handle blocked user
@@ -136,100 +152,108 @@ class ThreadMessageActivity : AppCompatActivity() {
 ```
 </Tab>
 
-<Tab title="Java">
-```java lines
-public class ThreadMessageActivity extends AppCompatActivity {
-  @Override
-  protected void onCreate(Bundle savedInstanceState) {
-    super.onCreate(savedInstanceState);
-    setContentView(R.layout.activity_thread_message);
-    CometChatThreadHeader header = findViewById(R.id.threadHeader);
-    CometChatMessageList messageList = findViewById(R.id.threadMessageList);
-    CometChatMessageComposer composer = findViewById(R.id.threadComposer);
-    View unblock = findViewById(R.id.unblockLayout);
+<Tab title="Jetpack Compose">
+```kotlin lines
+import com.cometchat.uikit.compose.presentation.threadheader.ui.CometChatThreadHeader
+import com.cometchat.uikit.compose.presentation.messagelist.ui.CometChatMessageList
+import com.cometchat.uikit.compose.presentation.messagecomposer.ui.CometChatMessageComposer
 
-    String rawMessage = getIntent().getStringExtra("raw_json");
-    ThreadMessageViewModel viewModel = new ViewModelProvider(this).get(ThreadMessageViewModel.class);
-    if (rawMessage != null) {
-      BaseMessage parentMessage = BaseMessage.processMessage(new JSONObject(rawMessage));
-      viewModel.setParentMessage(parentMessage);
+// Host this on its OWN NavHost destination — see the warning below.
+@Composable
+fun ThreadMessageScreen(
+    rawJson: String,
+    // The thread needs the conversation TARGET as well as the parent id — the same user/group
+    // the message screen was bound to.
+    user: User? = null,
+    group: Group? = null,
+    isBlockedByMe: Boolean = false,
+) {
+    val parentMessage = remember {
+        BaseMessage.processMessage(JSONObject(rawJson))
     }
-    viewModel.getParentMessage().observe(this, msg -> {
-      header.setParentMessage(msg);
-      messageList.setParentMessage(msg.getId());
-      composer.setParentMessageId(msg.getId());
-    });
 
-    // Handle blocked user
-    if (isBlockedByMe) {
-      composer.setVisibility(View.GONE);
-      unblock.setVisibility(View.VISIBLE);
+    Column(modifier = Modifier.fillMaxSize()) {
+        CometChatThreadHeader(parentMessage = parentMessage)
+
+        CometChatMessageList(
+            parentMessageId = parentMessage.id,
+            // A thread view: a missing or invalid parent shows the empty state instead of the
+            // whole conversation. From UI Kit v6.1.1.
+            threaded = true,
+            // Required. With only the parent id there is no recipient, so replies silently
+            // never send.
+            user = user,
+            group = group,
+            modifier = Modifier.weight(1f)
+        )
+
+        if (isBlockedByMe) {
+            UnblockPrompt(onUnblock = { /* unblock logic */ })
+        } else {
+            CometChatMessageComposer(
+                parentMessageId = parentMessage.id,
+                user = user,
+                group = group,
+            )
+        }
     }
-  }
 }
 ```
+
+<Warning>
+**Give the thread its own `NavHost` destination — this is correctness, not structure.**
+
+`CometChatMessageList` resolves its `CometChatMessageListViewModel` from the enclosing
+`ViewModelStoreOwner`. If the thread and the main chat share one composition scope — swapped with
+an `if`/`else` or a `when` inside the same Activity — the thread reuses the main chat's view
+model, `parentMessageId` is ignored, and the thread renders the **entire conversation** instead of
+the replies. There is no error and no warning; it simply shows the wrong messages.
+
+Each `NavHost` destination is its own `ViewModelStoreOwner`, which is what keeps the thread's
+scope. Add `androidx.navigation:navigation-compose` and route to the thread:
+
+```kotlin
+NavHost(navController = navController, startDestination = "messages") {
+    composable("messages") { MessageScreen(user = user, group = group, onThread = { navController.navigate("thread") }) }
+    composable("thread")   { ThreadMessageScreen(rawJson = rawJson, user = user, group = group) }
+}
+```
+
+Kotlin XML Views apps get this for free: each screen is its own `Activity`, so the view-model
+stores are already separate.
+</Warning>
 </Tab>
 </Tabs>
 
-**File reference:**  
-[`ThreadMessageActivity.java`](https://github.com/cometchat/cometchat-uikit-android/blob/v5/sample-app-java/src/main/java/com/cometchat/sampleapp/java/ui/activity/ThreadMessageActivity.java)
-
 ### Step 3: Create ThreadMessageViewModel
 
-Store parent message and expose LiveData:
+Store parent message and expose via StateFlow:
 
-<Tabs>
-<Tab title="Kotlin">
 ```kotlin lines
 class ThreadMessageViewModel : ViewModel() {
-    val parentMessage = MutableLiveData<BaseMessage>()
+    private val _parentMessage = MutableStateFlow<BaseMessage?>(null)
+    val parentMessage: StateFlow<BaseMessage?> = _parentMessage.asStateFlow()
     var id: Long = 0
         private set
 
     fun setParentMessage(message: BaseMessage?) {
         if (message != null) {
             id = message.id
-            parentMessage.value = message
+            _parentMessage.value = message
         }
     }
 }
 ```
-</Tab>
-
-<Tab title="Java">
-```java lines
-public class ThreadMessageViewModel extends ViewModel {
-  private MutableLiveData<BaseMessage> parentMessage = new MutableLiveData<>();
-  private long id;
-
-  public void setParentMessage(BaseMessage message) {
-    if (message != null) {
-      this.id = message.getId();
-      parentMessage.setValue(message);
-    }
-  }
-
-  public long getId() { return id; }
-
-  public LiveData<BaseMessage> getParentMessage() {
-    return parentMessage;
-  }
-}
-```
-</Tab>
-</Tabs>
-
-**File reference:**  
-[`ThreadMessageViewModel.java`](https://github.com/cometchat/cometchat-uikit-android/blob/v5/sample-app-java/src/main/java/com/cometchat/sampleapp/java/viewmodels/ThreadMessageViewModel.java)
 
 ### Step 4: Hook Thread Entry from Message List
 
 In your `MessagesActivity`, capture thread icon taps:
 
 <Tabs>
-<Tab title="Kotlin">
+<Tab title="Kotlin (XML Views)">
 ```kotlin lines
-messageList.setOnThreadRepliesClick { context, baseMessage, template ->
+messageList.setOnThreadRepliesClick { baseMessage ->
+    val context = messageList.context
     val intent = Intent(context, ThreadMessageActivity::class.java)
     intent.putExtra("raw_json", baseMessage.rawMessage.toString())
     intent.putExtra("reply_count", baseMessage.replyCount)
@@ -238,26 +262,24 @@ messageList.setOnThreadRepliesClick { context, baseMessage, template ->
 ```
 </Tab>
 
-<Tab title="Java">
-```java lines
-messageList.setOnThreadRepliesClick((context, baseMessage, template) -> {
-  Intent intent = new Intent(context, ThreadMessageActivity.class);
-  intent.putExtra("raw_json", baseMessage.getRawMessage().toString());
-  intent.putExtra("reply_count", baseMessage.getReplyCount());
-  context.startActivity(intent);
-});
+<Tab title="Jetpack Compose">
+```kotlin lines
+CometChatMessageList(
+    user = user,
+    onThreadRepliesClick = { baseMessage ->
+        navController.navigate("thread/${baseMessage.rawMessage}")
+    },
+    modifier = Modifier.weight(1f)
+)
 ```
 </Tab>
 </Tabs>
 
-**File reference:**  
-[`MessagesActivity.java`](https://github.com/cometchat/cometchat-uikit-android/blob/v5/sample-app-java/src/main/java/com/cometchat/sampleapp/java/ui/activity/MessagesActivity.java)
-
 ## Implementation Flow
 
 1. User taps thread icon on a message.  
-2. `Intent` launches `ThreadMessageActivity` with raw message JSON.  
-3. ViewModel stores parent message and exposes via LiveData.  
+2. `Intent` launches `ThreadMessageActivity` with raw message JSON (or Compose navigation).  
+3. ViewModel stores parent message and exposes via StateFlow.  
 4. Header & `MessageList` render parent + replies.  
 5. Composer sends new replies under the parent message.  
 6. Live updates flow automatically via UI Kit.
@@ -276,10 +298,8 @@ messageList.setOnThreadRepliesClick((context, baseMessage, template) -> {
 
 ## Blocked-User Handling
 
-In `UserDetailActivity`, detect and toggle UI:
-
 <Tabs>
-<Tab title="Kotlin">
+<Tab title="Kotlin (XML Views)">
 ```kotlin lines
 if (user.isBlockedByMe) {
     composer.visibility = View.GONE
@@ -288,18 +308,20 @@ if (user.isBlockedByMe) {
 ```
 </Tab>
 
-<Tab title="Java">
-```java lines
-if (user.isBlockedByMe()) {
-  composer.setVisibility(View.GONE);
-  unblockLayout.setVisibility(View.VISIBLE);
+<Tab title="Jetpack Compose">
+```kotlin lines
+if (user.isBlockedByMe) {
+    UnblockPrompt(onUnblock = { /* unblock logic */ })
+} else {
+    CometChatMessageComposer(
+        parentMessageId = parentMessage.id,
+        user = user,          // the target travels with the parent id, always
+        group = group,
+    )
 }
 ```
 </Tab>
 </Tabs>
-
-**File reference:**  
-[`UserDetailActivity.java`](https://github.com/cometchat/cometchat-uikit-android/blob/v5/sample-app-java/src/main/java/com/cometchat/sampleapp/java/ui/activity/UserDetailsActivity.java)
 
 ## Group vs. User-Level Differences
 
@@ -310,25 +332,146 @@ if (user.isBlockedByMe()) {
 | Blocked User              | Composer hidden; unblock layout shown.        |
 | Not in Group              | Show option to join group first.              |
 
+## Thread Subscription
+
+<Note>
+Thread subscription is **enabled by default from v6.1.0**. On **v6.0.x** it is opt-in: nothing on this page renders until you pass `UIKitSettings.setEnableThreadSubscription(true)` to `CometChatUIKit.init()`. That setter is deprecated in v6.1.0 but still works, and is the only app-wide way to turn the feature off — see [setEnableThreadSubscription](/ui-kit/android/methods#init).
+</Note>
+
+Thread subscription gives users Slack-style control over thread noise: they can **subscribe** to a thread to be notified about its replies, or **unsubscribe** from one to mute it. The **server** also subscribes users automatically when they send a message (to that message's own thread), reply in a thread, or are @-mentioned in a reply — these happen server-side, so they apply to any app on the SDK, and the UI Kit reflects them as soon as they occur. Subscribing explicitly is how users opt in to a conversation they haven't participated in yet.
+
+The UI Kit ships two surfaces for the same toggle, wired out of the box and kept in sync automatically:
+
+1. A **Subscribe to thread / Unsubscribe from thread** option in the message action sheet.
+2. A **subscription bell** on the thread view.
+
+### The Message Action Sheet Option
+
+[CometChatMessageList](/ui-kit/android/message-list) adds a **Subscribe to thread** / **Unsubscribe from thread** option to the long-press action sheet. The label reflects the current state, and the option appears on regular messages of every type (agent messages and moderation-blocked messages are excluded) — on a thread reply it targets the thread's root message, so subscribing from anywhere in the thread works.
+
+To hide the option while keeping the rest of the feature:
+
+<Tabs>
+<Tab title="Kotlin (XML Views)">
+```kotlin lines
+messageList.setThreadSubscriptionOptionVisibility(View.GONE)
+```
+</Tab>
+<Tab title="Jetpack Compose">
+```kotlin lines
+CometChatMessageList(
+    user = user,
+    hideThreadSubscriptionOption = true
+)
+```
+</Tab>
+</Tabs>
+
+### The Thread Header Bell
+
+[CometChatThreadHeader](/ui-kit/android/threaded-messages-header) renders a subscription bell as a trailing control on the reply-count bar. It flips optimistically on tap and reverts with a snackbar if the request fails.
+
+<Tabs>
+<Tab title="Kotlin (XML Views)">
+```kotlin lines
+// Hide the bell (e.g. because you host your own — see below)
+threadHeader.setThreadSubscriptionVisibility(View.GONE)
+
+// Observe state changes (isSubscribed = the new state)
+threadHeader.setOnThreadSubscriptionChange { isSubscribed ->
+    Log.d(TAG, "Thread subscribed: $isSubscribed")
+}
+```
+
+The visibility can also be set in XML with the `app:cometchatThreadSubscriptionVisibility` attribute.
+
+</Tab>
+<Tab title="Jetpack Compose">
+```kotlin lines
+CometChatThreadHeader(
+    parentMessage = parentMessage,
+    hideThreadSubscription = false,       // hide the built-in bell when true
+    isSubscribed = null,                  // null = seed from parentMessage.isThreadSubscribed()
+    onSubscriptionToggle = { isSubscribed ->
+        Log.d(TAG, "Thread subscribed: $isSubscribed")
+    },
+    threadSubscriptionView = null         // or your own composable replacing the bell
+)
+```
+</Tab>
+</Tabs>
+
+#### Hosting the Bell in Your Own Top Bar
+
+Many apps (including the CometChat sample apps) place the subscription bell in the thread screen's **top title bar** rather than the reply-count row. In Compose, the bell is available as a standalone public composable — hide the header's built-in one and host `ThreadSubscriptionBell` wherever you like:
+
+<Tabs>
+<Tab title="Jetpack Compose">
+```kotlin lines
+TopAppBar(
+    title = { Text(stringResource(R.string.thread)) },
+    actions = {
+        ThreadSubscriptionBell(parentMessage = parentMessage)
+    }
+)
+
+CometChatThreadHeader(
+    parentMessage = parentMessage,
+    hideThreadSubscription = true   // the bell lives in the top bar instead
+)
+```
+</Tab>
+<Tab title="Kotlin (XML Views)">
+```kotlin lines
+// Hide the kit header's bell and drive your own ImageView in the activity's title bar:
+threadHeader.setThreadSubscriptionVisibility(View.GONE)
+
+// On tap: flip your icon optimistically, then call the SDK
+CometChat.subscribeToThread(parentMessage.id, object : CometChat.CallbackListener<String>() {
+    override fun onSuccess(response: String?) { }
+    override fun onError(e: CometChatException?) {
+        // revert the icon and show a toast
+    }
+})
+```
+</Tab>
+</Tabs>
+
+### Subscription Behavior
+
+- **Optimistic with revert** — both surfaces flip instantly on tap, keep one request in flight per thread, and revert with a snackbar if the server rejects the change. An offline tap fails visibly and reverts; nothing is queued.
+- **Auto-subscribe on reply** — sending a reply in a thread subscribes the user, and every surface flips to the subscribed state automatically.
+- **Unsubscribing is not sticky** — replying again, or being @-mentioned, re-subscribes the user.
+- **Unknown state renders as unsubscribed** — a message whose subscription state hasn't been learned yet (for example, one that just arrived in real time) shows the enabled subscribe control, never a spinner.
+
+### Cross-Surface Sync
+
+Both surfaces observe the UI Kit event bus, so toggling in one place updates the other without a refetch. If you build your own subscription control, emit and collect `CometChatThreadEvent` through `CometChatEvents.threadEvents` — see [Events](/ui-kit/android/events).
+
+### Notifications
+
+Whether a subscribed thread actually produces a push notification is governed by the user's notification preferences: the replies preference supports notifying only for **threads the user is subscribed to** (`SUBSCRIBE_TO_SUBSCRIBED_THREADS`). See [Thread Subscription (SDK)](/sdk/android/v5/thread-subscription#notification-preferences).
+
 ## Summary / Feature Matrix
 
 | Feature                   | Component / Method                                   |
 |---------------------------|------------------------------------------------------|
 | Show thread option        | `setOnThreadRepliesClick()`                          |
-| Display thread messages   | `messageList.setParentMessage(parentMessage.getId())`|
+| Display thread messages   | `messageList.setParentMessageId(...)` **+** `setUser(...)`/`setGroup(...)` |
 | Show parent message       | `header.setParentMessage(parentMessage)`             |
-| Compose reply             | `composer.setParentMessageId(parentMessage.getId())` |
+| Compose reply             | `composer.setParentMessageId(...)` **+** `setUser(...)`/`setGroup(...)` |
+| Scope the thread (Compose)| Own `NavHost` destination — a shared composition scope reuses the main chat's view model |
 | Handle blocked users      | `isBlockedByMe()`, hide composer + show unblock UI  |
+| Subscribe / unsubscribe   | Action-sheet option + `CometChatThreadHeader` bell    |
 
 ## Next Steps & Further Reading
 
 <CardGroup>
-  <Card title="Android Sample App (Java)">
-    Explore this feature in the CometChat SampleApp:
-    [GitHub → SampleApp](https://github.com/cometchat/cometchat-uikit-android/tree/v5/sample-app-java)
+  <Card title="Thread Subscription (SDK)" href="/sdk/android/v5/thread-subscription">
+    The underlying APIs, including fetching the threads a user participates in to build a thread inbox.
   </Card>
   <Card title="Android Sample App (Kotlin)">
     Explore this feature in the CometChat SampleApp:
-    [GitHub → SampleApp](https://github.com/cometchat/cometchat-uikit-android/tree/v5/sample-app-kotlin)
+    [GitHub → SampleApp](https://github.com/cometchat/cometchat-uikit-android/tree/v6/sample-app-kotlin)
   </Card>
 </CardGroup>

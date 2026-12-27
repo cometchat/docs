@@ -44,12 +44,12 @@ description: "Rich text input with attachments, emoji, voice recording, mentions
       "showBubbleMenuOnSelection": { "type": "boolean", "default": false }
     },
     "editReply": {
-      "messageToEdit": { "type": "CometChat.TextMessage | null", "default": "null" },
+      "messageToEdit": { "type": "CometChat.TextMessage | CometChat.MediaMessage | null", "default": "null", "note": "MediaMessage accepted from 7.1.0, when media captions became editable." },
       "messageToReply": { "type": "CometChat.BaseMessage | null", "default": "null" }
     },
     "attachments": {
       "attachmentOptions": { "type": "CometChatComposerAttachmentOption[]", "default": "undefined" },
-      "hideAttachmentOptions": { "type": "CometChatAttachmentHideOptions", "default": "undefined" },
+      "hideAttachmentOptions": { "type": "CometChatAttachmentHideOptions", "default": "undefined", "keys": ["image", "video", "audio", "file", "polls", "collaborativeDocument", "collaborativeWhiteboard"], "note": "All keys optional booleans. Stickers are not a key — use hideStickersButton." },
       "showAttachmentPreview": { "type": "boolean", "default": true },
       "enableMultipleAttachments": { "type": "boolean", "default": true, "note": "Enable multi-attachment staging tray and batch send. Set false for legacy single-select behavior." },
       "disableDragAndDrop": { "type": "boolean", "default": false, "note": "Disable drag-and-drop file upload." },
@@ -89,6 +89,7 @@ description: "Rich text input with attachments, emoji, voice recording, mentions
       "emojiButtonIconView": "ReactNode",
       "sendButtonView": "ReactNode",
       "auxiliaryButtonView": "ReactNode",
+      "toolbarTrailingView": "ReactNode",
       "headerView": "ReactNode"
     },
     "callbacks": {
@@ -161,6 +162,7 @@ The component handles:
 - Edit and reply mode with preview banners
 - Typing indicator events
 - Live reactions
+- Offline support (when turned on) — a text message, sticker, custom message or attachment sent without a connection is queued and goes out on reconnect. An attachment is queued only if it fits in the media cache budget; a file that does not fit is refused at once with "File too large to send offline". See [Offline Support](/ui-kit/react/offline-support)
 
 ---
 
@@ -169,9 +171,10 @@ The component handles:
 ### Flat API
 
 ```tsx
+import type { User } from "@cometchat/chat-sdk-javascript";
 import { CometChatMessageComposer } from "@cometchat/chat-uikit-react";
 
-function ChatPanel({ user }: { user: CometChat.User }) {
+function ChatPanel({ user }: { user: User }) {
   return (
     <CometChatMessageComposer
       user={user}
@@ -186,9 +189,10 @@ function ChatPanel({ user }: { user: CometChat.User }) {
 ### Compound Composition
 
 ```tsx
+import type { User } from "@cometchat/chat-sdk-javascript";
 import { CometChatMessageComposer } from "@cometchat/chat-uikit-react";
 
-function ChatPanel({ user }: { user: CometChat.User }) {
+function ChatPanel({ user }: { user: User }) {
   return (
     <CometChatMessageComposer.Root user={user}>
       <CometChatMessageComposer.Header />
@@ -199,7 +203,6 @@ function ChatPanel({ user }: { user: CometChat.User }) {
       <CometChatMessageComposer.AttachmentButton />
       <CometChatMessageComposer.EmojiButton />
       <CometChatMessageComposer.VoiceButton />
-      <CometChatMessageComposer.AIButton />
       <CometChatMessageComposer.SendButton />
       <CometChatMessageComposer.Footer />
     </CometChatMessageComposer.Root>
@@ -211,7 +214,7 @@ function ChatPanel({ user }: { user: CometChat.User }) {
 
 ```tsx
 import { useState } from "react";
-import { CometChat } from "@cometchat/chat-sdk-javascript";
+import type { User, Group, Conversation } from "@cometchat/chat-sdk-javascript";
 import {
   CometChatConversations,
   CometChatMessageHeader,
@@ -220,16 +223,16 @@ import {
 } from "@cometchat/chat-uikit-react";
 
 function ChatApp() {
-  const [user, setUser] = useState<CometChat.User | undefined>();
-  const [group, setGroup] = useState<CometChat.Group | undefined>();
+  const [user, setUser] = useState<User | undefined>();
+  const [group, setGroup] = useState<Group | undefined>();
 
-  const handleConversationClick = (conversation: CometChat.Conversation) => {
+  const handleConversationClick = (conversation: Conversation) => {
     const entity = conversation.getConversationWith();
     if (conversation.getConversationType() === "user") {
-      setUser(entity as CometChat.User);
+      setUser(entity as User);
       setGroup(undefined);
     } else {
-      setGroup(entity as CometChat.Group);
+      setGroup(entity as Group);
       setUser(undefined);
     }
   };
@@ -259,6 +262,12 @@ When `enableMultipleAttachments` is `true` (the default), picking a file does **
 2. **Stage & upload** — each file becomes a tile in the tray and begins uploading directly to storage right away, showing its own progress. The user can keep typing or add more files while uploads run. The voice-recording button hides while attachments are staged.
 3. **Review** — remove any tile, or retry one whose upload failed. A file that can't be accepted shows why on hover (see [Why a file is rejected](#why-a-file-is-rejected)).
 4. **Send** — on send, the staged files fan out into media messages that share a single batch, so the message list renders them as a connected group of [media bubbles](/ui-kit/react/components/image-bubble) (see [Batch send](#batch-send)).
+
+<Warning>
+**The drop target is the composer only.** Drag-and-drop is wired to the composer element, not to the whole chat view. A file dropped on the message list, the message header, or anywhere else on the page is not handled by the UI Kit — the browser takes over — opening the file or downloading it, depending on the type — and any unsent state is lost.
+
+If your layout invites dropping onto the wider chat area, catch it yourself: add `onDragOver`/`onDrop` handlers on your container that call `event.preventDefault()`, so a stray drop is a no-op instead of a navigation.
+</Warning>
 
 <Info>
 **Live Preview** — interact with the message composer staging tray.
@@ -292,6 +301,10 @@ This mirrors the underlying SDK upload semantics: **failed** uploads are transie
 
 - **Count** — a single batch can hold up to a configurable maximum (default **10**, from the `file.count.max` app setting, resolved at runtime). The limit is **all-or-nothing**: if a pick would push the tray past the maximum, the **entire new selection is rejected** — nothing is staged — and a validation banner is shown. The composer does **not** partially accept a subset of files to fill the remaining slots.
 - **Per-file size** — a file larger than the allowed size (`file.size.max`) is rejected as an individual tile.
+
+<Note>
+These limits are **Dashboard/app-level settings**, not UI Kit props. The maximum file **count** (`file.count.max`) and **size** (`file.size.max`) are read from your CometChat app settings at runtime, and permitted file **types** are governed by your app's role-based file-type permissions (RBAC/SBAC). If an attachment is rejected unexpectedly, verify these settings for your app and role in the CometChat Dashboard — they are not overridable from the composer.
+</Note>
 
 ### Why a file is rejected
 
@@ -343,7 +356,7 @@ UI events this component publishes:
 
 ### Events Received
 
-UI events this component subscribes to (published by other components):
+UI events this component subscribes to (published by other components) — part of the UI Kit's [Event System](/ui-kit/react/event-system#composer-commands). Publishing `ui:compose/edit` or `ui:compose/reply` (e.g. from the [Message List](/ui-kit/react/components/message-list) edit/reply actions) is how another component drives this composer into edit/reply mode without prop drilling:
 
 | Event | Payload | Behavior |
 | --- | --- | --- |
@@ -383,6 +396,7 @@ Use view props to replace sections of the default UI while keeping the component
 | `emojiButtonIconView` | `ReactNode` | Icon inside the emoji button |
 | `sendButtonView` | `ReactNode` | Content inside the send button |
 | `auxiliaryButtonView` | `ReactNode` | Additional buttons in the actions area |
+| `toolbarTrailingView` | `ReactNode` | Content at the trailing end of the rich-text formatting toolbar |
 | `headerView` | `ReactNode` | Header area above the input |
 
 #### attachmentOptions
@@ -394,10 +408,10 @@ Override the default attachment options.
 </Frame>
 
 ```tsx
-import { CometChat } from "@cometchat/chat-sdk-javascript";
+import type { User } from "@cometchat/chat-sdk-javascript";
 import { CometChatMessageComposer } from "@cometchat/chat-uikit-react";
 
-function ComposerCustomAttachments({ chatUser }: { chatUser: CometChat.User }) {
+function ComposerCustomAttachments({ chatUser }: { chatUser: User }) {
   return (
     <CometChatMessageComposer
       user={chatUser}
@@ -410,6 +424,10 @@ function ComposerCustomAttachments({ chatUser }: { chatUser: CometChat.User }) {
 }
 ```
 
+<Note>
+Each custom option's `onClick` is a handler **you** implement — the composer only renders the menu. To send a message from a custom option, use the CometChat SDK or the UI Kit's [Event System](/ui-kit/react/event-system) (e.g. optimistic-send flows). Custom attachment options can also be provided by a [plugin](/ui-kit/react/plugins/overview); `sendTextMessageOverride` similarly lets you intercept the outgoing text before send.
+</Note>
+
 #### auxiliaryButtonView
 
 Replace the auxiliary button area.
@@ -419,22 +437,52 @@ Replace the auxiliary button area.
 </Frame>
 
 ```tsx
-import { CometChat } from "@cometchat/chat-sdk-javascript";
+import type { User } from "@cometchat/chat-sdk-javascript";
 import { CometChatMessageComposer, CometChatButton } from "@cometchat/chat-uikit-react";
 
-function ComposerCustomAuxiliary({ chatUser }: { chatUser: CometChat.User }) {
+function ComposerCustomAuxiliary({ chatUser }: { chatUser: User }) {
   return (
     <CometChatMessageComposer
       user={chatUser}
       auxiliaryButtonView={
         <CometChatButton.Root onClick={() => {}}>
-          <CometChatButton.Icon />
+          <CometChatButton.Icon>
+            <img src="/icons/sticker.svg" alt="Stickers" />
+          </CometChatButton.Icon>
         </CometChatButton.Root>
       }
     />
   );
 }
 ```
+
+#### toolbarTrailingView
+
+Render a node at the trailing end of the rich-text formatting toolbar, after the built-in buttons and an auto-inserted separator. This is the place for a button that drives a custom formatter from `textFormatters` — for example, a color button that wraps the selected text.
+
+```tsx
+import type { User } from "@cometchat/chat-sdk-javascript";
+import { CometChatMessageComposer } from "@cometchat/chat-uikit-react";
+import { ColorFormatter } from "./formatters/ColorFormatter";
+import { ColorButton } from "./components/ColorButton";
+
+function ComposerWithColor({ chatUser }: { chatUser: User }) {
+  return (
+    <CometChatMessageComposer
+      user={chatUser}
+      enableRichTextEditor
+      textFormatters={[new ColorFormatter()]}
+      toolbarTrailingView={<ColorButton />}
+    />
+  );
+}
+```
+
+<Note>
+The toolbar (and therefore the trailing view) only renders when the rich-text editor is enabled — pass `enableRichTextEditor`. For a complete walkthrough that builds the button and formatter, see the [Custom Text Formatter guide](/ui-kit/react/guide-custom-text-formatter).
+</Note>
+
+Your node is rendered as-is with **no wrapper class** — style it yourself. It sits inside `.cometchat-formatting-toolbar`, after an auto-inserted `.cometchat-formatting-toolbar__separator`.
 
 #### sendButtonView
 
@@ -445,16 +493,18 @@ Replace the send button.
 </Frame>
 
 ```tsx
-import { CometChat } from "@cometchat/chat-sdk-javascript";
+import type { User } from "@cometchat/chat-sdk-javascript";
 import { CometChatMessageComposer, CometChatButton } from "@cometchat/chat-uikit-react";
 
-function ComposerCustomSend({ chatUser }: { chatUser: CometChat.User }) {
+function ComposerCustomSend({ chatUser }: { chatUser: User }) {
   return (
     <CometChatMessageComposer
       user={chatUser}
       sendButtonView={
         <CometChatButton.Root onClick={() => {}}>
-          <CometChatButton.Icon />
+          <CometChatButton.Icon>
+            <img src="/icons/send.svg" alt="Send" />
+          </CometChatButton.Icon>
         </CometChatButton.Root>
       }
     />
@@ -487,7 +537,6 @@ Available sub-components:
 | `EditPreview` | Edit mode preview banner | `className` | — |
 | `ReplyPreview` | Reply mode preview banner | `className` | — |
 | `AuxiliaryButtons` | Custom auxiliary buttons | `children`, `className` | `auxiliaryButtonView` |
-| `AIButton` | AI features toggle | `className` | — |
 | `Header` | Header area | `children`, `className` | `headerView` |
 | `Footer` | Footer area | `children`, `className` | — |
 
@@ -508,17 +557,38 @@ Override design tokens on the component selector:
 
 ---
 
+## Layout Direction
+
+`CometChatMessageComposer` follows the UI Kit's layout direction. Pass `layoutDirection` to set it for this component only: it overrides the global setting for `CometChatMessageComposer` and the components inside it, including the menus, popovers and dialogs it opens. See [RTL Support](/ui-kit/react/rtl-support).
+
+```tsx
+<CometChatMessageComposer user={user} layoutDirection="rtl" />
+```
+
+In the compound API, pass it to `CometChatMessageComposer.Root`.
+
+| | |
+| --- | --- |
+| Type | `'ltr' \| 'rtl'` |
+| Default | `undefined`: inherits from the UI Kit component around it, then the global setting |
+
+---
+
 ## Props
 
 All props are optional unless noted.
 
 <Note>
-View slot props (`headerView`, `sendButtonView`, `auxiliaryButtonView`, `attachmentButtonIconView`, `voiceRecordingButtonIconView`, `emojiButtonIconView`) are convenience props available only on the flat API. In compound composition mode, use the corresponding sub-components directly or pass children to them.
+View slot props (`headerView`, `sendButtonView`, `auxiliaryButtonView`, `toolbarTrailingView`, `attachmentButtonIconView`, `voiceRecordingButtonIconView`, `emojiButtonIconView`) are convenience props available only on the flat API. In compound composition mode, use the corresponding sub-components directly or pass children to them.
 </Note>
 
 ---
 
 ### Entity
+
+<Note>
+The composer requires exactly one entity — a `user` (1:1) or a `group` — to know where to send messages. Without either prop it has no conversation to post to. For how to derive the active entity from a conversation/user/group selection and mount the composer, see the [New Chat Creation guide](/ui-kit/react/guide-new-chat-creation).
+</Note>
 
 ---
 
@@ -676,8 +746,10 @@ Message to edit (triggers edit mode).
 
 | | |
 | --- | --- |
-| Type | `CometChat.TextMessage \| null` |
+| Type | `CometChat.TextMessage \| CometChat.MediaMessage \| null` |
 | Default | `null` |
+
+`CometChat.MediaMessage` is accepted from **7.1.0**, when media captions became editable. On 7.0.x only `CometChat.TextMessage` is accepted.
 
 ---
 
@@ -694,6 +766,12 @@ Message to reply to (triggers reply mode with preview).
 
 ### Attachments
 
+<Note>
+**Extension-backed options are always shown — the extension decides whether they work.** The attachment menu lists **Polls**, **Collaborative Document** and **Collaborative Whiteboard** whenever they are not hidden by `hideAttachmentOptions`; **Stickers** is a separate composer button governed by [`hideStickersButton`](#hidestickersbutton), not an entry in this menu. The composer does **not** check whether the matching extension is enabled in the [CometChat Dashboard](/ui-kit/react/extensions), so an option stays visible even when its extension is off, and using it then fails. Enable the extension — [Polls](/fundamentals/polls), [Collaborative Document](/fundamentals/collaborative-document), [Collaborative Whiteboard](/fundamentals/collaborative-whiteboard), [Stickers](/fundamentals/stickers) — or hide the option yourself. See [Extensions](/ui-kit/react/extensions) for the full list the composer integrates.
+
+The three menu options are also hidden automatically in a **thread** composer (when `parentMessageId` is set), because they do not support a parent message.
+</Note>
+
 ---
 
 #### attachmentOptions
@@ -709,12 +787,24 @@ Custom attachment options (overrides plugin-provided ones).
 
 #### hideAttachmentOptions
 
-Hide specific attachment options in the default layout.
+Hide specific attachment options in the default layout. Replaces the seven individual `hide*Option` booleans from v6.
 
 | | |
 | --- | --- |
 | Type | `CometChatAttachmentHideOptions` |
 | Default | `undefined` |
+
+Every key is an optional `boolean`, defaulting to `false`. Set a key to `true` to hide that option; omitted keys leave the option visible.
+
+| Key | Hides | v6 equivalent |
+| --- | --- | --- |
+| `image` | Image / photo attachment | `hideImageAttachmentOption` |
+| `video` | Video attachment | `hideVideoAttachmentOption` |
+| `audio` | Audio file attachment | `hideAudioAttachmentOption` |
+| `file` | Generic file attachment | `hideFileAttachmentOption` |
+| `polls` | Polls (requires the Polls extension) | `hidePollsOption` |
+| `collaborativeDocument` | Collaborative Document (requires the extension) | `hideCollaborativeDocumentOption` |
+| `collaborativeWhiteboard` | Collaborative Whiteboard (requires the extension) | `hideCollaborativeWhiteboardOption` |
 
 ```tsx
 <CometChatMessageComposer
@@ -722,6 +812,10 @@ Hide specific attachment options in the default layout.
   hideAttachmentOptions={{ polls: true, collaborativeWhiteboard: true }}
 />
 ```
+
+<Note>
+Stickers are **not** a key on this object — hide them with the separate [`hideStickersButton`](#hidestickersbutton) prop, since the sticker picker is its own composer button rather than an entry in the attachment menu.
+</Note>
 
 ---
 
@@ -755,6 +849,8 @@ Disable drag-and-drop file upload on the composer.
 | --- | --- |
 | Type | `boolean` |
 | Default | `false` |
+
+Drag-and-drop is also disabled **while a message is being edited**, regardless of this prop. Attachments cannot be added to an existing message, so the drop overlay does not appear and dropped files are discarded. The drop is still cancelled rather than passed to the browser, so editing in progress is never lost to a navigation. Drop behaviour resumes once the edit is sent or cancelled.
 
 ---
 
@@ -817,27 +913,6 @@ Hide the stickers button.
 
 ---
 
-#### hideAIButton
-
-Hide the AI button.
-
-| | |
-| --- | --- |
-| Type | `boolean` |
-| Default | `true` |
-
----
-
-#### hideLiveReaction
-
-Hide the live reaction button.
-
-| | |
-| --- | --- |
-| Type | `boolean` |
-| Default | `false` |
-
----
 
 #### hideSendButton
 
@@ -1064,6 +1139,17 @@ Custom ReactNode for additional buttons rendered in the actions area before the 
 
 ---
 
+#### toolbarTrailingView
+
+Custom ReactNode rendered at the trailing end of the rich-text formatting toolbar, after the built-in buttons and an auto-inserted separator. Only shown when the rich-text editor and its toolbar are enabled. Intended for a button that drives a custom formatter from `textFormatters`. See the [Custom Text Formatter guide](/ui-kit/react/guide-custom-text-formatter).
+
+| | |
+| --- | --- |
+| Type | `ReactNode` |
+| Default | `undefined` |
+
+---
+
 #### headerView
 
 Custom ReactNode for the header area above the input (replaces edit/reply preview + validation).
@@ -1167,6 +1253,17 @@ Called when a mention is selected from the suggestions list.
 
 ---
 
+### layoutDirection
+
+Lays this component out left to right or right to left, overriding the UI Kit's global layout direction. Pass it to `CometChatMessageComposer` or, in the compound API, to `CometChatMessageComposer.Root`. See [RTL Support](/ui-kit/react/rtl-support).
+
+| | |
+| --- | --- |
+| Type | `'ltr' \| 'rtl'` |
+| Default | `undefined` (inherits) |
+
+---
+
 ## CSS Selectors
 
 | Target | Selector |
@@ -1189,7 +1286,7 @@ Called when a mention is selected from the suggestions list.
 | Tray audio time | `.cometchat-message-composer__tray-audio-time` |
 | Tray retry button | `.cometchat-message-composer__tray-retry-button` |
 | Tray rejected icon | `.cometchat-message-composer__tray-rejected-icon` |
-| Drag-and-drop overlay | `.cometchat-message-composer__drop-zone` |
+| Drag-and-drop overlay | `.cometchat-message-composer__drop-overlay` |
 
 ---
 

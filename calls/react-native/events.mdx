@@ -20,6 +20,8 @@ const unsubscribe = CometChatCalls.addEventListener('onParticipantJoined', (part
 unsubscribe();
 ```
 
+Since v5.2.0, the SDK catches an error that your listener throws and logs it with `console.error`, so the error no longer stops the SDK's own work.
+
 ### Session Status Events
 
 | Event | Payload | Description |
@@ -58,6 +60,12 @@ CometChatCalls.addEventListener('onSessionTimedOut', () => {
 });
 ```
 
+Since v5.2.0, the session end and reconnect events work as follows:
+
+- Every way a session ends fires `onSessionLeft`, if the session had joined, and then `onConnectionClosed`.
+- A reconnect fires neither event. `onSessionJoined` fires again when the session rejoins.
+- `leaveSession()` or `getActiveSession()?.leave()` during a reconnect ends the session and fires the same two events. While the session reconnects, `getActiveSession()` still returns it, and its mute and pause methods work.
+
 ### Media Events
 
 | Event | Payload | Description |
@@ -72,6 +80,7 @@ CometChatCalls.addEventListener('onSessionTimedOut', () => {
 | `onScreenShareStopped` | - | Screen sharing stopped |
 | `onAudioModeChanged` | Audio mode | Audio output mode changed |
 | `onCameraFacingChanged` | Camera facing | Camera switched (front/rear) |
+| `onCallSwitchedToVideo` | - | The 1:1 voice call became a video call. Available since v5.2.0 |
 
 ```tsx
 CometChatCalls.addEventListener('onAudioMuted', () => {
@@ -97,13 +106,20 @@ CometChatCalls.addEventListener('onAudioModeChanged', (mode) => {
 CometChatCalls.addEventListener('onCameraFacingChanged', (facing) => {
   console.log('Camera facing:', facing); // 'FRONT' or 'REAR'
 });
+
+CometChatCalls.addEventListener('onCallSwitchedToVideo', () => {
+  console.log('The call is now a video call');
+});
 ```
+
+`onCallSwitchedToVideo` fires once on each side, for the participant who asked and for the participant who accepted. From then on, the session is a video call. The event fires before the switch changes the local camera. If the switch turns the local camera on, `onVideoResumed` follows. To keep the camera off, call `CometChatCalls.pauseVideo()` in the listener. The event does not fire for a request that is declined, cancelled, or not answered, for a call that starts as video, or again after a reconnect. See [Switch to Video](/calls/react-native/session-settings#switch-to-video).
 
 ### Participant Events
 
 | Event | Payload | Description |
 |-------|---------|-------------|
-| `onParticipantJoined` | Participant | A participant joined |
+| `onParticipantConnected` | Participant | A participant's device prepared the session without joining. On the caller's prepared session this is the callee ringing |
+| `onParticipantJoined` | Participant | A participant joined. On the caller's prepared session this is the callee answering: join now |
 | `onParticipantLeft` | Participant | A participant left |
 | `onParticipantAudioMuted` | Participant | A participant muted their audio |
 | `onParticipantAudioUnmuted` | Participant | A participant unmuted their audio |
@@ -195,9 +211,11 @@ The participant object contains:
 | Property | Type | Description |
 |----------|------|-------------|
 | `pid` | string | Participant ID |
-| `uid` | string | User ID |
+| `uid` | string | User ID (optional) |
 | `name` | string | Display name |
 | `avatar` | string | Avatar URL (optional) |
+
+Since v5.2.0, `uid` is optional in the TypeScript types. It is `undefined` until the participant's user ID arrives, and a participant on an older SDK never sends one. When the `uid` arrives after `onParticipantJoined`, `onParticipantListChanged` fires again with it, and `onParticipantJoined` does not fire a second time. TypeScript code that passes `uid` where a `string` is expected must handle `undefined`.
 
 ## Complete Example
 
@@ -252,8 +270,81 @@ function useCallEvents(onCallEnd: () => void) {
 export default useCallEvents;
 ```
 
+## Events on a prepared session
+
+`CometChatCalls.getActiveSession()` returns the session as soon as it is **prepared** — which is what `initiateCall` does on the caller and what the Push SDK's ring does on the callee — before anyone has joined. Listening on it is what lets a caller show "Ringing…" and detect the answer without joining first.
+
+```ts
+const session = CometChatCalls.getActiveSession();   // null when no session is prepared or joined
+const me = CometChatCalls.getLoggedInUser()?.uid;
+
+session?.addEventListener('onParticipantConnected', p => {
+  if (p.uid !== me) setStatus('Ringing…');   // the callee's device got the push
+});
+session?.addEventListener('onParticipantJoined', p => {
+  if (p.uid !== me) join();                  // the callee answered
+});
+```
+
+| Event | On a prepared session it means |
+|-------|-------------------------------|
+| `onParticipantConnected` | The other device prepared the session: it is ringing there |
+| `onParticipantJoined` | The other side answered |
+| `onSessionTimedOut` | A joined session ended after being idle. A prepared session that nobody joins fires `onConnectionClosed` instead |
+| `onConnectionClosed` | The call ended before anyone joined (declined, cancelled from another device, or the room went away) |
+
+<Warning>
+**A participant who has only prepared isn't in the roster.** A callee whose device has prepared the session reaches the caller as `onParticipantConnected`, not `onParticipantJoined`, and that is the only caller-side signal that the callee's device has been reached. Participants who have actually joined are reported as usual, including to a session that is still prepared, so handle a callee who is already there.
+</Warning>
+
+---
+
+## Incoming call events
+
+On React Native these come from the Push Notifications SDK, not the Calls SDK. They report a call for the logged-in user starting and ending, whether it arrived by push while the app was killed or while it was running.
+
+```ts
+import { CometChatVoipNotifications } from '@cometchat/push-notifications-voip-react-native';
+
+const offRinging = CometChatVoipNotifications.onCallRinging(call => { /* ringing */ });
+const offAccepted = CometChatVoipNotifications.onCallAccepted(call => { /* answered here */ });
+const offEnded = CometChatVoipNotifications.onCallEnded(e => { /* e.reason */ });
+const offRingEnded = CometChatVoipNotifications.onRingEnded(e => { /* the ring stopped */ });
+```
+
+| Event | Payload | Description |
+|-------|---------|-------------|
+| `onCallRinging` | `PNCallInfo` | A call for the logged-in user is ringing |
+| `onCallAccepted` | `PNCallInfo` | The user answered; open your call screen |
+| `onCallEnded` | `PNCallEndEvent` | The call ended. Caller: `declined`, `timedOut`, `cancelled`. Callee still ringing: `cancelled`, `answeredElsewhere`, `declined`, `timedOut`. The raw wire action is on `PNCallEndEvent.callAction` |
+| `onRingEnded` | `PNRingEndEvent` | The ring stopped, whatever happened to the call |
+
+Each returns an unsubscribe function. Subscribing late is safe: a call answered before your component mounted is held and delivered to the first subscriber. See [Ringing](/calls/react-native/ringing).
+
+---
+
+## Login events
+
+`CometChatCalls.addLoginListener` reports the Calls SDK login state. The Push SDK uses it to keep the identity its ring gates read in step with the logged-in user; your app can use it to gate call UI.
+
+```ts
+CometChatCalls.addLoginListener('my-app', {
+  onLoginSuccess: user => console.log('logged in as', user.uid),
+  onLogoutSuccess: () => console.log('logged out'),
+});
+
+CometChatCalls.removeLoginListener('my-app');
+```
+
+<Note>
+Listener ids are keys: registering the same id twice replaces the earlier listener. Remove it when the screen goes away. The `User` the Calls SDK hands back is a plain object with a `uid` field, not a class with `getUid()`.
+</Note>
+
+---
+
 ## Related Documentation
 
+- [Ringing](/calls/react-native/ringing) - Start, answer and end calls
 - [Actions](/calls/react-native/actions) - Control the call programmatically
 - [Session Settings](/calls/react-native/session-settings) - Configure event listeners
 - [Participant Management](/calls/react-native/participant-management) - Manage participants
