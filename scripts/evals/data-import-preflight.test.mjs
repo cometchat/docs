@@ -53,6 +53,13 @@ test('messages: category and type branches are disjoint and content constraints 
   const formFields = find('interactive', 'form').data.properties.interactiveData.properties.formFields.items.properties;
   assert.deepEqual(new Set(formFields.mode.enum), new Set(['dateTime', 'date', 'time']));
   for (const key of ['mode', 'from', 'to', 'timezoneCode', 'dateTimeFormat']) assert.equal(formFields[key].type, 'string');
+  const formItem = find('interactive', 'form').data.properties.interactiveData.properties.formFields.items;
+  const [nonDate, date] = formItem.anyOf;
+  assert.deepEqual(nonDate.not.properties.elementType.enum, ['dateTime']);
+  assert.deepEqual(date.properties.elementType.enum, ['dateTime']);
+  assert.deepEqual(new Set(date.required), new Set(['label', 'mode', 'timezoneCode', 'dateTimeFormat']));
+  assert.equal(formFields.label.type, 'string');
+  assert.ok(!formItem.required.includes('mode'), 'Non-date fields must not require a mode');
   const cancel = find('interactive', 'form').data.properties.interactiveData.properties.cancelElement;
   assert.equal(cancel.properties.title.type, 'string');
   assert.deepEqual(new Set(cancel.properties.style.enum), new Set(['primary', 'danger', 'transparent']));
