@@ -50,6 +50,9 @@ test('messages: category and type branches are disjoint and content constraints 
     assert.ok(variant.required.includes('interactiveData'));
     assert.deepEqual(new Set(variant.properties.interactiveData.required), new Set(fields));
   }
+  const formFields = find('interactive', 'form').data.properties.interactiveData.properties.formFields.items.properties;
+  assert.deepEqual(new Set(formFields.mode.enum), new Set(['dateTime', 'date', 'time']));
+  for (const key of ['mode', 'from', 'to', 'timezoneCode', 'dateTimeFormat']) assert.equal(formFields[key].type, 'string');
   const scheduler = find('interactive', 'scheduler').data.properties.interactiveData;
   assert.equal(scheduler.properties.availability.type, 'object');
   assert.ok(!scheduler.required.includes('dateRangeStart') && !scheduler.required.includes('dateRangeEnd'));
