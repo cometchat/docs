@@ -1,0 +1,213 @@
+---
+title: "Offline configuration & API reference"
+sidebarTitle: "Configuration & API reference"
+description: "Every offline configuration option, method, listener, enum, model field, and error code in the CometChat JavaScript SDK."
+---
+
+{/* TL;DR for Agents and Quick Reference */}
+
+This page is the complete lookup for offline support in the CometChat JavaScript SDK. For guided walkthroughs, start with [Offline support](/sdk/javascript/v5/offline-overview).
+
+## OfflineConfig options
+
+Pass these keys in the object given to `AppSettingsBuilder.setOfflineConfig(...)`. Every key is optional except `enabled`, which must be an explicit `true`. Bad values are corrected, never rejected, and unknown keys are ignored. You can also pass `true`/`false` as a shorthand with `AppSettingsBuilder.offline(...)`.
+
+| Key | Type | Default | Range / clamp | Effect |
+|---|---|---|---|---|
+| `enabled` | `boolean` | `false` | only an explicit `true` enables | Master gate for the whole offline engine. With it off, the SDK works online only. |
+| `cacheDurationDays` | `number` | `0` (unlimited) | `<= 0` = unlimited | Removes whole conversations with no new message, and not opened, for this many days. It isn't an age limit on single messages. A conversation with unsent messages is kept. `0` = off; only the other caps apply. |
+| `maxStorageSize` | `number` (bytes) | `262144000` (250 MB) | `<= 0` = unlimited | Byte ceiling for cached content, counted before encryption and excluding unsent messages. Over budget, the SDK removes recorded list reads first (LRU), then whole conversations (LRU; a conversation with unsent messages is kept), then the oldest saved and my-threads entries. |
+| `maxMessagesPerConversation` | `number` | `500` | clamped `[1, 1000]`; `<= 0` or over → `1000` | Per-conversation cached-message window. |
+| `maxConversations` | `number` | `100` | clamped `[1, 1000]`; `<= 0` or over → `1000` | Cached-conversation cap (whole-conversation LRU). Also the page size of the reconnect conversation refresh. |
+| `maxPendingMessages` | `number` | `50` | clamped `[1, 100]`; `<= 0` or over → `100` | Pending-send outbox capacity. |
+| `autoSendPendingOnReconnect` | `boolean` | `true` | — | Auto-flush queued `PENDING` sends on reconnect. Gates only the outbox flush; the catch-up sync always runs. |
+| `pendingQueueOverflowPolicy` | `PendingMessageOverflowPolicy` | `REJECT_NEWEST` | unknown → default | What the outbox does when it is full. |
+| `maxMediaCacheSize` | `number` (bytes) | `524288000` (500 MB) | `<= 0` = unlimited | Media-only byte budget (LRU). |
+| `mediaCaching` | `MediaCachingMode` | `AUTO` | unknown → `AUTO` | Receive-side media mode. Fixed at init. |
+| `encryption` | `boolean` | `false` | only an explicit `true` enables | Encrypt the cache at rest. See [Encrypt the cache](/sdk/javascript/v5/offline-encryption). |
+| `encryptionFailureBehavior` | `EncryptionFailureBehavior` | `ONLINE_ONLY` | anything but `PLAINTEXT_FALLBACK` → `ONLINE_ONLY` | What happens when encryption cannot run at all. |
+| `maxSnapshotQueries` | `number` | `100` | `0`/negative → `100` | Most distinct entity-list reads kept for offline replay, across users, groups, group members, banned members, reactions, the notification feed and threads with `setParticipatedByMe(false)`; LRU. |
+| `snapshotTtlDays` | `number` | `7` | Nonpositive or nonfinite → `7`; no unlimited setting | Days a recorded list read stays replayable. Past it, the read is empty offline until viewed online again. |
+| `persistentStorage` | `boolean` | `false` | only an explicit `true` enables | Browser only, new in 5.0.0: once the cache opens, ask the browser to keep it (`navigator.storage.persist()`), at most once per page. Firefox shows the user a prompt. See [When the browser deletes the cache](/sdk/javascript/v5/offline-enable#when-the-browser-deletes-the-cache). |
+
+Count caps are always bounded and have no "unlimited" setting. `maxStorageSize`, `maxMediaCacheSize` and `cacheDurationDays` treat `<= 0` as unlimited. `snapshotTtlDays` is an exception: nonpositive or nonfinite values restore the 7-day default.
+
+## Public methods on CometChat
+
+| Method | Returns | Purpose |
+|---|---|---|
+| `isOfflineEnabled()` | `boolean` | Whether offline support is active for the current session. |
+| `getMediaCachingMode()` | `string` | The effective media caching mode (`"OFF"` whenever offline is not active). |
+| `getOfflineEncryptionStatus()` | `OfflineEncryptionStatus` | What encryption at rest is actually doing. |
+| `getPendingMessages(conversationId?)` | `Promise<BaseMessage[]>` | All queued/failed messages in the outbox. |
+| `retryMessage(message \| localMessageId, listener?)` | `Promise<void>` | Retry one message. |
+| `retryAllFailedMessages(listener?)` | `Promise<void>` | Retry every transiently failed message. |
+| `discardLocalMessage(message \| localMessageId, { onSuccess?, onError? }?)` | `Promise<void>` | Remove one unsent message from the outbox. |
+| `forceSyncNow(callback?)` | `void` | Request a catch-up sync. The callback reports acceptance or a refusal: `ERROR_OFFLINE_SYNC_IN_PROGRESS` for a running sync, `ERROR_OFFLINE_SYNC_COOLDOWN` within the 10-second cooldown, `ERROR_OFFLINE_DISABLED` when logged in with offline support inactive, or `USER_NOT_LOGGED_IN` without a session. Without a callback, refusals are silent. Acceptance is separate from sync completion, which arrives on the sync listener. |
+| `getSyncState()` | `string` | `"IDLE"` or `"SYNCING"`. |
+| `getLastSyncTimestamp()` | `Promise<number>` | Server time of the last successful sync, in epoch seconds. |
+| `clearOfflineCache()` | `Promise<void>` | Wipe the local cache (and fail any unsent messages). |
+| `getCacheSize()` | `Promise<number>` | Cache size in bytes (cached content before encryption plus media). |
+| `downloadMedia(attachment, listener?)` | `void` | Download and cache an attachment's bytes. |
+| `getCachedMediaPath(attachment)` | `Promise<string \| null>` | Storage handle of already-cached bytes, or `null`. |
+| `getCachedMediaObjectURL(attachment)` | `Promise<string \| null>` | A `blob:` URL for cached bytes, or `null`. Revoke it when done. |
+| `getExistingUploadFileRequest(receiverId, receiverType, parentMessageId?)` | `Promise<UploadFileRequest \| null>` | Re-attach to an in-progress offline upload. |
+
+On the returned `UploadFileRequest`, `getItems()` lists each file's status and `retryAttachment(fileId)` (optionally with an `UploadFileListener`) retries one failed file. New batches are created with `CometChat.createUploadFileRequest`; see [Upload files](/sdk/javascript/v5/upload-files).
+
+### Listener registration
+
+| Method | Listener |
+|---|---|
+| `addMessageListener(name, listener)` / `removeMessageListener(name)` | `MessageListener` (adds `onMessagesSynced`, `onMediaDownloaded`, `onMediaDownloadFailed`) |
+| `addOfflineMessageListener(name, listener)` / `removeOfflineMessageListener(name)` | `OfflineMessageListener` |
+| `addSyncListener(name, listener)` / `removeSyncListener(name)` | `SyncListener` |
+| `addOfflineCacheResetListener(name, listener)` / `removeOfflineCacheResetListener(name)` | `OfflineCacheResetListener` |
+| `addMediaDownloadListener(name, listener)` / `removeMediaDownloadListener(name)` | `MediaDownloadListener` |
+
+Sync and cache-reset registrations are valid before login and while offline support is disabled. They survive logout/login and internal SDK or offline-engine restarts within the same page or process. Register them again after a page reload or a new process launch. Registering the same `name` twice replaces the first listener.
+
+## Listeners and callbacks
+
+Every listener is constructed with an object of callbacks, for example `new CometChat.MessageFetchListener({ onCachedMessages, onServerMessages, onError })`.
+
+### Two-phase fetch listeners
+
+| Listener | Callbacks |
+|---|---|
+| `MessageFetchListener` | `onCachedMessages(messages)`, `onServerMessages(messages)`, `onError(error)` |
+| `ThreadFetchListener` | `onCachedThreads(threads)`, `onServerThreads(threads)`, `onError(error)` |
+| `MessageDetailsListener` | `onCachedMessage(message)`, `onServerMessage(message)`, `onError(error)` |
+| `ConversationFetchListener` | `onCachedConversations(conversations)`, `onServerConversations(conversations)`, `onError(error)` |
+| `ConversationDetailsListener` | `onCachedConversation(conversation)`, `onServerConversation(conversation)`, `onError(error)` |
+| `UserFetchListener` | `onCachedUsers(users)`, `onServerUsers(users)`, `onError(error)` |
+| `GroupFetchListener` | `onCachedGroups(groups)`, `onServerGroups(groups)`, `onError(error)` |
+| `GroupMemberFetchListener` | `onCachedGroupMembers(members)`, `onServerGroupMembers(members)`, `onError(error)` |
+| `BannedMemberFetchListener` | `onCachedBannedGroupMembers(members)`, `onServerBannedGroupMembers(members)`, `onError(error)` |
+| `ReactionFetchListener` | `onCachedReactions(reactions)`, `onServerReactions(reactions)`, `onError(error)` |
+| `NotificationFeedFetchListener` | `onCachedNotificationFeedItems(items)`, `onServerNotificationFeedItems(items)`, `onError(error)` |
+
+### Send, sync, cache, and media listeners
+
+| Listener | Callbacks |
+|---|---|
+| `MessageSentListener` | `onMessagePending(message)`, `onMessageSent(message)`, `onError(error)` |
+| `OfflineMessageListener` | `onOutboxMessagePending(message)`, `onOutboxMessageSent(message)`, `onOutboxMessageFailed(message, reason)` |
+| `SyncListener` | `onConversationSyncStarted()`, `onConversationSyncCompleted(conversations)`, `onConversationSyncError(error)`, `onMessageSyncStarted()`, `onMessageSyncCompleted(messages, outcome)`, `onMessageSyncError(error)` |
+| `OfflineCacheResetListener` | `onOfflineCacheReset(reason, pendingMessagesLost)`; `pendingMessagesLost` is `-1` (`CometChat.OFFLINE_PENDING_COUNT_UNKNOWN`) when the number is unknown |
+| `MediaCallbackListener` | `onSuccess(localPath)`, `onProgress(percent)`, `onError(error)` |
+| `MediaDownloadListener` | `onMediaDownloaded(messageId, attachmentId, localPath)`, `onMediaDownloadFailed(messageId, attachmentId, error)` |
+| `MessageListener` | `onMessagesSynced(messages)`, `onMediaDownloaded`, `onMediaDownloadFailed` (offline additions to the existing listener) |
+
+## Enums
+
+| Enum | Values |
+|---|---|
+| `MediaCachingMode` | `AUTO` (auto-download + retain received media), `OFF` (skip auto-download; metadata still cached) |
+| `PendingMessageOverflowPolicy` | `DROP_OLDEST` (evict the oldest pending to admit a newer send), `REJECT_NEWEST` (reject the new send) |
+| `EncryptionFailureBehavior` | `ONLINE_ONLY` (server-only; never plaintext), `PLAINTEXT_FALLBACK` (open an unencrypted cache) |
+| `MessageStatus` | `PENDING`, `SENDING`, `SENT`, `DELIVERED`, `READ`, `FAILED` |
+| `MessageFailureReason` | `TRANSIENT`, `PERMANENT`, `QUEUE_OVERFLOW`, `QUEUE_FULL`, `BYTE_OVERFLOW`, `DISCARDED` — see [Send while offline](/sdk/javascript/v5/offline-send#message-status-and-failure-reason) |
+| `MessageSource` | `REALTIME`, `SYNC` (delivered by a catch-up sweep) |
+| `SyncOutcome` | `CAUGHT_UP` (changelog fully replayed), `PARTIAL` (a page was ingested but more remains) |
+| `SyncState` | `IDLE`, `SYNCING` |
+| `OfflineCacheResetReason` | `KEY_LOST`, `WRONG_KEY`, `CORRUPTED`, `ESCALATED`, `ENCRYPTION_CHANGED`, `SCHEMA_RESET`, `EVICTED`. See [When the cache resets](/sdk/javascript/v5/offline-sync#when-the-cache-resets) |
+
+All enums are string-valued and exposed on the `CometChat` namespace (for example `CometChat.MessageStatus.PENDING`).
+
+## Model fields
+
+| Field | Type | Meaning |
+|---|---|---|
+| `BaseMessage.getLocalMessageId()` | `string` | SDK-generated local handle for an optimistic/offline send; the stable key to reconcile the row when the server ack arrives. |
+| `BaseMessage.getStatus()` | `string` | `MessageStatus` values for messages tracked by the offline layer; calls use call-status strings instead. |
+| `BaseMessage.getFailureReason()` | `MessageFailureReason` | Why the send failed; set only while `FAILED`. |
+| `BaseMessage.getSource()` | `MessageSource` | `REALTIME` for a live message, `SYNC` for one delivered by catch-up. |
+| `BaseMessage.getUpdatedAt()` | `number` | Last update time of the message. |
+| `Attachment.getLocalPath()` | `string` | Storage handle of cached media bytes (`opfs:…` in a browser, a file path on Electron), or empty when not cached. Never sent to the server. |
+
+## Error codes
+
+The offline-related codes the SDK raises:
+
+| Code | Raised when |
+|---|---|
+| `FAILED_TO_FETCH` | A request got no answer (offline or dropped): a two-phase read's `onError` after the cached page, the not-connected notice on a queued send, and sync errors. |
+| `ERROR_OFFLINE_SYNC_IN_PROGRESS` | `forceSyncNow(callback)` was called while a sync is already running. Constant: `CometChat.ERROR_OFFLINE_SYNC_IN_PROGRESS`. |
+| `ERROR_OFFLINE_SYNC_COOLDOWN` | `forceSyncNow(callback)` was called less than 10 seconds after the last sync started; `details.retryAfterMs` has the remaining time. Constant: `CometChat.ERROR_OFFLINE_SYNC_COOLDOWN`. |
+| `ERROR_OFFLINE_DISABLED` | An offline-only operation was called while offline support is not active. Constant: `CometChat.ERROR_OFFLINE_DISABLED`. |
+| `ERROR_OFFLINE_MESSAGE_DISCARDED` | A queued message was removed before it could send. Constant: `CometChat.ERROR_OFFLINE_MESSAGE_DISCARDED`. |
+| `ERROR_OFFLINE_MESSAGE_UNSENDABLE` | The saved file of a queued media message is gone, so it can't be sent. It stays in the queue as `FAILED` with the reason `PERMANENT` until you discard it. |
+| `ERROR_OUTBOX_AUTO_FLUSH_CAP_REACHED` | A queued message got no answer after five automatic reconnect attempts. It is `FAILED` with the reason `TRANSIENT`, and you can retry it. |
+| `ERROR_OFFLINE_MESSAGE_IN_FLIGHT` | `retryMessage` / `discardLocalMessage` targeted a message that is already being sent. Constant: `CometChat.ERROR_OFFLINE_MESSAGE_IN_FLIGHT`. |
+| `ERROR_OFFLINE_MESSAGE_NOT_FOUND` | `retryMessage` / `discardLocalMessage` found no unsent message with the given local id. Constant: `CometChat.ERROR_OFFLINE_MESSAGE_NOT_FOUND`. |
+| `ERROR_OFFLINE_MESSAGE_PERSIST_FAILED` | The local cache was briefly unavailable, so `getPendingMessages`, `retryMessage`, `retryAllFailedMessages` or `discardLocalMessage` could not read it. Try again. |
+| `ERROR_PENDING_QUEUE_LIMIT` | A send was refused because the outbox is full (failure reason `QUEUE_FULL`); `details.maxPendingMessages` holds the cap. |
+| `PERMANENT` / `BYTE_OVERFLOW` | A media send was refused before it was queued: its file could not be copied (`PERMANENT`), or one of its files is larger than `maxMediaCacheSize` (`BYTE_OVERFLOW`). |
+| `REQUEST_IN_PROGRESS` | A fetch was started on a messages, threads, reactions or notification-feed request while an earlier fetch on the same object is still running. |
+| `ERROR_INVALID_FILE_URL` | `downloadMedia` was given an attachment without a URL. |
+| `ERROR_MEDIA_UNAVAILABLE` | `downloadMedia` was called while offline support is not running, or the file could not be downloaded. |
+| `ERROR_JSON_EXCEPTION` | A sync request got a 2xx answer with an unreadable body; `details.httpStatus` holds the status. |
+| `USER_NOT_LOGGED_IN` | `forceSyncNow(callback)` was called with nobody logged in. |
+
+## Cache-supported filters
+
+A cached read answers only if **every** filter on the request can be computed locally. One server-only filter empties the cached phase while the server phase still answers in full.
+
+| Request | Answered from the cache | Server-only (empties the cached phase) |
+|---|---|---|
+| `MessagesRequest` | categories, types, parent message id, hide replies, hide deleted messages, tags, hide quoted messages, has mentions, mentioned UIDs, unread, has attachments, attachment types, has reactions, hide messages from blocked users | `searchKeyword`, `hasLinks`, `updatesOnly`, `interactionGoalCompletedOnly`, `UID` and `GUID` set together |
+| `ConversationsRequest` | conversation type, unread, tags, user tags, group tags, hide/only agentic, with-blocked-info, include blocked users, pinned-by | `searchKeyword` |
+
+Enrichment flags (`withTags`, `withParent`, mentions-with-tag/blocked info, `withUserAndGroupTags`) decorate a result without narrowing it and never gate the cache. Entity lists (users, groups, members, banned members, reactions, notification feed, threads) are replayed from recorded requests rather than filtered locally. A request with a search keyword is not recorded, and neither is a `UsersRequest` or `GroupMembersRequest` with a status filter, so their cached phase is empty. Pinned and saved message reads are answered from their own lists, not from the message cache.
+
+## Existing code
+
+The main fetch and send methods haven't changed: the listener is an **additive optional argument** and every method keeps returning its Promise. With offline off, a listener-bearing call behaves like the single-callback form.
+
+## Method reference
+
+<Accordion title="Signatures, results and errors">
+
+| Field | Value |
+| --- | --- |
+| Package and import | `@cometchat/chat-sdk-javascript` · `import { CometChat } from "@cometchat/chat-sdk-javascript";` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/javascript-v5.json) |
+| Methods | `AppSettingsBuilder.offline` — `offline(enabled?: boolean): this` |
+|  | `AppSettingsBuilder.setOfflineConfig` — `setOfflineConfig(config: OfflineConfig): this` |
+|  | `BaseMessage.getFailureReason` — `getFailureReason(): string` |
+|  | `BaseMessage.getStatus` — `getStatus(): string` |
+|  | `CometChat.addMediaDownloadListener` — `static addMediaDownloadListener(name: string, listener: any): void` |
+|  | `CometChat.addMessageListener` — `static addMessageListener(name: string, messageListener: MessageListener): void` |
+|  | `CometChat.addOfflineCacheResetListener` — `static addOfflineCacheResetListener(name: string, listener: OfflineCacheResetListener \| any): void` |
+|  | `CometChat.addOfflineMessageListener` — `static addOfflineMessageListener(name: string, listener: any): void` |
+|  | `CometChat.addSyncListener` — `static addSyncListener(name: string, listener: any): void` |
+|  | `CometChat.clearOfflineCache` — `static clearOfflineCache(): Promise<void>` |
+|  | `CometChat.createUploadFileRequest` — `static createUploadFileRequest(receiverId: string, receiverType: string): UploadFileRequest` |
+|  | `CometChat.discardLocalMessage` — `static discardLocalMessage(message: string \| any, listener?: { onSuccess?: Function; onError?: Function; }): Promise<void>` |
+|  | `CometChat.downloadMedia` — `static downloadMedia(attachment: any, callback?: MediaCallbackListener): void` |
+|  | `CometChat.forceSyncNow` — `static forceSyncNow(callback?: (error?: any) => void): void` |
+|  | `CometChat.getCacheSize` — `static getCacheSize(): Promise<number>` |
+|  | `CometChat.getCachedMediaObjectURL` — `static getCachedMediaObjectURL(attachment: any): Promise<string \| null>` |
+|  | `CometChat.getCachedMediaPath` — `static getCachedMediaPath(attachment: any): Promise<string \| null>` |
+|  | `CometChat.getExistingUploadFileRequest` — `static getExistingUploadFileRequest(receiverId: string, receiverType: string, parentMessageId?: string \| number): Promise<UploadFileRequest \| null>` |
+|  | `CometChat.getLastSyncTimestamp` — `static getLastSyncTimestamp(): Promise<number>` |
+|  | `CometChat.getMediaCachingMode` — `static getMediaCachingMode(): string` |
+|  | `CometChat.getOfflineEncryptionStatus` — `static getOfflineEncryptionStatus(): OfflineEncryptionStatus` |
+|  | `CometChat.getPendingMessages` — `static getPendingMessages(conversationId?: string): Promise<any[]>` |
+|  | `CometChat.getSyncState` — `static getSyncState(): string` |
+|  | `CometChat.isOfflineEnabled` — `static isOfflineEnabled(): boolean` |
+|  | `CometChat.removeMediaDownloadListener` — `static removeMediaDownloadListener(name: string): void` |
+|  | `CometChat.removeMessageListener` — `static removeMessageListener(name: string): void` |
+|  | `CometChat.removeOfflineCacheResetListener` — `static removeOfflineCacheResetListener(name: string): void` |
+|  | `CometChat.removeOfflineMessageListener` — `static removeOfflineMessageListener(name: string): void` |
+|  | `CometChat.removeSyncListener` — `static removeSyncListener(name: string): void` |
+|  | `CometChat.retryAllFailedMessages` — `static retryAllFailedMessages(listener?: MessageSentListener): Promise<void>` |
+|  | `CometChat.retryMessage` — `static retryMessage(message: string \| any, listener?: MessageSentListener): Promise<void>` |
+|  | `UploadFileRequest.getItems` — `getItems(): UploadFileInfo[]` |
+|  | `UploadFileRequest.retryAttachment` — `retryAttachment(fileId: string, listener?: UploadFileListener): void` |
+| Returns | `AppSettingsBuilder.offline()`: The same builder; the shorthand value is kept unless a config object is also set.<br/><br/>`AppSettingsBuilder.setOfflineConfig()`: The same builder; a config object wins over the shorthand.<br/><br/>`BaseMessage.getFailureReason()` · `BaseMessage.getStatus()`: Declared as `string`; at runtime the stored value can be `undefined`.<br/><br/>`CometChat.addMediaDownloadListener()` · `CometChat.addMessageListener()` · `CometChat.addOfflineCacheResetListener()` · `CometChat.addOfflineMessageListener()` · `CometChat.addSyncListener()` · `CometChat.removeMediaDownloadListener()` · `CometChat.removeMessageListener()` · `CometChat.removeOfflineCacheResetListener()` · `CometChat.removeOfflineMessageListener()` · `CometChat.removeSyncListener()`: Void. Registration and removal are local; nothing is returned.<br/><br/>`CometChat.clearOfflineCache()`: Promise that resolves with no value.<br/><br/>`CometChat.createUploadFileRequest()`: Sync UploadFileRequest; creating it uploads and sends nothing.<br/><br/>`CometChat.discardLocalMessage()`: Promise of void; the optional onSuccess receives the local ID.<br/><br/>`CometChat.downloadMedia()`: Void; the result reaches the optional callback.<br/><br/>`CometChat.forceSyncNow()`: Void; the optional callback reports acceptance or refusal, not completion.<br/><br/>`CometChat.getCacheSize()`: Promise resolving a number; no active cache resolves the empty size.<br/><br/>`CometChat.getCachedMediaObjectURL()` · `CometChat.getCachedMediaPath()`: Promise of string or null; null when nothing is cached for the attachment.<br/><br/>`CometChat.getExistingUploadFileRequest()`: Promise of UploadFileRequest or null; null when no stored batch matches and whenever offline support is off.<br/><br/>`CometChat.getLastSyncTimestamp()`: Promise resolving number; a failed or unavailable read resolves the never-synced value.<br/><br/>`CometChat.getMediaCachingMode()`: Sync string; OFF when offline support is not active, otherwise the active mode.<br/><br/>`CometChat.getOfflineEncryptionStatus()`: Sync OfflineEncryptionStatus: what encryption is actually doing.<br/><br/>`CometChat.getPendingMessages()`: Promise of an array of pending, sending and failed messages; empty with no outbox.<br/><br/>`CometChat.getSyncState()`: Sync string; IDLE when no cache is active.<br/><br/>`CometChat.isOfflineEnabled()`: Sync boolean; false with no active session or store, and on an internal lookup error.<br/><br/>`CometChat.retryAllFailedMessages()`: Promise of void; with no outbox it resolves.<br/><br/>`CometChat.retryMessage()`: Promise of void; settles with the retried message's outcome, rejects on a refusal.<br/><br/>`UploadFileRequest.getItems()`: Sync UploadFileInfo[]: one entry per file of this request's batch.<br/><br/>`UploadFileRequest.retryAttachment()`: Void; a batch action, not a send acknowledgement. |
+| Prerequisites | `AppSettingsBuilder.offline()`: A boolean. The setter alone does not prove offline support is active.<br/><br/>`AppSettingsBuilder.setOfflineConfig()`: An OfflineConfig object. Effective at init and login.<br/><br/>`BaseMessage.getFailureReason()` · `BaseMessage.getStatus()`: Call it on an instance of its class.<br/><br/>`CometChat.addMediaDownloadListener()` · `CometChat.addMessageListener()` · `CometChat.addOfflineCacheResetListener()` · `CometChat.addOfflineMessageListener()` · `CometChat.addSyncListener()` · `CometChat.removeMediaDownloadListener()` · `CometChat.removeMessageListener()` · `CometChat.removeOfflineCacheResetListener()` · `CometChat.removeOfflineMessageListener()` · `CometChat.removeSyncListener()`: For registration, a listener object and registration ID; for removal, the registered ID. Listeners can register before `CometChat.init()` and login; events need a live session.<br/><br/>`CometChat.clearOfflineCache()` · `CometChat.getCacheSize()`: Active offline support for a real result. CometChat.clearOfflineCache() also discards unsent messages.<br/><br/>`CometChat.createUploadFileRequest()`: The receiver ID and type of the batch to come.<br/><br/>`CometChat.discardLocalMessage()` · `CometChat.getPendingMessages()` · `CometChat.retryAllFailedMessages()` · `CometChat.retryMessage()`: Active offline support (an outbox). The retry and discard calls take the message or its local ID.<br/><br/>`CometChat.downloadMedia()` · `CometChat.getCachedMediaObjectURL()` · `CometChat.getCachedMediaPath()`: An attachment with a usable URL; an active media cache for a cached result or a download.<br/><br/>`CometChat.forceSyncNow()`: A logged-in session with active offline support; otherwise the callback reports a refusal.<br/><br/>`CometChat.getExistingUploadFileRequest()`: The earlier batch's receiver ID and type (and parent message ID, when used); active offline support for a non-null result.<br/><br/>`CometChat.getLastSyncTimestamp()` · `CometChat.getMediaCachingMode()` · `CometChat.getOfflineEncryptionStatus()` · `CometChat.getSyncState()` · `CometChat.isOfflineEnabled()`: None: it reads local state, also before login and with offline support off.<br/><br/>`UploadFileRequest.getItems()`: A request with a batch; pending and failed files are not attachments yet.<br/><br/>`UploadFileRequest.retryAttachment()`: A request, and the files or file IDs the call names. |
+| Errors | `AppSettingsBuilder.offline()` · `AppSettingsBuilder.setOfflineConfig()`: Synchronous. Incorrect configuration can surface when fetching the request or starting the SDK.<br/><br/>`BaseMessage.getFailureReason()` · `BaseMessage.getStatus()` · `CometChat.createUploadFileRequest()` · `CometChat.getSyncState()` · `CometChat.isOfflineEnabled()` · `UploadFileRequest.getItems()`: Synchronous; no rejection.<br/><br/>`CometChat.addMediaDownloadListener()` · `CometChat.addMessageListener()` · `CometChat.addOfflineCacheResetListener()` · `CometChat.addOfflineMessageListener()` · `CometChat.addSyncListener()` · `CometChat.removeMediaDownloadListener()` · `CometChat.removeMessageListener()` · `CometChat.removeOfflineCacheResetListener()` · `CometChat.removeOfflineMessageListener()` · `CometChat.removeSyncListener()`: Synchronous; a registration error is caught and logged.<br/><br/>`CometChat.clearOfflineCache()`: Failures are logged and swallowed; the Promise does not reject.<br/><br/>`CometChat.discardLocalMessage()` · `CometChat.retryMessage()`: Disabled, not-found and store refusals reject, and reach the listener or onError when passed.<br/><br/>`CometChat.downloadMedia()`: Synchronous. An invalid URL reports ERROR_INVALID_FILE_URL and a missing cache ERROR_MEDIA_UNAVAILABLE to the callback.<br/><br/>`CometChat.forceSyncNow()`: Synchronous; not logged in, disabled, already running and cooldown are reported to the callback.<br/><br/>`CometChat.getCacheSize()`: Errors of an active cache can reject; no active cache is not an error.<br/><br/>`CometChat.getCachedMediaObjectURL()` · `CometChat.getCachedMediaPath()`: A null result is not an error; the cache can reject.<br/><br/>`CometChat.getExistingUploadFileRequest()`: A missing batch is not an error (it resolves null); a failed store read can reject.<br/><br/>`CometChat.getLastSyncTimestamp()`: A failed read is logged and gives the never-synced value; nothing rejects.<br/><br/>`CometChat.getMediaCachingMode()` · `CometChat.getOfflineEncryptionStatus()`: Never throws: an internal error gives the disabled value.<br/><br/>`CometChat.getPendingMessages()`: A store that is opening, unavailable or unreadable rejects.<br/><br/>`CometChat.retryAllFailedMessages()`: Store failures reject; an empty or inactive outbox is not an error.<br/><br/>`UploadFileRequest.retryAttachment()`: Synchronous; outcomes arrive on the UploadFileListener. |
+| Related | [Offline support](/sdk/javascript/v5/offline-overview) · [Encrypt the cache](/sdk/javascript/v5/offline-encryption) · [Upload files](/sdk/javascript/v5/upload-files) · [Send while offline](/sdk/javascript/v5/offline-send#message-status-and-failure-reason) |
+
+</Accordion>

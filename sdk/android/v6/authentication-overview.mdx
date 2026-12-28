@@ -1,0 +1,290 @@
+---
+title: "Authentication"
+sidebarTitle: "Authentication"
+description: "Log users in to the CometChat Android SDK with an auth token from your server, keep them logged in, and log them out."
+---
+
+Log your user in to CometChat after they log in to your app. In production, your server creates an auth token and your app passes it to `CometChat.login()`.
+
+<Tabs>
+<Tab title="Kotlin">
+```kotlin
+CometChat.login(authToken, object : CometChat.CallbackListener<User>() {
+    override fun onSuccess(user: User) {
+        Log.d(TAG, "Logged in as ${user.uid}")
+    }
+
+    override fun onError(e: CometChatException) {
+        Log.e(TAG, "Login failed: ${e.code}")
+    }
+})
+```
+</Tab>
+<Tab title="Java">
+```java
+CometChat.login(authToken, new CometChat.CallbackListener<User>() {
+    @Override
+    public void onSuccess(User user) {
+        Log.d(TAG, "Logged in as " + user.getUid());
+    }
+
+    @Override
+    public void onError(CometChatException e) {
+        Log.e(TAG, "Login failed: " + e.getCode());
+    }
+});
+```
+</Tab>
+</Tabs>
+
+Call it after `init()` has succeeded, one call at a time. The SDK keeps the session when the app closes, so you don't need a login on every start.
+
+## Check whose session it is
+
+A session that was kept on the device can belong to another account, for example when your app's own logout didn't reach CometChat. So never show the chat just because `getLoggedInUser()` returns a user. Compare its `uid` with the user that your app has verified:
+
+<Tabs>
+<Tab title="Kotlin">
+```kotlin
+fun openSession(
+    uid: String, // the user your app has verified
+    requestToken: (onToken: (String) -> Unit) -> Unit, // asks your server for a token
+    onReady: (User) -> Unit,
+    onFailed: (code: String?) -> Unit
+) {
+    fun isRightUser(user: User) = user.uid.equals(uid, ignoreCase = true) // UIDs are stored in lowercase
+
+    // The SDK always answers: without a connection, the session still ends on the device
+    fun logOut(then: () -> Unit) = CometChat.logout(object : CometChat.CallbackListener<String>() {
+        override fun onSuccess(result: String?) = then()
+        override fun onError(e: CometChatException) = then()
+    })
+
+    fun logIn() = requestToken { authToken ->
+        CometChat.login(authToken, object : CometChat.CallbackListener<User>() {
+            override fun onSuccess(user: User) {
+                if (isRightUser(user)) return onReady(user)
+                logOut { onFailed("WRONG_USER") }
+            }
+
+            override fun onError(e: CometChatException) = onFailed(e.code)
+        })
+    }
+
+    val restored = CometChat.getLoggedInUser()
+    when {
+        restored == null -> logIn()
+        isRightUser(restored) -> onReady(restored)
+        else -> logOut { logIn() } // another account's session was left on this device
+    }
+}
+```
+</Tab>
+<Tab title="Java">
+```java
+public final class ChatSession {
+    public interface OnToken { void accept(String authToken); }
+    public interface TokenSource { void request(OnToken onToken); } // asks your server for a token
+    public interface Callback { void onReady(User user); void onFailed(String code); }
+
+    /** Pass the uid of the user that your app has verified. */
+    public static void open(String uid, TokenSource tokens, Callback callback) {
+        User restored = CometChat.getLoggedInUser();
+        if (restored == null) {
+            logIn(uid, tokens, callback);
+        } else if (isRightUser(restored, uid)) {
+            callback.onReady(restored);
+        } else {
+            // Another account's session was left on this device
+            logOut(() -> logIn(uid, tokens, callback));
+        }
+    }
+
+    private static boolean isRightUser(User user, String uid) {
+        return uid.equalsIgnoreCase(user.getUid()); // UIDs are stored in lowercase
+    }
+
+    private static void logIn(String uid, TokenSource tokens, Callback callback) {
+        tokens.request(authToken -> CometChat.login(authToken, new CometChat.CallbackListener<User>() {
+            @Override
+            public void onSuccess(User user) {
+                if (isRightUser(user, uid)) {
+                    callback.onReady(user);
+                } else {
+                    logOut(() -> callback.onFailed("WRONG_USER"));
+                }
+            }
+
+            @Override
+            public void onError(CometChatException e) {
+                callback.onFailed(e.getCode());
+            }
+        }));
+    }
+
+    // The SDK always answers: without a connection, the session still ends on the device
+    private static void logOut(Runnable then) {
+        CometChat.logout(new CometChat.CallbackListener<String>() {
+            @Override
+            public void onSuccess(String result) {
+                then.run();
+            }
+
+            @Override
+            public void onError(CometChatException e) {
+                then.run();
+            }
+        });
+    }
+}
+```
+</Tab>
+</Tabs>
+
+- **Call it on every app start and after every login to your app,** once `init()` has succeeded.
+- **Wait for `onReady` before you show anything.** Add listeners, fetch conversations and open the chat only then.
+- **Take the `uid` from your app's own verified session,** not from a text field or an old setting.
+- **Don't call it while a logout is running.** Until `logout()` calls back, `getLoggedInUser()` still returns the old user, and a session that you open meanwhile can be ended by that logout.
+- If several screens can call it, share one running call for each user. A second `login()` at the same time fails with `ERROR_LOGIN_IN_PROGRESS`.
+
+## Create the user first
+
+A user must exist in CometChat before they can log in:
+
+- **In production,** your server creates the user with the [Create User API](/rest-api/users/create) when they sign up in your app.
+- **While you develop,** create users in the [Dashboard](https://app.cometchat.com), or use the test users `cometchat-uid-1` to `cometchat-uid-5`.
+
+## Log in with an auth token
+
+1. Your app asks your server for a token, with your app's own login session.
+2. Your server creates one with the [Create Auth Token API](/rest-api/auth-tokens/create) and its REST API key.
+3. Your app passes the token to `CometChat.login(authToken, listener)`.
+
+Use it with `openSession()` or `ChatSession.open()` above. [Server-side auth tokens](/sdk/android/v6/server-side-auth-tokens) has the server code for Node.js and PHP. Your server decides whose token it creates from its own session. Never let the app choose the UID.
+
+If another user is logged in, or the same user has a new token, `login()` logs the old session out first.
+
+## Log in with the Auth Key (development only)
+
+<Warning>
+Never ship the Auth Key in a release build. Anyone who unpacks the APK can read it and log in as any of your users. In an app that isn't debuggable, the SDK writes one warning about this to Logcat.
+</Warning>
+
+<Tabs>
+<Tab title="Kotlin">
+```kotlin
+CometChat.login("cometchat-uid-1", "AUTH_KEY", object : CometChat.CallbackListener<User>() {
+    override fun onSuccess(user: User) {
+        Log.d(TAG, "Logged in as ${user.uid}")
+    }
+
+    override fun onError(e: CometChatException) {
+        Log.e(TAG, "Login failed: ${e.code}")
+    }
+})
+```
+</Tab>
+<Tab title="Java">
+```java
+CometChat.login("cometchat-uid-1", "AUTH_KEY", new CometChat.CallbackListener<User>() {
+    @Override
+    public void onSuccess(User user) {
+        Log.d(TAG, "Logged in as " + user.getUid());
+    }
+
+    @Override
+    public void onError(CometChatException e) {
+        Log.e(TAG, "Login failed: " + e.getCode());
+    }
+});
+```
+</Tab>
+</Tabs>
+
+Keep this call in a debug source set (`src/debug`), so that it can't reach a release build.
+
+## Log out
+
+Log out of CometChat when the user logs out of your app, and let the next user log in only after the callback:
+
+<Tabs>
+<Tab title="Kotlin">
+```kotlin
+CometChat.logout(object : CometChat.CallbackListener<String>() {
+    override fun onSuccess(result: String?) {
+        Log.d(TAG, "Logged out")
+    }
+
+    override fun onError(e: CometChatException) {
+        Log.e(TAG, "Logout failed: ${e.code}")
+    }
+})
+```
+</Tab>
+<Tab title="Java">
+```java
+CometChat.logout(new CometChat.CallbackListener<String>() {
+    @Override
+    public void onSuccess(String result) {
+        Log.d(TAG, "Logged out");
+    }
+
+    @Override
+    public void onError(CometChatException e) {
+        Log.e(TAG, "Logout failed: " + e.getCode());
+    }
+});
+```
+</Tab>
+</Tabs>
+
+The session on the device ends even when the server can't be reached, and `onSuccess` is called. When the server doesn't answer, this can take 15 seconds or more, so show progress. With offline support on, logging out also deletes the user's saved chats and unsent messages. If you use push notifications, [unregister the push token](/sdk/android/v6/notifications#unregister-the-push-token) first.
+
+## Handle a session that ends by itself
+
+When an auth token has expired or was deleted, the server refuses the next request. The SDK then ends the session on the device and calls `logoutSuccess()` on your login listeners, the same callback as for your own `logout()`. [Session listeners](/sdk/android/v6/session-listeners#log-in-again-when-a-session-ends) shows how to tell them apart and log the user in again.
+
+## Errors
+
+| Code | What to do |
+| --- | --- |
+| `ERROR_UNHANDLED_EXCEPTION`, with a message that `init()` has not run | Call `init()` and wait for `onSuccess` |
+| `ERR_UID_NOT_FOUND` | Create the user first |
+| `ERROR_BLANK_AUTHTOKEN` | The token is empty: check your server's answer |
+| `AUTH_ERR_AUTH_TOKEN_NOT_FOUND` | The token is wrong, expired or deleted, or belongs to another app: get a new one |
+| `ERROR_LOGIN_IN_PROGRESS` | A login is already running: wait for its answer |
+| `ERROR_INTERNET_UNAVAILABLE` | There is no connection: try again later |
+
+## Method reference
+
+<Accordion title="Signatures and errors">
+
+| Field | Value |
+| --- | --- |
+| Library | `com.cometchat:chat-sdk-android` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/android-v6.json) |
+| Import | `com.cometchat.chat.core.CometChat` |
+| Methods | `CometChat.getLoggedInUser()` returns `User` |
+|  | `CometChat.login(String uid, String apiKey, CallbackListener<User> listener)` |
+|  | `CometChat.login(String authToken, CallbackListener<User> listener)` |
+|  | `CometChat.logout(CallbackListener<String> listener)` |
+| Prerequisites | `CometChat.init()` has succeeded |
+| Errors from the SDK | `CometChat.login()`: `ERROR_API_KEY_NOT_FOUND`, `ERROR_BLANK_AUTHTOKEN`, `ERROR_INVALID_UID`, `ERROR_LOGIN_IN_PROGRESS`, `ERROR_LOGOUT_FAIL`, `ERROR_UID_WITH_SPACE`<br/><br/>The server can send more. See [Error codes](/sdk/android/v6/error-codes) |
+
+</Accordion>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Server-side auth tokens" icon="server" href="/sdk/android/v6/server-side-auth-tokens">
+    Create tokens on your server
+  </Card>
+  <Card title="Session and token storage" icon="lock" href="/sdk/android/v6/session-and-token-storage">
+    How the SDK protects the session on the device
+  </Card>
+  <Card title="Session listeners" icon="right-to-bracket" href="/sdk/android/v6/session-listeners">
+    Respond to logins and logouts
+  </Card>
+  <Card title="Send a message" icon="paper-plane" href="/sdk/android/v6/send-message">
+    Send your first message
+  </Card>
+</CardGroup>
