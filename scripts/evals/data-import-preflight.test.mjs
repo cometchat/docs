@@ -54,7 +54,15 @@ test('messages: category and type branches are disjoint and content constraints 
   assert.deepEqual(new Set(formFields.mode.enum), new Set(['dateTime', 'date', 'time']));
   for (const key of ['mode', 'from', 'to', 'timezoneCode', 'dateTimeFormat']) assert.equal(formFields[key].type, 'string');
   const formItem = find('interactive', 'form').data.properties.interactiveData.properties.formFields.items;
-  const [other, date, label, choice] = formItem.anyOf;
+  const branch = (...types) => {
+    const matches = formItem.anyOf.filter(v => JSON.stringify(v.properties?.elementType?.enum) === JSON.stringify(types));
+    assert.equal(matches.length, 1, 'Missing or duplicate form field variant');
+    return matches[0];
+  };
+  const other = formItem.anyOf.find(v => v.not);
+  const date = branch('dateTime');
+  const label = branch('label');
+  const choice = branch('checkbox', 'dropdown', 'radio');
   assert.deepEqual(new Set(other.not.properties.elementType.enum), new Set(['dateTime', 'label', 'checkbox', 'dropdown', 'radio']));
   assert.deepEqual(date.properties.elementType.enum, ['dateTime']);
   assert.deepEqual(new Set(date.required), new Set(['label', 'mode', 'timezoneCode', 'dateTimeFormat']));
@@ -67,10 +75,25 @@ test('messages: category and type branches are disjoint and content constraints 
   assert.deepEqual(choice.required, ['options']);
   assert.equal(choice.properties.options.minItems, 2);
   const cancel = find('interactive', 'form').data.properties.interactiveData.properties.cancelElement;
-  assert.equal(cancel.properties.title.type, 'string');
-  assert.deepEqual(new Set(cancel.properties.style.enum), new Set(['primary', 'danger', 'transparent']));
+  const title = cancel.properties.title.anyOf;
+  const style = cancel.properties.style.anyOf;
+  assert.ok(title.find(v => v.type === 'string').pattern);
+  assert.ok(title.some(v => v.type === 'boolean') && style.some(v => v.type === 'boolean'));
+  assert.deepEqual(style.find(v => v.type === 'integer').enum, [0,1]);
+  assert.deepEqual(new Set(style.find(v => v.type === 'string').enum), new Set(['primary', 'danger', 'transparent','0','1']));
+  assert.deepEqual(cancel.properties.elementType.enum, ['button']);
+  assert.equal(cancel.properties.enabled.type, 'boolean');
+  assert.ok(date.properties.label.pattern && date.properties.dateTimeFormat.pattern);
+  assert.equal(date.properties.defaultValue.type, 'string');
+  assert.ok(find('interactive','form').data.properties.interactiveData.properties.title.pattern);
+  assert.deepEqual(find('interactive','card').data.properties.interactiveData.not.anyOf.map(v => v.required[0]), ['submitElement','cancelElement']);
   const scheduler = find('interactive', 'scheduler').data.properties.interactiveData;
   assert.equal(scheduler.properties.availability.type, 'object');
+  assert.equal(scheduler.properties.availability.minProperties, 1);
+  assert.equal(scheduler.properties.availability.additionalProperties.minItems, 1);
+  const fromPattern = new RegExp(scheduler.properties.availability.additionalProperties.items.properties.from.pattern);
+  assert.ok(fromPattern.test('2359') && fromPattern.test('0000'));
+  assert.ok(!fromPattern.test('0965') && !fromPattern.test('2400'));
   assert.ok(!scheduler.required.includes('dateRangeStart') && !scheduler.required.includes('dateRangeEnd'));
   assert.ok(find('custom', 'location').data.anyOf.length === 2);
   assert.ok(find('agentic', 'assistant'));
@@ -82,4 +105,10 @@ test('user constraints and overview label the batch limit as configurable', () =
   const overview = readFileSync(new URL('../../rest-api/data-import.mdx', import.meta.url), 'utf8');
   assert.match(users, /Entities per request\s*\|\s*50 \(default\)\s*\|[^\n]*configurable/i);
   assert.match(overview, /default maximum is \*\*50 records per request\*\*[^\n]*configured limit may vary/i);
+});
+
+test('members: import order is visible on the operation page and schema', () => {
+  const page = readFileSync(new URL('../../rest-api/data-import-apis/groups/import-group-members.mdx', import.meta.url), 'utf8');
+  assert.match(page, /import the corresponding .*users.* and .*groups/i);
+  assert.match(schema('members').properties.members.description, /Import the corresponding users and groups before running this example/i);
 });
