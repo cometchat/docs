@@ -118,11 +118,11 @@ app.post("/api/cometchat/token", requireSession, async (req, res) => {
 });
 ```
 
-UIDs may contain letters, digits, underscores and hyphens. Auth tokens don't expire by default; CometChat keeps a user's newest 100 tokens and retires the oldest. You can also store the token with your user and return it again instead of creating a new one.
+UIDs may contain letters, digits, underscores and hyphens. Auth tokens don't expire by default; CometChat keeps a user's newest 100 tokens and retires the oldest.
 
 ### Log in on the client
 
-Ask for a token only when there is no session, so a page reload doesn't create a new token.
+Ask for a token only when there is no session. A page reload then needs no request to your server.
 
 <Tabs>
 <Tab title="TypeScript">
@@ -199,40 +199,58 @@ On success, the `Promise` resolves with a [`User`](/sdk/reference/entities#user)
 
 ### When the SDK ends the session
 
-The SDK logs the user out by itself when the server stops accepting their auth token (error `AUTH_ERR_AUTH_TOKEN_NOT_FOUND`: the token was deleted, or retired after the user's 100 newest), and when another tab of your app logs out. The [Login Listener](#login-listener)'s `logoutSuccess` fires in each case. Log in again with a fresh token, unless your app signed out itself:
+The SDK logs the user out by itself when the server stops accepting their auth token (error `AUTH_ERR_AUTH_TOKEN_NOT_FOUND`: the token was deleted, or retired after the user's 100 newest), and when another tab of your app logs out. The [Login Listener](#login-listener)'s `logoutSuccess` fires in each case. If several requests are refused, it fires once for each of them, also just after a new login. Log in again with a token from your server, unless your app signed out itself:
 
 ```javascript
 let appSignedOut = false;
-let lastRelogin = 0;
+let relogin = null; // the login that is under way after the SDK ended the session
+let attempts = []; // when those logins started
 
 CometChat.addLoginListener(
   "session-watch",
   new CometChat.LoginListener({
     loginSuccess: () => {
-      appSignedOut = false;
+      if (!relogin) appSignedOut = false;
     },
-    logoutSuccess: async () => {
-      if (appSignedOut) return; // your app called CometChat.logout()
-      if (Date.now() - lastRelogin < 30000) return showSignIn(); // ended again right away: don't loop
-      lastRelogin = Date.now();
-      try {
-        onLoggedIn(await CometChat.login(await getAuthToken()));
-      } catch (error) {
-        showSignIn(); // your server refused: the user is signed out of your app too
-      }
+    logoutSuccess: () => {
+      if (appSignedOut || relogin) return; // your app signed out, or a new login is under way
+      relogin = logInAgain().finally(() => {
+        relogin = null;
+      });
     },
   })
 );
+
+async function logInAgain() {
+  attempts = attempts.filter((time) => Date.now() - time < 30000);
+  try {
+    while (attempts.length < 3) { // at most 3 logins in 30 seconds: don't loop
+      attempts.push(Date.now());
+      const authToken = await getAuthToken(); // fails if the user is signed out of your app too
+      await CometChat.login(authToken).catch(() => {}); // the check below decides
+      // Older requests can still be refused now, and each refusal ends the session again
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const user = await CometChat.getLoggedinUser();
+      if (user) return onLoggedIn(user);
+    }
+  } catch (error) {
+    console.log("Login failed with exception:", { error });
+  }
+  if (appSignedOut) return;
+  appSignedOut = true; // until the next login, so that this shows once
+  showSignIn();
+}
 
 // In your app's own sign-out:
 async function signOut() {
   appSignedOut = true;
   await endYourAppSession(); // first: your other tabs ask your server for a token when they see this logout
+  await relogin; // if a new login is under way, let it end first
   await CometChat.logout();
 }
 ```
 
-Requests in flight when the session ends reject with `AUTH_ERR_AUTH_TOKEN_NOT_FOUND`; retry them after the new login. Listeners you registered stay registered.
+Requests that the server refused reject with `AUTH_ERR_AUTH_TOKEN_NOT_FOUND`. Send them again after the new login. Listeners you registered stay registered.
 
 ## Login using Auth Key (development only)
 
