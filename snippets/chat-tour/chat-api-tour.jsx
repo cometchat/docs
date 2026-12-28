@@ -630,7 +630,7 @@ const created = await CometChat.createGroup(group);`,
       code: () =>
         `const message = new CometChat.TextMessage(
   "${guid}",
-  "Hey! Links unfurl on their own: https://www.cometchat.com/",
+  "Hey! Links unfurl on their own: https://www.cometchat.com/docs",
   CometChat.RECEIVER_TYPE.GROUP,
 );
 message.setMetadata({ customField: "value" });
@@ -638,7 +638,7 @@ message.setMetadata({ customField: "value" });
 const sent = await CometChat.sendMessage(message);`,
       exec: async () => {
         const CC = sdk.current;
-        const m = new CC.TextMessage(guid, "Hey! Links unfurl on their own: https://www.cometchat.com/", CC.RECEIVER_TYPE.GROUP);
+        const m = new CC.TextMessage(guid, "Hey! Links unfurl on their own: https://www.cometchat.com/docs", CC.RECEIVER_TYPE.GROUP);
         m.setMetadata({ customField: "value" });
         const sent = await CC.sendMessage(m);
         rememberStatus(sent);
@@ -1227,6 +1227,15 @@ const reasons = await CometChat.getFlagReasons();
     const active = list && list.querySelector('[aria-current="step"]');
     if (active && list.scrollWidth > list.clientWidth) list.scrollLeft = active.offsetLeft - list.clientWidth / 2 + active.clientWidth / 2;
   }, [step, open]);
+
+  // The poll step is the first call to the Polls extension's own host, and opening that connection can
+  // take a second. Open it when the step shows, so "Create poll" doesn't wait for it. The response
+  // doesn't matter. (Browsers drop an unused <link rel="preconnect"> before most visitors press Run.)
+  const onPollStep = !!current && current.id === "poll";
+  useEffect(() => {
+    if (!hydrated || !configured || !onPollStep) return;
+    fetch(`https://polls-${TOUR_CONFIG.region}.cometchat.io/`, { method: "HEAD", mode: "no-cors", credentials: "omit" }).catch(() => {});
+  }, [hydrated, onPollStep]);
 
   useEffect(() => {
     if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
