@@ -55,20 +55,21 @@ Learn more: [Credentials in the dashboard](/dashboard/application/credentials)
 Auth tokens do not expire by default, so your backend must end sessions.
 
 - Create a separate token for each sign-in by sending `"force": true` when you [create the auth token](/rest-api/auth-tokens/create). Without it, the API can return a token the user already has, and deleting that token also ends their other sessions.
-- On logout, log out of CometChat in your app first, then have your backend [delete that session's token](/rest-api/auth-tokens/delete).
+- On logout, have your backend [delete that session's token](/rest-api/auth-tokens/delete), even if the app is offline, is closed, or fails to log out of CometChat. Logging out in the app does not delete the token.
+- Log out of CometChat in the app as well, to clear the session on the device. If CometChat rejects a token because it was deleted, send the user back to your sign-in.
 - [Delete all of a user's tokens](/rest-api/auth-tokens/flush) when they reset their password, when you suspend them, or when you suspect their account is compromised.
 - When a user leaves your product, delete all of their tokens, then deactivate the CometChat user.
 - Before reusing a saved session, check that it belongs to the user signed in to your app.
 
 ## Limit what each user can do
 
-Role permissions default to `allow`. Until you change them, a signed-in user can list other users, message them, and create groups, whatever your interface shows.
+The role permissions that allow or deny an action default to `allow`. Until you change them, a signed-in user can list other users, message them, and create groups, whatever your interface shows.
 
 - Give each kind of user its own role, such as patient and doctor, and assign roles from your backend.
 - Review the permissions for every role. Start with who can list users, create groups, and message whom.
-- To block an action, set its permission to `deny`.
+- To block an action for a role, set its permission to `deny`. To limit it instead, for example so that patients can message only doctors, use the [role filters and friends-only mode](/rest-api/rbac-overview#rbac-permissions).
 - Use private groups for conversations with a fixed audience, and add members from your backend. Any user can join a public group.
-- If new group members must not read earlier messages, turn off access to history from before they joined.
+- If new group members must not read earlier messages, [turn off access to history from before they joined](/rest-api/rbac-overview#hide-group-messages-sent-before-a-member-joined). You set this for each group and member scope, not once for the whole app.
 - If your customers' data must stay separate, give each customer its own CometChat app.
 
 Learn more: [Role and scope permissions](/rest-api/rbac-overview) · [Roles](/rest-api/roles) · [Multi-tenancy](/fundamentals/multi-tenancy)
@@ -78,8 +79,8 @@ Learn more: [Role and scope permissions](/rest-api/rbac-overview) · [Roles](/re
 A webhook endpoint is a public URL on your server, so anyone can send a request to it.
 
 - Serve it over HTTPS, turn on Basic Authentication for the webhook, and check the credentials on every request.
-- Return `200 OK` within 2 seconds. Queue events and process them afterwards.
-- Turn on `retryOnFailure`. A retry can deliver the same event twice, so make sure your handler can safely process repeats.
+- After checking the credentials and the basic format, save the event to a durable queue, return `200 OK` within 2 seconds, and process it afterwards. If you cannot save it, return an error so that CometChat can retry.
+- Turn on `retryOnFailure`. A retry can deliver the same event twice, so make sure your handler can safely process repeats. For call events only, you can spot repeats with the documented [idempotency keys](/calls/webhooks#idempotency).
 - Retries are limited. For events you cannot afford to miss, check your data against the REST API on a schedule.
 
 Learn more: [Webhooks](/fundamentals/webhooks)
@@ -87,10 +88,11 @@ Learn more: [Webhooks](/fundamentals/webhooks)
 ## Protect media and messages
 
 - Use pre-signed URLs so that media links expire, and choose the shortest lifetime that works for you.
-- Do not store media links. Fetch the message again when you need the file.
-- Accept only the file types your product needs.
+- Anyone who has a pre-signed link can open it until it expires. Do not log, store, or share these links. Fetch the message again when an authorized user needs the file.
+- If your app is older, check that [**Media URL Access**](/dashboard/chat/settings) is not set to **Public URLs**. A new lifetime applies only to new links. Existing links keep their original expiry.
+- Accept only the file types your product needs. Set this in the [message and thread permissions](/rest-api/rbac-overview#2-messages) so that it is enforced on the server, not only in your app.
 - Turn on malware scanning, and add moderation rules for content you do not want, such as scams and spam.
-- If a moderation rule calls your own API, decide what happens when that API fails. By default, the message is approved.
+- If a moderation rule calls your own API, decide [what happens when that API fails](/moderation/engine-failures#what-happens-to-the-message), and test it. By default, the failed check counts as no match and your other rules still run. The stricter setting applies the rule's own action, which may flag the message instead of blocking it.
 - If you build your own message views, show message content as text, never as raw HTML.
 
 Learn more: [Pre-signed URLs](/fundamentals/presigned-urls) · [Moderation](/moderation/overview) · [Moderation engine failures](/moderation/engine-failures)
@@ -127,25 +129,26 @@ Learn more: [Bring Your Own Agents](/dashboard/byo-agents/byo-agents) · [Implem
 - Choose your [region](/deployment/shared-cloud) before you build.
 - Never store passwords, payment details, or government identifiers in user or message metadata.
 - Do not use an email address or phone number as the UID. A UID is visible to other users and cannot be changed.
-- Put user metadata that other users must not see under the `@private` key.
+- Put user metadata that other users must not see under the `@private` key. The user themselves and your backend can still read it, so do not use it to store secrets.
 - To delete a user for good, [delete the user](/rest-api/users/delete) with `"permanent": true`. Without it, the user is only deactivated. Permanent deletion cannot be undone.
-- Message retention is how long messages stay accessible, not a deletion schedule. Delete data yourself if you must remove it by a set date.
+- Message retention is how long messages stay accessible, not a deletion schedule. Delete data yourself if you must remove it by a set date. If you need to delete messages you can no longer reach through the API, contact support.
 - If you store messages offline, turn on cache encryption where available.
 - If you handle health information, sign a Business Associate Agreement (BAA) with CometChat before you send any.
 
 ## If a key is exposed
 
-Follow these steps in order to avoid downtime. If the key is being actively misused, delete it first and accept a short outage.
+For a planned replacement, follow [Rotate API keys](#rotate-api-keys). If a key was exposed, contain it first. Requests that use the old key fail until you deploy a new one.
 
-1. Create replacement keys and deploy them to your backend.
-2. Delete the exposed key. If it was a REST API Key, replace and delete **every** API key in the app, because a REST API Key can create other keys.
-3. Delete the auth tokens of the affected users, or of all users if you cannot tell who is affected.
-4. Look for users, groups, messages, webhooks, bots, or role changes you do not recognize.
-5. Find and fix how the key leaked.
+1. Delete the exposed key in the dashboard.
+2. Save your logs and a list of the app's current API keys before you delete or undo anything else.
+3. Create replacement keys in the dashboard and deploy them to your backend. If the exposed key was a REST API Key, also delete every key that existed before the replacements, and any key you do not recognize, because a REST API Key can create other keys. Keep the replacements.
+4. Delete the auth tokens of all users, unless you can show exactly which users were affected. Either type of key can be used to get a token for any user, and deleting the key does not end those tokens. This signs the users out. The API [deletes tokens for one user at a time](/rest-api/auth-tokens/flush), so use a script.
+5. Look for users, groups, messages, webhooks, bots, or role changes you do not recognize, and undo them.
+6. Find and fix how the key leaked. Check that the old keys no longer work and the new ones do.
 
 If a single user's account is compromised, delete all of that user's auth tokens and deactivate the user while you investigate.
 
-Need help? [Contact support](https://help.cometchat.com/) or [report a vulnerability](https://www.cometchat.com/vulnerability-disclosure-program).
+Need help containing an incident? [Contact support](https://help.cometchat.com/) or [report a vulnerability](https://www.cometchat.com/vulnerability-disclosure-program).
 
 ## Go-live checklist
 
@@ -160,14 +163,15 @@ Run this list before you go live, and again after any major change.
 - [ ] API keys are rotated on a schedule.
 - [ ] Each sign-in gets its own token, and logout deletes it.
 - [ ] A user's tokens are deleted on password reset, on suspension, and when they leave.
+- [ ] You have tested that a deleted token no longer works.
 
 **Permissions, webhooks, and content**
 
-- [ ] You have reviewed the permissions of every user role.
+- [ ] You have reviewed the permissions of every user role, and tested that blocked actions are refused.
 - [ ] Conversations with a fixed audience use private groups.
-- [ ] Every webhook uses HTTPS and Basic Authentication, and handles repeated events safely.
+- [ ] Every webhook uses HTTPS and Basic Authentication, saves events before it replies, and handles repeated events safely.
 - [ ] Media links expire, and file types are restricted.
-- [ ] Moderation rules are on for the content you do not want.
+- [ ] Moderation rules are on for the content you do not want, and you have tested what happens when your own moderation API fails.
 
 **Dashboard, agents, and data**
 
