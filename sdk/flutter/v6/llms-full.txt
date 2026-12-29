@@ -981,9 +981,9 @@ void stopWatching() => CometChat.removeConnectionListener('connection-banner');
 | --- | --- |
 | `onConnecting()` | The SDK is opening the connection |
 | `onConnected()` | The connection is open and events arrive |
-| `onDisconnected()` | The connection closed. The SDK tries again by itself. |
+| `onDisconnected()` | The connection closed or was lost. After a loss, the SDK tries again by itself. |
 | `onFeatureThrottled()` | CometChat paused some features, such as typing indicators, to keep messages flowing |
-| `onConnectionError(error)` | The connection failed |
+| `onConnectionError(error)` | The connection was lost, after `onDisconnected()`, or couldn't be opened. `error.message` has the reason. |
 
 ## Read the status once
 
@@ -1235,6 +1235,10 @@ The stream methods replace the `…FetchListener` classes when offline support i
 
 ## Changes the compiler won't show you
 
+- **Presence is off by default.** Without a presence setting, v5 sent the online and offline events of every user. v6 sends none. If your app listens to them, [choose whose presence you want](https://www.cometchat.com/docs/sdk/flutter/v6/user-presence).
+- **Refused users are reported.** `blockUser()`, `unblockUser()` and `addMembersToGroup()` return a result for each UID. In v5 each one was `success`. In v6, a user that the server refused has `fail`, or the error text for `addMembersToGroup()`. Check each value.
+- **A lost connection fires two callbacks:** `onDisconnected()`, then `onConnectionError()` with the reason. v5 fired only the second. `getConnectionStatus()` now returns `CometChatWSState.disconnected` where it returned `error`.
+- **Manual connections are managed after `connect()`.** With `setAutoEstablishSocketConnection(false)`, the SDK now reconnects after a drop, and closes the connection after 30 seconds in the background. See [Manage the connection yourself](https://www.cometchat.com/docs/sdk/flutter/v6/managing-web-sockets-connections-manually).
 - **`toJson()` writes seconds.** Dates in `toJson()` output of messages, users and groups are now Unix seconds, not milliseconds. If your app reads them, multiply by 1000. `fromMap()` still reads maps that older versions wrote.
 - **Region.** `init()` accepts any region that isn't empty. A mistyped region now fails when the SDK connects, not in `init()`.
 - **`setup_web` checks its downloads.** It stops when it has no checksum for your `drift` or `sqlite3` version. See [Platform setup](https://www.cometchat.com/docs/sdk/flutter/v6/platform-setup#web).
@@ -4020,10 +4024,14 @@ void stopWatchingSession() => CometChat.removeLoginListener('session');
 
 | Callback | When it fires |
 | --- | --- |
-| `loginSuccess(User)` | A login worked |
+| `loginSuccess(User)` | A login started a new session. It doesn't fire when the user is already logged in: `login()` with the same UID, or `loginWithAuthToken()` with the same token. The call itself still succeeds. |
 | `loginFailure(CometChatException)` | A login failed |
-| `logoutSuccess()` | `CometChat.logout()` worked |
+| `logoutSuccess()` | A session ended: `CometChat.logout()` worked, a login replaced it, or a failed login ended it |
 | `logoutFailure(CometChatException)` | `CometChat.logout()` failed |
+
+A login replaces the session when it is for another user, or when `loginWithAuthToken()` gets a new token for the same user. Then `logoutSuccess()` fires first, and `loginSuccess()` after it. A failed login ends the old session only when [offline support](https://www.cometchat.com/docs/sdk/flutter/v6/offline-overview) is on.
+
+So clear the user's data, such as unread counts, in `logoutSuccess()`. Don't open your login screen there without checking that no login is running.
 
 > **Warning**
 >
@@ -5491,10 +5499,18 @@ Use a stream method. It gives the cached page first, then the server's copy of t
 class ChatHistory {
   ChatHistory(this.uid);
   final String uid;
-  final messages = <int, BaseMessage>{};
+  final messages = <String, BaseMessage>{};
   late final _request =
       MessagesRequestBuilder().setUID(uid).setLimit(30).build();
   bool reachedStart = false;
+
+  // Every unsent message has id 0, so it goes by localMessageId until it is sent.
+  String _key(BaseMessage m) => m.id == 0 ? 'local-${m.localMessageId}' : '${m.id}';
+
+  void add(BaseMessage m) {
+    if (m.id != 0) messages.remove('local-${m.localMessageId}'); // it is sent now
+    messages[_key(m)] = m;
+  }
 
   Future<void> loadOlder(VoidCallback refresh) async {
     var cached = <BaseMessage>[];
@@ -5504,12 +5520,13 @@ class ChatHistory {
           cached = page.items;
         } else {
           for (final m in cached) {
-            messages.remove(m.id); // the server's page replaces the cached one
+            // The server's page replaces the cached one, except unsent messages.
+            if (m.id != 0) messages.remove(_key(m));
           }
           reachedStart = page.items.isEmpty;
         }
         for (final m in page.items) {
-          messages[m.id] = m;
+          add(m);
         }
         refresh();
       }
@@ -5520,6 +5537,8 @@ class ChatHistory {
   }
 }
 ```
+
+The cached page can hold messages that weren't sent yet. The server doesn't have them, so keep them when its page arrives. Pass the messages from your [send listener](https://www.cometchat.com/docs/sdk/flutter/v6/offline-send) to `add()` too: a sent message then takes the place of its unsent copy.
 
 ## Rules
 
@@ -5535,7 +5554,7 @@ With offline support off, the stream gives the server's page only. So you can us
 
 | Request | Methods | Match items by |
 | --- | --- | --- |
-| [`MessagesRequest`](https://www.cometchat.com/docs/sdk/flutter/v6/receive-message) | `streamPreviousPage()`, `streamNextPage()` | `id` |
+| [`MessagesRequest`](https://www.cometchat.com/docs/sdk/flutter/v6/receive-message) | `streamPreviousPage()`, `streamNextPage()` | `id`, or `localMessageId` while `id` is 0 |
 | [`ConversationsRequest`](https://www.cometchat.com/docs/sdk/flutter/v6/retrieve-conversations) | `streamNextPage()` | `conversationId` |
 | [`ThreadsRequest`](https://www.cometchat.com/docs/sdk/flutter/v6/thread-subscription) | `streamNextPage()` | `parentMessageId` |
 | [`UsersRequest`](https://www.cometchat.com/docs/sdk/flutter/v6/retrieve-users), [`BlockedUsersRequest`](https://www.cometchat.com/docs/sdk/flutter/v6/block-users) | `streamNextPage()` | `uid` |
@@ -7104,7 +7123,7 @@ Go through this list before you ship.
 
 - Build a request once and keep it. A new one starts from the beginning.
 - Wait for one page before you ask for the next.
-- Match items by ID, so that a message from the history and one from a listener don't both show.
+- Match items by ID, so that a message from the history and one from a listener don't both show. Every unsent message has `id` 0, so match it by `localMessageId` until it is sent.
 
 ## Sending
 
@@ -7113,8 +7132,12 @@ Go through this list before you ship.
 - With offline support, `ERR_CONNECTION` means that the message is waiting. Don't send it again.
 
 ```dart
+bool isSameMessage(BaseMessage a, BaseMessage b) =>
+    (a.id != 0 && a.id == b.id) ||
+    (a.localMessageId != null && a.localMessageId == b.localMessageId);
+
 void addOrReplace(List<BaseMessage> messages, BaseMessage message) {
-  final i = messages.indexWhere((m) => m.id == message.id);
+  final i = messages.indexWhere((m) => isSameMessage(m, message));
   if (i == -1) {
     messages.add(message);
   } else {
