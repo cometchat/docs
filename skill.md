@@ -91,6 +91,7 @@ iOS v5, Android v6 and Flutter v6.
     with `<provider>` one of `ably`, `agora`, `amazon-chime`, `firestore`, `mirrorfly`,
     `pubnub`, `pusher`, `socketio`, `supabase`, `talkjs` or `tencent`. Read it from the
     website each time rather than from memory, so you follow the current version.
+  - Before exporting real chat data, get explicit approval for the source and separate staging App ID and Region. Show a dry run, import and verify in staging, then ask separately and show a fresh dry run before production writes. Never reuse cleanup state for a different source or destination.
   - All the guides, and how the import works:
     https://www.cometchat.com/docs/fundamentals/data-import-and-migration.md
 - **A whole app or a clone**: ask `build a <app name> clone` or describe the app.

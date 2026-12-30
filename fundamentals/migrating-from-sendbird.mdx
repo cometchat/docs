@@ -396,9 +396,9 @@ The two SDKs behave differently in a few places:
   delivered or read with separate calls. Fetched messages carry the stored state in `deliveredAt` and `readAt`. See
   [Delivery and read receipts](/sdk/javascript/delivery-read-receipts) and
   [Typing indicators](/sdk/javascript/typing-indicators).
-- **Large groups.** Typing indicators work in groups of up to 1,000 online members and receipts in groups of up to 300
-  online members. Unread counts aren't updated in groups of more than 300 members. See
-  [Properties and constraints](/articles/properties-and-constraints).
+- **Large groups.** By default, real-time delivery and read receipts, typing indicators and unread counts are disabled at
+  300 or more non-banned group members, regardless of how many are online. This is a feature limit, not a group size
+  limit. See [Properties and constraints](/articles/properties-and-constraints).
 
 ## Step 3: Import your users, channels and messages
 
@@ -744,13 +744,19 @@ function oldestAccepted() {
 }
 
 // Removals that fail are saved in not-removed.json. Read it before changing the destination.
-const journalScope = { provider: 'sendbird', appId: COMETCHAT_APP_ID, region: COMETCHAT_REGION };
+const sourceAppId = SENDBIRD_APP_ID;
+if (sourceAppId === undefined || sourceAppId === null || !String(sourceAppId).trim() ||
+    !COMETCHAT_APP_ID || !COMETCHAT_REGION) {
+  throw new Error('Set the source app ID and destination CometChat App ID and region.');
+}
+const journalScope = { provider: 'sendbird', sourceAppId: String(sourceAppId), appId: COMETCHAT_APP_ID, region: COMETCHAT_REGION };
 function loadRemovalJournal() {
   if (!existsSync('not-removed.json')) return { entries: [] };
   const journal = JSON.parse(readFileSync('not-removed.json', 'utf8'));
-  if (journal?.provider !== journalScope.provider || journal.appId !== journalScope.appId ||
+  if (journal?.provider !== journalScope.provider || journal.sourceAppId !== journalScope.sourceAppId ||
+      journal.appId !== journalScope.appId ||
       journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
-    throw new Error('Check the original provider, CometChat App ID and region for not-removed.json. Use a separate folder for each import.');
+    throw new Error('Check the original provider app ID, CometChat App ID and region for not-removed.json. Use a separate folder for each source and destination. Do not reuse an unscoped journal.');
   }
   return journal;
 }
@@ -878,6 +884,17 @@ try {
   throw err;
 }
 process.on('exit', () => rmSync('bans.lock', { force: true }));
+function loadBanJournal() {
+  if (!existsSync('temporary-bans.json')) return [];
+  const journal = JSON.parse(readFileSync('temporary-bans.json', 'utf8'));
+  if (journal?.provider !== journalScope.provider || journal.sourceAppId !== journalScope.sourceAppId ||
+      journal.appId !== journalScope.appId || journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
+    throw new Error('Check the source app ID, CometChat App ID and region for temporary-bans.json. Use a separate folder for each source and destination. Do not reuse an unscoped journal.');
+  }
+  return journal.entries;
+}
+const banKey = (b) => `${b.guid} ${b.uid}`;
+const savedBans = new Map(loadBanJournal().map((b) => [banKey(b), b]));
 writeFileSync('import-running', '');
 
 // Claim each uid for its Sendbird user in your table (see Before you start), so the token route never hands it to anyone else.
@@ -928,15 +945,14 @@ const inactive = new Set(sendbirdUsers.filter((u) => u.is_active === false).map(
 // that lifts it. Each group's bans are saved before they're imported, so a run that stops later, even before the
 // message import, still leaves their end times in the file. A later run keeps the bans the file holds, and the time
 // each was first imported: the lifting job looks for changes made in CometChat since then.
-const banKey = (b) => `${b.guid} ${b.uid}`;
-const savedBans = new Map((existsSync('temporary-bans.json') ? JSON.parse(readFileSync('temporary-bans.json', 'utf8')) : [])
-  .map((b) => [banKey(b), b]));
+
+
 function saveBans(bans) {
   for (const b of bans) {
     savedBans.set(banKey(b), { ...b, importedAt: Math.min(b.importedAt, savedBans.get(banKey(b))?.importedAt ?? b.importedAt) });
   }
   // Written to another file first and then renamed, so a failed write never leaves half a file in place of the last one.
-  writeFileSync('temporary-bans.json.tmp', JSON.stringify([...savedBans.values()], null, 2));
+  writeFileSync('temporary-bans.json.tmp', JSON.stringify({ ...journalScope, entries: [...savedBans.values()] }, null, 2));
   renameSync('temporary-bans.json.tmp', 'temporary-bans.json');
 }
 const importedAt = Math.floor(Date.now() / 1000) - 60; // when the bans were imported, a minute early for clock differences
@@ -1110,7 +1126,7 @@ documentation on bans, a permanent ban is a ten-year ban (as of December 17, 202
 `end_at`, `user` and `description`) have nothing else that marks it as permanent. A "permanent" Sendbird ban therefore ends
 after ten years in CometChat too, as it would have on Sendbird.
 
-Run this once a day (or from your scheduler). It lifts each ban that has ended and saves the file after each one, so a
+Run this once a day (or from your scheduler) using the same source App ID, destination App ID and region as the import. It lifts each ban that has ended and saves the file after each one, so a
 ban that can't be lifted is tried again next time and doesn't hold up the others. A user whose ban is lifted is no
 longer in the group and can join it again (a private group needs them added back).
 Before it lifts a ban, it reads the group's action messages since the import: if anyone banned or unbanned that user
@@ -1127,7 +1143,24 @@ sent may still be in progress. Wait a few minutes after the process has stopped,
 and only then delete it.
 
 ```js
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+
+// Use the same source and destination identifiers as the corresponding import.
+const sourceAppId = SENDBIRD_APP_ID;
+if (sourceAppId === undefined || sourceAppId === null || !String(sourceAppId).trim() ||
+    !COMETCHAT_APP_ID || !COMETCHAT_REGION) {
+  throw new Error('Set the source app ID and destination CometChat App ID and region.');
+}
+const journalScope = { provider: 'sendbird', sourceAppId: String(sourceAppId), appId: COMETCHAT_APP_ID, region: COMETCHAT_REGION };
+function loadBanJournal() {
+  if (!existsSync('temporary-bans.json')) return [];
+  const journal = JSON.parse(readFileSync('temporary-bans.json', 'utf8'));
+  if (journal?.provider !== journalScope.provider || journal.sourceAppId !== journalScope.sourceAppId ||
+      journal.appId !== journalScope.appId || journal.region !== journalScope.region || !Array.isArray(journal.entries)) {
+    throw new Error('Check the source app ID, CometChat App ID and region for temporary-bans.json. Use a separate folder for each source and destination. Do not reuse an unscoped journal.');
+  }
+  return journal.entries;
+}
 
 // Bans or unbans of this user in this group since the import. A ban the import made isn't one of them, so finding any
 // means someone changed the ban in CometChat: it isn't the import's to lift any more.
@@ -1156,7 +1189,7 @@ process.on('exit', () => rmSync('bans.lock', { force: true }));
 if (existsSync('import-running')) {
   throw new Error('An import stopped before it finished: run the import to the end, then run this again');
 }
-let bans = JSON.parse(readFileSync('temporary-bans.json', 'utf8'));
+let bans = loadBanJournal();
 for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
   try {
     if (await changedSinceImport(b)) console.log(`${b.uid} in ${b.guid}: the ban was changed in CometChat after the import, so it's left as it is`);
@@ -1169,7 +1202,8 @@ for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
     }
   }
   bans = bans.filter((other) => other !== b);
-  writeFileSync('temporary-bans.json', JSON.stringify(bans, null, 2)); // saved after each ban
+  writeFileSync('temporary-bans.json.tmp', JSON.stringify({ ...journalScope, entries: bans }, null, 2));
+  renameSync('temporary-bans.json.tmp', 'temporary-bans.json'); // saved after each ban
 }
 ```
 
@@ -1275,7 +1309,7 @@ and the Sendbird environment variables.
 | Names and metadata | Names up to 100 characters; user, group and message metadata under 5,120 bytes, as CometChat's server measures it |
 | Message `muid` | Up to 100 characters |
 | User and group IDs | Up to 100 characters: `a-z`, `0-9`, `_`, `-`; lowercased automatically |
-| Large groups | Receipts up to 300 online members; typing indicators up to 1,000 online members; unread counts aren't updated above 300 members |
+| Large groups | Real-time receipts, typing indicators and unread counts are disabled by default at 300 or more non-banned members, regardless of online count |
 
 CometChat checks the message and metadata sizes above on apps created after it began enforcing them, so an older app
 may accept more. The import keeps to them either way.
