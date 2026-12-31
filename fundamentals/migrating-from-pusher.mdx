@@ -948,12 +948,12 @@ await importAll('groups', groupRooms.map((r) => ({
 // A duplicate GUID can appear after the initial check. Verify all imported groups before adding members or messages.
 await assertGroupsAreOurs(expectedGroups, 'appRoomId', true);
 
-const SCOPES = { admin: 'admin', moderator: 'moderator' }; // every other role is a participant
+const scopeOf = (role) => ['admin', 'moderator'].includes(role) ? role : 'participant';
 for (const r of groupRooms) {
   const guid = toCometChatId(r.id);
   const owner = ownerOf(r); // a member already
   await importAll('members', membersOf.get(r.id)
-    .map((m) => ({ uid: toCometChatId(m.user_id), scope: SCOPES[m.role] ?? 'participant' }))
+    .map((m) => ({ uid: toCometChatId(m.user_id), scope: scopeOf(m.role) }))
     .filter((m) => m.uid !== owner)
     .map((m) => ({ memberId: `${guid}_member_${m.uid}`, guid, ...m })), (e) => e.memberId);
 }
@@ -969,7 +969,7 @@ async function reconcileRoomMembers(roomId, guid) {
   await db.withRoomMembersLock(roomId, async () => {
     const [room] = await db.query('SELECT owner_id FROM rooms WHERE id = $1', [roomId]);
     if (!room) throw new Error(`Room ${roomId} disappeared during the import`);
-    const current = await db.query(`SELECT m.user_id FROM room_members m JOIN users u ON u.id = m.user_id
+    const current = await db.query(`SELECT m.user_id, m.role FROM room_members m JOIN users u ON u.id = m.user_id
       WHERE m.room_id = $1 AND u.deleted_at IS NULL`, [roomId]);
     const owner = current.some((m) => m.user_id === room.owner_id) ? toCometChatId(room.owner_id) : SYSTEM_UID;
     const group = await cometchat('GET', `/groups/${guid}`);
@@ -987,7 +987,9 @@ async function reconcileRoomMembers(roomId, guid) {
         throw new Error(`Ownership of ${guid} could not be verified; rerun the import before cutover`);
       }
     }
-    const keep = new Set([SYSTEM_UID, owner, ...current.map((m) => toCometChatId(m.user_id))]);
+    const desired = new Map(current.map((m) => [toCometChatId(m.user_id), scopeOf(m.role)]));
+    desired.set(owner, 'admin'); // transfer promotes the owner
+    const keep = new Set([SYSTEM_UID, ...desired.keys()]);
     for (const member of await groupMembers(guid)) {
       if (keep.has(member.uid)) continue;
       try {
@@ -998,11 +1000,40 @@ async function reconcileRoomMembers(roomId, guid) {
         notRemoved.push({ guid, uid: member.uid, error: err.message });
       }
     }
+    // Read the scopes again even if ownership was transferred by an earlier run. Transfer doesn't demote the old owner.
+    const actual = new Map((await groupMembers(guid)).map((m) => [m.uid, m.scope]));
+    const missingMembers = [...desired].filter(([uid]) => !actual.has(uid));
+    if (missingMembers.length) {
+      await importAll('members', missingMembers.map(([uid, scope]) => ({ memberId: `${guid}_member_${uid}`, guid, uid, scope })), (m) => m.memberId);
+      for (const m of await groupMembers(guid)) actual.set(m.uid, m.scope);
+    }
+    for (const [uid, scope] of desired) {
+      if (!actual.has(uid)) throw new Error(`Current member ${uid} is missing from ${guid}; sync membership and rerun`);
+      if (uid !== owner && actual.get(uid) !== scope) {
+        await cometchat('PUT', `/groups/${guid}/members/${uid}`, { scope });
+      }
+    }
+    const verified = new Map((await groupMembers(guid)).map((m) => [m.uid, m.scope]));
+    if ([...verified.keys()].some((uid) => !keep.has(uid))) {
+      throw new Error(`Former members are still in ${guid}; rerun before cutover`);
+    }
+    for (const [uid, scope] of desired) {
+      if (verified.get(uid) !== scope) throw new Error(`Scope of ${uid} in ${guid} could not be verified; rerun before cutover`);
+    }
+    const finalGroup = await cometchat('GET', `/groups/${guid}`);
+    if (finalGroup.owner !== owner || finalGroup.metadata?.appRoomId !== String(roomId)) {
+      throw new Error(`Ownership of ${guid} changed during reconciliation; rerun before cutover`);
+    }
   });
 }
 
 for (const r of [...rooms.filter((r) => direct.has(String(r.id))), ...groupRooms]) {
   const pair = direct.get(String(r.id));
+  if (!pair) {
+    const guid = toCometChatId(r.id);
+    const group = await cometchat('GET', `/groups/${guid}`);
+    if (group.metadata?.appRoomId !== String(r.id)) throw new Error(`Group ${guid} no longer belongs to this import`);
+  }
   const start = oldestAccepted(); // again, for each room: the cutoff moves on while the import runs
   const older = await countBefore(r.id, start - MARGIN_MS);
   tooOld += older;
@@ -1078,12 +1109,14 @@ Things to know about the import:
   room's owner or a member: a room whose owner was deleted or has left is owned by `chat-system`.
 - **Former members stay out.** Importing a message from someone who has left a room adds them to the group, so after
   each room the import reads its current owner and members again, transfers ownership if necessary (to the current
-  owner or `chat-system`), then removes former members. If ownership cannot be transferred or verified, the import
+  owner or `chat-system`), removes former members, and reconciles the scopes of remaining members (including a previous
+  owner who stayed in the room) with the source roles. A retry checks scopes even if ownership has already changed.
+  If ownership or scopes cannot be verified, the import
   stops: fix the cause and rerun before cutover. `db.withRoomMembersLock()` stands for the same lock your server and
-  mirror take for joins, leaves, account deletions and ownership changes, for example a PostgreSQL advisory lock
+  mirror take for joins, leaves, account deletions, ownership and role changes, for example a PostgreSQL advisory lock
   (`pg_advisory_xact_lock`) taken in the same transaction as the change. Holding it while the owner and members are read
   and reconciled means a user who joins or leaves meanwhile is neither removed by mistake nor kept. In a maintenance
-  window nobody changes rooms, so the lock can do nothing. A removal can leave a "kicked" action message in the group.
+  window nobody changes rooms, so the lock can do nothing. Pause destination membership and role changes during reconciliation. A removal can leave a "kicked" action message in the group.
   With **Include Group Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
   activity in the conversation list can be the removal of a former member, counted as unread. If a removal fails, the
   import logs it, still tries the others, and stops with an error at the end: run it again. Removing members needs a

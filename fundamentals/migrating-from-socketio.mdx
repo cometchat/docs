@@ -197,7 +197,7 @@ something else made in your CometChat app. The groups this guide makes carry the
 ```js
 // Stops before anything is imported if a room's ID already belongs to a CometChat group this import didn't make.
 // `rooms`: your room IDs. CometChat lowercases GUIDs, so they are compared lowercased.
-async function assertGroupsAreOurs(rooms) {
+async function assertGroupsAreOurs(rooms, requireExisting = false) {
   const room = new Map(rooms.map((id) => [id.toLowerCase(), id]));
   // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
   // each of those goes in a different request.
@@ -215,6 +215,11 @@ async function assertGroupsAreOurs(rooms) {
       // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
       const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
       const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      if (requireExisting) {
+        const returned = new Set(found.map((g) => g.guid));
+        const missing = batch.filter((guid) => !returned.has(guid));
+        if (missing.length) throw new Error(`CometChat groups missing after import: ${missing.join(', ')}`);
+      }
       const foreign = found.filter((g) => g.metadata?.roomId !== room.get(g.guid)).map((g) => g.guid);
       if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
     }
@@ -222,30 +227,48 @@ async function assertGroupsAreOurs(rooms) {
 }
 ```
 
-Then read your users and rooms and import them. A group's owner becomes a member when the group is imported.
+Then read your users and rooms and import them. A group's owner becomes a member when the group is imported. Reserve a server-only
+user as the fallback owner when the source owner is no longer a member. Never issue this user an auth token.
 
 Read the users and rooms from your own database. Keep the ID map in your database too: a table
 from the lowercased ID to your ID, which refuses two IDs that differ only in case, and the user ID `app_system`, which
 CometChat keeps for itself.
 
 ```js
+const SYSTEM_UID = 'socketio-migration-system'; // server-only fallback owner, never issued an auth token
 const users = (await db.users.findAll()).map((u) => ({ uid: u.id, name: u.name }));
+if (users.some((u) => u.uid.toLowerCase() === SYSTEM_UID)) throw new Error('The reserved migration owner ID is already in use');
+async function ensureSystemOwner() {
+  const get = () => cometchat('GET', `/users/${SYSTEM_UID}`).catch((err) => {
+    if (err.code === 'ERR_UID_NOT_FOUND') return null;
+    throw err;
+  });
+  if (!(await get())) await importAll('users', [{ uid: SYSTEM_UID, name: 'System', metadata: { '@private': { socketioMigrationOwner: true } } }], (u) => u.uid);
+  if ((await get())?.metadata?.['@private']?.socketioMigrationOwner !== true) throw new Error('The reserved migration owner belongs to another user');
+}
+const ownerOf = (room) => room.ownerId && room.memberIds.includes(room.ownerId) ? room.ownerId : SYSTEM_UID;
 const rooms = await db.rooms.findAll();
 const groups = rooms.map((room) => ({
-  guid: room.id, name: room.name, type: 'private', owner: room.ownerId, metadata: { roomId: room.id },
+  guid: room.id, name: room.name, type: 'private', owner: ownerOf(room), metadata: { roomId: room.id },
 }));
 const members = rooms.flatMap((room) => room.memberIds
-  .filter((uid) => uid !== room.ownerId)
+  .filter((uid) => uid !== ownerOf(room))
   .map((uid) => ({ memberId: `${room.id}_member_${uid}`, guid: room.id, uid, scope: 'participant' })));
 
 // Used again below, when your backend creates users and rooms.
-const rememberId = (kind, id) => db.cometchatIds.remember(kind, id);
+const rememberId = (kind, id) => {
+  if (kind === 'user' && id.toLowerCase() === SYSTEM_UID) throw new Error('Reserved migration owner ID');
+  return db.cometchatIds.remember(kind, id);
+};
 
 for (const u of users) await rememberId('user', u.uid);
 for (const g of groups) await rememberId('group', g.guid);
 await assertGroupsAreOurs(groups.map((g) => g.guid));
+await ensureSystemOwner();
 await importAll('users', users, (u) => u.uid);
 await importAll('groups', groups, (g) => g.guid);
+// A concurrent duplicate GUID can be reported as already imported. Verify before dependent imports.
+await assertGroupsAreOurs(groups.map((g) => g.guid), true);
 await importAll('members', members, (m) => m.memberId);
 ```
 
@@ -260,7 +283,7 @@ await rememberId('user', user.id);
 await cometchat('POST', '/users', { uid: user.id, name: user.name });
 
 await rememberId('group', room.id);
-await cometchat('POST', '/groups', { guid: room.id, name: room.name, type: 'private', owner: room.ownerId, metadata: { roomId: room.id } });
+await cometchat('POST', '/groups', { guid: room.id, name: room.name, type: 'private', owner: ownerOf(room), metadata: { roomId: room.id } });
 await cometchat('POST', `/groups/${room.id}/members`, { participants: otherMemberIds });
 ```
 
@@ -549,11 +572,75 @@ async function groupMembers(guid) {
 let leftOut = 0;
 let noTextInAll = 0; // messages without text (images, files): this example imports text only
 const notRemoved = []; // former members whose removal failed: the import stops with an error at the end
+
+// This is the same lock your server and mirror take for joins, leaves and owner changes.
+async function reconcileRoomMembers(roomId) {
+  await db.rooms.withMembersLock(roomId, async () => {
+    const room = await db.rooms.find(roomId);
+    if (!room) throw new Error(`Room ${roomId} disappeared during the import`);
+    const guid = roomId.toLowerCase();
+    const current = new Set(room.memberIds.map((uid) => uid.toLowerCase()));
+    const owner = ownerOf(room).toLowerCase(); // the current owner only, otherwise the reserved server-only user
+    const group = await cometchat('GET', `/groups/${guid}`);
+    if (group.metadata?.roomId !== roomId) throw new Error(`Group ${guid} no longer belongs to this import`);
+    if (owner === SYSTEM_UID) await ensureSystemOwner();
+    if (group.owner !== owner) {
+      if (!(await groupMembers(guid)).some((m) => m.uid === owner)) {
+        await importAll('members', [{ memberId: `${guid}_member_${owner}`, guid, uid: owner, scope: 'admin' }], (m) => m.memberId);
+      }
+      await cometchat('PUT', `/groups/${guid}`, { owner }); // REST API key only, without onBehalfOf
+      const updated = await cometchat('GET', `/groups/${guid}`);
+      if (updated.owner !== owner || updated.metadata?.roomId !== roomId) {
+        throw new Error(`Ownership of ${guid} could not be verified; rerun before cutover`);
+      }
+    }
+    current.add(owner);
+    for (const member of await groupMembers(guid)) {
+      if (current.has(member.uid)) continue;
+      try {
+        await cometchat('DELETE', `/groups/${guid}/members/${member.uid}`);
+      } catch (err) {
+        if (['ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND'].includes(err.code)) continue;
+        console.log(`${guid}: ${member.uid} could not be removed`, err.message);
+        notRemoved.push({ guid, uid: member.uid, error: err.message });
+      }
+    }
+    // This example has only owners and ordinary participants. Reconcile every remaining scope, also on a retry.
+    const actual = new Map((await groupMembers(guid)).map((m) => [m.uid, m.scope]));
+    const missing = [...current].filter((uid) => !actual.has(uid));
+    if (missing.length) {
+      await importAll('members', missing.map((uid) => ({ memberId: `${guid}_member_${uid}`, guid, uid, scope: uid === owner ? 'admin' : 'participant' })), (m) => m.memberId);
+      for (const m of await groupMembers(guid)) actual.set(m.uid, m.scope);
+    }
+    for (const uid of current) {
+      if (!actual.has(uid)) throw new Error(`Current member ${uid} is missing from ${guid}; sync membership and rerun`);
+      if (uid !== owner && actual.get(uid) !== 'participant') {
+        await cometchat('PUT', `/groups/${guid}/members/${uid}`, { scope: 'participant' });
+      }
+    }
+    const verified = new Map((await groupMembers(guid)).map((m) => [m.uid, m.scope]));
+    if ([...verified.keys()].some((uid) => !current.has(uid))) {
+      throw new Error(`Former members are still in ${guid}; rerun before cutover`);
+    }
+    for (const uid of current) {
+      if (verified.get(uid) !== (uid === owner ? 'admin' : 'participant')) {
+        throw new Error(`Scope of ${uid} in ${guid} could not be verified; rerun before cutover`);
+      }
+    }
+    const finalGroup = await cometchat('GET', `/groups/${guid}`);
+    if (finalGroup.owner !== owner || finalGroup.metadata?.roomId !== roomId) {
+      throw new Error(`Ownership of ${guid} changed during reconciliation; rerun before cutover`);
+    }
+  });
+}
+
 // Read the rooms again: the mirror is live now, so this list has every room with messages from before it. A room
 // created after Step 1 read the rooms isn't in that list, and its messages from before MIRROR_STARTED_AT come only
 // from here. Your backend made its group and members when it created the room (see Step 1).
 const roomsNow = await db.rooms.findAll();
 for (const room of roomsNow) {
+  const group = await cometchat('GET', `/groups/${room.id.toLowerCase()}`);
+  if (group.metadata?.roomId !== room.id) throw new Error(`Group ${room.id} no longer belongs to this import`);
   const start = oldestAccepted();
   // db.messages.count() and db.messages.page() stand for your database's queries on a room's messages by send time
   // (sentAt, in milliseconds): `from` is included, `before` isn't.
@@ -600,22 +687,7 @@ for (const room of roomsNow) {
     // Make the group's members match the room's members now, also when the import stopped in this room. Importing a
     // message from someone who has left adds them to the group, and someone may have left while the import ran. The
     // room's lock is held meanwhile, so nobody who joins is removed by mistake. CometChat IDs are lowercase.
-    await db.rooms.withMembersLock(room.id, async () => {               // the lock your join and leave code takes
-      const current = new Set((await db.rooms.find(room.id)).memberIds.map((uid) => uid.toLowerCase()));
-      current.add(room.ownerId.toLowerCase());                         // the group's owner stays
-      for (const member of await groupMembers(room.id)) {
-        if (current.has(member.uid)) continue;
-        try {
-          await cometchat('DELETE', `/groups/${room.id}/members/${member.uid}`);
-        } catch (err) {
-          // Already removed on an earlier run. Any other failure is logged now, so you see it even if the import
-          // stops with its own error; the others are still tried, and the failures are listed again at the end.
-          if (err.code === 'ERR_NOT_A_MEMBER') continue;
-          console.log(`${room.id}: ${member.uid} could not be removed`, err.message);
-          notRemoved.push({ guid: room.id, uid: member.uid, error: err.message });
-        }
-      }
-    });
+    await reconcileRoomMembers(room.id);
   }
   if (tooOld) console.log(`${room.id}: ${tooOld} messages are older than the archival period and were not imported`);
   if (nearCutoff) console.log(`${room.id}: ${nearCutoff} messages were within an hour of the limit and were left out to be safe; CometChat may still accept them`);
@@ -632,8 +704,12 @@ if (notRemoved.length) {
 ```
 
 The member clean-up is only safe if a join or leave can't happen between reading the room's members and removing
-someone. `db.rooms.withMembersLock()` stands for the lock your join and leave code takes for a room: the clean-up holds
-it, so joins and leaves wait a few seconds per room while it runs. If your join and leave code takes no lock yet, add
+someone, or if the owner can change while it runs. `db.rooms.withMembersLock()` stands for the lock your join, leave
+and ownership-change code takes for a room: the clean-up holds it while reading and reconciling the current owner,
+members and scopes. If the original owner left, it transfers ownership to the current owner or the reserved
+server-only system user before removing the former owner. If the former owner stayed, they become a participant.
+Do not let destination membership/role changes race this reconciliation; adapt the scope mapping if your app has
+more roles. If any ownership/scope check fails, fix it and rerun before cutover. If your server takes no lock yet, add
 one, for example a lock on the room's row in your database.
 
 - **Mirrored messages are skipped.** If a message from before `MIRROR_STARTED_AT` was mirrored anyway, it has the same
@@ -679,7 +755,7 @@ An endpoint behind your existing session check:
 ```js
 app.post('/cometchat-token', requireSession, async (req, res) => {
   // CometChat lowercases IDs: check that this CometChat user is this user, using the ID map from Step 1.
-  if (await db.cometchatIds.original('user', req.user.id.toLowerCase()) !== req.user.id) return res.sendStatus(409);
+  if (req.user.id.toLowerCase() === SYSTEM_UID || await db.cometchatIds.original('user', req.user.id.toLowerCase()) !== req.user.id) return res.sendStatus(409);
   const uid = req.user.id.toLowerCase();                            // the CometChat UID, lowercased
   // If the app is still logged in as this user, no token is needed. Otherwise CometChat returns the token it made
   // earlier for this user without a device ID, or makes one if there's none.

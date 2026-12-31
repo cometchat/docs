@@ -1123,7 +1123,7 @@ function assertNoClashes(ids, reserved = []) {
 
 // Stops before anything is imported if a GUID this import uses already belongs to a CometChat group it didn't make.
 // A group from an earlier run of the import is fine: its metadata has the same `key`. `made`: [guid, source ID] pairs.
-async function assertGroupsAreOurs(made, key) {
+async function assertGroupsAreOurs(made, key, requireExisting = false) {
   const source = new Map(made);
   // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
   // each of those goes in a different request.
@@ -1141,6 +1141,11 @@ async function assertGroupsAreOurs(made, key) {
       // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
       const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
       const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      if (requireExisting) {
+        const returned = new Set(found.map((g) => g.guid));
+        const missing = batch.filter((guid) => !returned.has(guid));
+        if (missing.length) throw new Error(`CometChat groups missing after import: ${missing.join(', ')}`);
+      }
       const foreign = found.filter((g) => g.metadata?.[key] !== source.get(g.guid)).map((g) => g.guid);
       if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
     }
@@ -1248,6 +1253,7 @@ await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) =>
 // bans are imported but their memberships aren't: a repeated run would add those back. They don't own groups either.
 const inactive = new Set([...users.values()].filter((u) => u.deactivated_at || u.deleted_at).map((u) => toCometChatId(u.id)));
 
+const groupOwners = new Map(groupChannels.map((c) => [c.cid, ownerOf(c)]));
 const groupEntries = [];
 for (const c of groupChannels) {
   const guid = toCometChatId(c.cid);
@@ -1257,10 +1263,12 @@ for (const c of groupChannels) {
     ...named(name || c.id, { streamCid: c.cid }, await withoutStreamFiles(custom, 'custom', { channel: c.cid })),
     icon: await imageOf(image, `channels/${guid}`, 'image', { channel: c.cid }),
     type: PUBLIC_CHANNEL_TYPES.has(c.type) ? 'public' : 'private',
-    owner: ownerOf(c),
+    owner: groupOwners.get(c.cid),
   });
 }
 await importAll('groups', groupEntries, (g) => g.guid);
+// A concurrent duplicate GUID can be reported as already imported. Verify before dependent imports.
+await assertGroupsAreOurs(groupChannels.map((c) => [toCometChatId(c.cid), c.cid]), 'streamCid', true);
 
 // CometChat bans don't expire: temporary-bans.json keeps when each imported ban ends on Stream, for the job below that
 // lifts it. Each group's bans are saved before they're imported, so a run that stops later, even before the message
@@ -1278,6 +1286,7 @@ function saveBans(temporary, permanent) {
   renameSync('temporary-bans.json.tmp', 'temporary-bans.json');
 }
 const importedAt = Math.floor(Date.now() / 1000) - 60; // when the bans were imported, a minute early for clock differences
+const importedMembers = new Map(); // exact member/ban entries sent to the import, not a later expiry calculation
 for (const c of groupChannels) {
   const guid = toCometChatId(c.cid);
   const member = (uid, fields) => ({ memberId: `${guid}_member_${uid}`, guid, uid, ...fields });
@@ -1288,13 +1297,14 @@ for (const c of groupChannels) {
     const uid = toCometChatId(m.user_id);
     if (isBanned(m)) {
       entries.push(member(uid, { scope: 'participant', isBanned: true }));
-      if (m.ban_expires) temporaryBans.push({ guid, uid, endsAt: nsToMs(m.ban_expires), importedAt });
+      if (m.ban_expires) temporaryBans.push({ guid, uid, source: c.cid, endsAt: nsToMs(m.ban_expires), importedAt });
       else permanentBans.push(`${guid} ${uid}`);
     } else if (isJoined(m) && !inactive.has(uid)) {
       const moderator = m.channel_role === 'channel_moderator' || m.is_moderator;
       entries.push(member(uid, { scope: moderator ? 'moderator' : 'participant' }));
     }
   }
+  importedMembers.set(c.cid, entries);
   saveBans(temporaryBans, permanentBans);
   await importAll('members', entries, (e) => e.memberId);
 }
@@ -1308,8 +1318,11 @@ async function removeFormerMembers(guid, keep, senders) {
     try {
       await cometchat('DELETE', `/groups/${guid}/members/${uid}`);
     } catch (err) {
-      // Already removed, or deactivated, on an earlier run.
-      if (err.code !== 'ERR_NOT_A_MEMBER' && err.code !== 'ERR_UID_NOT_FOUND' && err.code !== 'ERR_GUID_NOT_FOUND') failed.push({ guid, uid, error: err.message });
+      // A banned user already has no access. Kicking a banned user always fails; never unban them here.
+      // The separate, scoped ban journal retains temporary bans for the lifting job.
+      if (!['ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND', 'ERR_GUID_NOT_FOUND', 'ERR_BANNED_GROUPMEMBER'].includes(err.code)) {
+        failed.push({ guid, uid, error: err.message });
+      }
     }
   }
   return failed;
@@ -1362,7 +1375,7 @@ for (const c of channels) {
     }
   }
   const keep = isDirect ? null
-    : new Set([ownerOf(c), ...c.members.filter((m) => isJoined(m) || isBanned(m)).map((m) => toCometChatId(m.user_id))]);
+    : new Set([groupOwners.get(c.cid), ...importedMembers.get(c.cid).map((m) => m.uid)]);
   if (keep) savePending(toCometChatId(c.cid), c.cid, keep, messages.map((m) => m.sender));
   try {
     await importAll('messages', messages, (m) => m.muid);
@@ -1413,10 +1426,16 @@ rmSync('import-running', { force: true });
 
 Stream bans can end on their own; CometChat bans last until someone lifts them. The import saves the temporary bans in
 `temporary-bans.json`. It saves a group's bans there before it imports them, so a run that stops partway, even
-before the message import, still leaves their end times in the file. Run this once a day (or from your scheduler) with the same source app ID, destination App ID and region, until its entries are empty. It saves the file after
+before the message import, still leaves their end times in the file. Cleanup uses the same member/ban snapshot sent
+to the import. If a previous run imported a ban that is now expired at the source, the user still has no access in
+CometChat, and ERR_BANNED_GROUPMEMBER does not stop the retry. The journal is retained for the lifting job. Run this once a day (or from your scheduler) with the same source app ID, destination App ID and region, until its entries are empty. It saves the file after
 each ban, and a ban it can't lift stays in the file for the next run without holding up the others. A user whose ban is
 lifted is no longer in the group and can join it again (a private group needs them added back).
-Before it lifts a ban, it reads the group's action messages since the import: if anyone banned or unbanned that user
+Before it lifts a ban, it verifies the original source group ID in the destination group's metadata. If the GUID was
+reused or the saved entry lacks its original group ID, it leaves the ban and journal entry alone for manual review.
+Pause destination ban and membership changes during this check and the lifting call. After lifting, compare current
+source membership and scope: add back only users who should still be members and whose destination access was not
+changed by an administrator. Before lifting, it reads the group's action messages since the import: if anyone banned or unbanned that user
 in that group since then, the ban in place isn't the import's any more, so it's left as it is and logged. A ban or
 unban sent with `skipActionMessages` leaves no action message, so the job can't see it. Running the import again keeps
 the bans already in `temporary-bans.json` and when they were first imported, but it imports every Stream ban that
@@ -1482,6 +1501,11 @@ const bans = loadBanJournal();
 const failed = [];
 for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
   try {
+    const group = await cometchat('GET', `/groups/${encodeURIComponent(b.guid)}`);
+    if (typeof b.source !== 'string' || group.metadata?.streamCid !== b.source) {
+      failed.push(`${b.guid}/${b.uid}: original group could not be verified`);
+      continue;
+    }
     if (await changedSinceImport(b)) console.log(`${b.uid} in ${b.guid}: the ban was changed in CometChat after the import, so it's left as it is`);
     else await cometchat('DELETE', `/groups/${b.guid}/bannedusers/${b.uid}`);
   } catch (err) {
@@ -1577,11 +1601,12 @@ Things to know about the import:
 
 *Stream details in this section are as of December 17, 2026.*
 
-The simplest switch is a short maintenance window: stop sending to Stream, run the import, release the CometChat
+The simplest switch is a short maintenance window: pause messages, membership, ownership, role and ban changes in
+Stream and the destination app, run the import, release the CometChat
 version of your app, and require users to update. Rehearse the whole import first in a separate CometChat test app.
 Then run the real import once, in the window, into your production app: a second run into the same app doesn't pick up
 messages that were edited or deleted, members who left, or channels that changed between a group and a one-to-one
-conversation, after the first.
+conversation, after the first. After an interrupted import, verify current membership, ownership, scopes and bans before cutover.
 
 If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new
 Stream message to CometChat (with the `message.new` webhook), and each CometChat message back to Stream. The

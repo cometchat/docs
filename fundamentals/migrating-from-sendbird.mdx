@@ -827,7 +827,7 @@ function assertNoClashes(ids, reserved = []) {
 
 // Stops before anything is imported if a GUID this import uses already belongs to a CometChat group it didn't make.
 // A group from an earlier run of the import is fine: its metadata has the same `key`. `made`: [guid, source ID] pairs.
-async function assertGroupsAreOurs(made, key) {
+async function assertGroupsAreOurs(made, key, requireExisting = false) {
   const source = new Map(made);
   // CometChat's filter keeps only one of the GUIDs in a request that read as the same number, such as 10 and 010, so
   // each of those goes in a different request.
@@ -845,16 +845,22 @@ async function assertGroupsAreOurs(made, key) {
       // CometChat reads a lone "0" as no filter at all, and then lists other groups: send it twice.
       const filter = batch.length === 1 && batch[0] === '0' ? '0,0' : batch.map(encodeURIComponent).join(',');
       const found = await cometchat('GET', `/groups?guids=${filter}&perPage=100`);
+      if (requireExisting) {
+        const returned = new Set(found.map((g) => g.guid));
+        const missing = batch.filter((guid) => !returned.has(guid));
+        if (missing.length) throw new Error(`CometChat groups missing after import: ${missing.join(', ')}`);
+      }
       const foreign = found.filter((g) => g.metadata?.[key] !== source.get(g.guid)).map((g) => g.guid);
       if (foreign.length) throw new Error(`Already used in CometChat by groups this import didn't make: ${foreign.join(', ')}`);
     }
   }
 }
 
-// The creator if still a member, else the first operator, else the system user.
+// Only a current active, non-banned member can own a group. Prefer the creator, then an operator.
 function ownerOf(c) {
-  const owner = c.joined.find((m) => m.user_id === c.created_by?.user_id)
-    ?? c.joined.find((m) => m.role === 'operator');
+  const banned = new Set(c.banned.map((b) => b.user.user_id)); // conservative for the owner: no listed banned user
+  const eligible = c.joined.filter((m) => !banned.has(m.user_id) && !inactive.has(toCometChatId(m.user_id)) && listedIds.has(m.user_id));
+  const owner = eligible.find((m) => m.user_id === c.created_by?.user_id) ?? eligible.find((m) => m.role === 'operator');
   return owner ? toCometChatId(owner.user_id) : SYSTEM_UID;
 }
 
@@ -922,6 +928,10 @@ await importAll('users', userEntries.filter((u) => !existing.has(u.uid)), (u) =>
 // counted: CometChat needs a user for every sender. Compared by Sendbird user ID.
 const listedIds = new Set(sendbirdUsers.map((u) => u.user_id));
 
+// Deactivated at the end. Deactivating a user removes them from the groups they're members of (a ban stays), so their
+// bans are imported but their memberships aren't: a repeated run would add those back.
+const inactive = new Set(sendbirdUsers.filter((u) => u.is_active === false).map((u) => toCometChatId(u.user_id)));
+const groupOwners = new Map(groupChannels.map((c) => [c.channel_url, ownerOf(c)]));
 const groupEntries = [];
 for (const c of groupChannels) {
   const guid = toCometChatId(c.channel_url);
@@ -931,15 +941,13 @@ for (const c of groupChannels) {
     icon: await imageOf(c.cover_url, `covers/${guid}`, { channel: c.channel_url }),
     // A channel that needs an access code becomes private.
     type: c.is_public && !c.is_access_code_required ? 'public' : 'private',
-    owner: ownerOf(c),
+    owner: groupOwners.get(c.channel_url),
     metadata: groupMetadata(c),
   });
 }
 await importAll('groups', groupEntries, (g) => g.guid);
-
-// Deactivated at the end. Deactivating a user removes them from the groups they're members of (a ban stays), so their
-// bans are imported but their memberships aren't: a repeated run would add those back.
-const inactive = new Set(sendbirdUsers.filter((u) => u.is_active === false).map((u) => toCometChatId(u.user_id)));
+// A concurrent duplicate GUID can be reported as already imported. Verify before dependent imports.
+await assertGroupsAreOurs(groupChannels.map((c) => [toCometChatId(c.channel_url), c.channel_url]), 'sendbirdChannelUrl', true);
 
 // CometChat bans don't expire: temporary-bans.json keeps when each imported ban ends on Sendbird, for the job below
 // that lifts it. Each group's bans are saved before they're imported, so a run that stops later, even before the
@@ -956,17 +964,19 @@ function saveBans(bans) {
   renameSync('temporary-bans.json.tmp', 'temporary-bans.json');
 }
 const importedAt = Math.floor(Date.now() / 1000) - 60; // when the bans were imported, a minute early for clock differences
-const importedBans = new Map(); // channel URL -> exactly the bans sent in the member import
+const importedMembers = new Map(); // channel URL -> exactly the memberships and bans sent to the member import
 for (const c of groupChannels) {
   const guid = toCometChatId(c.channel_url);
   const member = (uid, fields) => ({ memberId: `${guid}_member_${uid}`, guid, uid, ...fields });
   const banned = c.banned.filter((b) => b.end_at > Date.now()); // leave out bans that have already ended
-  importedBans.set(c.channel_url, banned);
-  saveBans(banned.map((b) => ({ guid, uid: toCometChatId(b.user.user_id), endsAt: b.end_at, importedAt })));
-  await importAll('members', [
-    ...c.joined.map((m) => member(toCometChatId(m.user_id), { scope: m.role === 'operator' ? 'admin' : 'participant' })),
+  const bannedIds = new Set(banned.map((b) => b.user.user_id));
+  saveBans(banned.map((b) => ({ guid, uid: toCometChatId(b.user.user_id), source: c.channel_url, endsAt: b.end_at, importedAt })));
+  const entries = [
+    ...c.joined.filter((m) => !bannedIds.has(m.user_id)).map((m) => member(toCometChatId(m.user_id), { scope: m.role === 'operator' ? 'admin' : 'participant' })),
     ...banned.map((b) => member(toCometChatId(b.user.user_id), { scope: 'participant', isBanned: true })),
-  ].filter((m) => m.isBanned || !inactive.has(m.uid)), (m) => m.memberId);
+  ].filter((m) => m.isBanned || !inactive.has(m.uid));
+  importedMembers.set(c.channel_url, entries);
+  await importAll('members', entries, (m) => m.memberId);
 }
 
 // Importing a message from someone who isn't in the group adds them to it. This removes them again: every sender
@@ -978,8 +988,11 @@ async function removeFormerMembers(guid, keep, senders) {
     try {
       await cometchat('DELETE', `/groups/${guid}/members/${uid}`);
     } catch (err) {
-      // Already removed, or deactivated, on an earlier run.
-      if (err.code !== 'ERR_NOT_A_MEMBER' && err.code !== 'ERR_UID_NOT_FOUND' && err.code !== 'ERR_GUID_NOT_FOUND') failed.push({ guid, uid, error: err.message });
+      // A banned user already has no access. Kicking a banned user always fails; never unban them here.
+      // The separate, scoped ban journal retains temporary bans for the lifting job.
+      if (!['ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND', 'ERR_GUID_NOT_FOUND', 'ERR_BANNED_GROUPMEMBER'].includes(err.code)) {
+        failed.push({ guid, uid, error: err.message });
+      }
     }
   }
   return failed;
@@ -1030,7 +1043,7 @@ for (const c of channels) {
   const isDirect = direct.has(c.channel_url);
   if (isDirect) directMembers.set(c.channel_url, new Set(c.joined.map((member) => toCometChatId(member.user_id))));
   const keep = isDirect ? null
-    : new Set([ownerOf(c), ...[...c.joined, ...importedBans.get(c.channel_url).map((b) => b.user)].map((u) => toCometChatId(u.user_id))]);
+    : new Set([groupOwners.get(c.channel_url), ...importedMembers.get(c.channel_url).map((m) => m.uid)]);
   const senders = new Set();
   try {
     for await (const page of messagePages(c.channel_url, since)) {
@@ -1124,8 +1137,10 @@ rmSync('import-running', { force: true });
 Sendbird bans end on their own; CometChat bans last until someone lifts them. So the import saves every ban, with the
 time it ends on Sendbird, in `temporary-bans.json`. It saves a group's bans there before it imports them, so a run that stops partway, even
 before the message import, still leaves their end times in the file. The former-member cleanup keeps only the bans
-that were actually imported, not those that expired before the member import. Bans that expire afterward are handled
-by the lifting job below. Every Sendbird ban has an end: according to Sendbird's
+that were actually imported, not those that expired before the member import. On a retry, a previously imported ban
+may have expired at the source but still be in force in CometChat. An already-banned former member has no access,
+so cleanup treats ERR_BANNED_GROUPMEMBER as done without unbanning them. The journal retains the ban and the
+lifting job below can run when the import finishes. Every Sendbird ban has an end: according to Sendbird's
 documentation on bans, a permanent ban is a ten-year ban (as of December 17, 2026), and the ban fields (`start_at`,
 `end_at`, `user` and `description`) have nothing else that marks it as permanent. A "permanent" Sendbird ban therefore ends
 after ten years in CometChat too, as it would have on Sendbird.
@@ -1133,7 +1148,11 @@ after ten years in CometChat too, as it would have on Sendbird.
 Run this once a day (or from your scheduler) using the same source App ID, destination App ID and region as the import. It lifts each ban that has ended and saves the file after each one, so a
 ban that can't be lifted is tried again next time and doesn't hold up the others. A user whose ban is lifted is no
 longer in the group and can join it again (a private group needs them added back).
-Before it lifts a ban, it reads the group's action messages since the import: if anyone banned or unbanned that user
+Before it lifts a ban, it verifies the original source group ID in the destination group's metadata. If the GUID was
+reused or the saved entry lacks its original group ID, it leaves the ban and journal entry alone for manual review.
+Pause destination ban and membership changes during this check and the lifting call. After lifting, compare current
+source membership and scope: add back only users who should still be members and whose destination access was not
+changed by an administrator. Before lifting, it reads the group's action messages since the import: if anyone banned or unbanned that user
 in that group since then, the ban in place isn't the import's any more, so it's left as it is and logged. A ban or
 unban sent with `skipActionMessages` leaves no action message, so the job can't see it. Running the import again keeps
 the bans already in `temporary-bans.json` and when they were first imported, but it imports every Sendbird ban that
@@ -1194,14 +1213,20 @@ if (existsSync('import-running')) {
   throw new Error('An import stopped before it finished: run the import to the end, then run this again');
 }
 let bans = loadBanJournal();
+const failed = [];
 for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
   try {
+    const group = await cometchat('GET', `/groups/${encodeURIComponent(b.guid)}`);
+    if (typeof b.source !== 'string' || group.metadata?.sendbirdChannelUrl !== b.source) {
+      failed.push(`${b.guid}/${b.uid}: original group could not be verified`);
+      continue;
+    }
     if (await changedSinceImport(b)) console.log(`${b.uid} in ${b.guid}: the ban was changed in CometChat after the import, so it's left as it is`);
     else await cometchat('DELETE', `/groups/${b.guid}/bannedusers/${b.uid}`);
   } catch (err) {
     // Already lifted (the user may have joined again since), deactivated, or the group was deleted: nothing left to do.
     if (!['ERR_NOT_A_BANNED_USER', 'ERR_NOT_A_MEMBER', 'ERR_UID_NOT_FOUND', 'ERR_GUID_NOT_FOUND'].includes(err.code)) {
-      console.error(`Couldn't lift the ban on ${b.uid} in ${b.guid}; trying again next time.`, err.message);
+      failed.push(`${b.guid}/${b.uid}: ${err.message}`);
       continue;
     }
   }
@@ -1209,6 +1234,7 @@ for (const b of bans.filter((b) => b.endsAt <= Date.now())) {
   writeFileSync('temporary-bans.json.tmp', JSON.stringify({ ...journalScope, entries: bans }, null, 2));
   renameSync('temporary-bans.json.tmp', 'temporary-bans.json'); // saved after each ban
 }
+if (failed.length) throw new Error(`${failed.length} bans could not be lifted: ${failed.join(', ')}`);
 ```
 
 Things to know about the import:
@@ -1281,11 +1307,12 @@ Things to know about the import:
 
 ## Step 4: Switch over
 
-The simplest switch is a short maintenance window: stop sending to Sendbird, run the import, release the CometChat
+The simplest switch is a short maintenance window: pause messages, membership, ownership, role and ban changes in
+Sendbird and the destination app, run the import, release the CometChat
 version of your app, and require users to update. Rehearse the whole import in a separate CometChat test app first.
 Then run the real import once, in the window, into your production app: a second run into the same app doesn't pick up
 messages that were edited or deleted, members who left, or channels that changed between a group and a one-to-one
-conversation since the first run.
+conversation since the first run. After an interrupted import, verify current membership, ownership, scopes and bans before cutover.
 
 If users must keep chatting while they upgrade, keep both systems in sync until everyone has moved: copy each new
 Sendbird message to CometChat, and each CometChat message back to Sendbird. The
