@@ -956,10 +956,12 @@ function saveBans(bans) {
   renameSync('temporary-bans.json.tmp', 'temporary-bans.json');
 }
 const importedAt = Math.floor(Date.now() / 1000) - 60; // when the bans were imported, a minute early for clock differences
+const importedBans = new Map(); // channel URL -> exactly the bans sent in the member import
 for (const c of groupChannels) {
   const guid = toCometChatId(c.channel_url);
   const member = (uid, fields) => ({ memberId: `${guid}_member_${uid}`, guid, uid, ...fields });
   const banned = c.banned.filter((b) => b.end_at > Date.now()); // leave out bans that have already ended
+  importedBans.set(c.channel_url, banned);
   saveBans(banned.map((b) => ({ guid, uid: toCometChatId(b.user.user_id), endsAt: b.end_at, importedAt })));
   await importAll('members', [
     ...c.joined.map((m) => member(toCometChatId(m.user_id), { scope: m.role === 'operator' ? 'admin' : 'participant' })),
@@ -1028,7 +1030,7 @@ for (const c of channels) {
   const isDirect = direct.has(c.channel_url);
   if (isDirect) directMembers.set(c.channel_url, new Set(c.joined.map((member) => toCometChatId(member.user_id))));
   const keep = isDirect ? null
-    : new Set([ownerOf(c), ...[...c.joined, ...c.banned.map((b) => b.user)].map((u) => toCometChatId(u.user_id))]);
+    : new Set([ownerOf(c), ...[...c.joined, ...importedBans.get(c.channel_url).map((b) => b.user)].map((u) => toCometChatId(u.user_id))]);
   const senders = new Set();
   try {
     for await (const page of messagePages(c.channel_url, since)) {
@@ -1121,7 +1123,9 @@ rmSync('import-running', { force: true });
 
 Sendbird bans end on their own; CometChat bans last until someone lifts them. So the import saves every ban, with the
 time it ends on Sendbird, in `temporary-bans.json`. It saves a group's bans there before it imports them, so a run that stops partway, even
-before the message import, still leaves their end times in the file. Every Sendbird ban has an end: according to Sendbird's
+before the message import, still leaves their end times in the file. The former-member cleanup keeps only the bans
+that were actually imported, not those that expired before the member import. Bans that expire afterward are handled
+by the lifting job below. Every Sendbird ban has an end: according to Sendbird's
 documentation on bans, a permanent ban is a ten-year ban (as of December 17, 2026), and the ban fields (`start_at`,
 `end_at`, `user` and `description`) have nothing else that marks it as permanent. A "permanent" Sendbird ban therefore ends
 after ten years in CometChat too, as it would have on Sendbird.

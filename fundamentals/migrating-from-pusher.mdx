@@ -657,22 +657,28 @@ for (const m of memberships) if (!deleted.has(m.user_id)) membersOf.get(m.room_i
 const sendersOf = new Map(rooms.map((r) => [r.id, []])); // who wrote in a room: null for your server's notices
 for (const s of senderRows) sendersOf.get(s.room_id)?.push(s.sender_id);
 
-// The page of a room's messages that starts at `offset`, oldest first, from the time `from` (in milliseconds) on.
+// Read oldest first, after the last (created_at, id) pair. Keep PostgreSQL's full timestamp precision in
+// cursor_created_at: a JavaScript Date rounds off sub-millisecond precision and can repeat or skip rows.
 const PAGE = 1000;
-const messagePage = (roomId, from, offset) => db.query(
-  `SELECT id, sender_id, text, file_url, file_key, file_name, file_type, file_size, parent_id, created_at, edited_at
+const messagePage = (roomId, from, after) => db.query(
+  `SELECT id, sender_id, text, file_url, file_key, file_name, file_type, file_size, parent_id, created_at, edited_at,
+          created_at::text AS cursor_created_at
      FROM messages
-    WHERE room_id = $1 AND deleted_at IS NULL AND created_at >= $2${IMPORT_BEFORE ? ' AND created_at < $5' : ''}
-    ORDER BY created_at, id LIMIT $3 OFFSET $4`,
-  [roomId, iso(from), PAGE, offset, ...(IMPORT_BEFORE ? [iso(Date.parse(IMPORT_BEFORE))] : [])]);
+    WHERE room_id = $1 AND deleted_at IS NULL AND created_at >= $2
+      AND ($4::timestamptz IS NULL OR (created_at, id) > ($4::timestamptz, $5::text))${IMPORT_BEFORE ? ' AND created_at < $6' : ''}
+    ORDER BY created_at, id LIMIT $3`,
+  [roomId, iso(from), PAGE, after?.createdAt ?? null, after?.id ?? null,
+    ...(IMPORT_BEFORE ? [iso(Date.parse(IMPORT_BEFORE))] : [])]);
 // How many of a room's messages were sent before `time` (in milliseconds).
 const countBefore = async (roomId, time) => Number((await db.query(
   'SELECT count(*) AS n FROM messages WHERE room_id = $1 AND deleted_at IS NULL AND created_at < $2',
   [roomId, iso(time)]))[0].n);
 ```
 
-The pages are ordered by time and then by ID, so every message is read once while the room doesn't change. Run the
-import while nobody can send, or set `IMPORT_BEFORE` and mirror new messages (Step 4).
+The pages use the last message's send time and ID rather than an offset, so deleting a message from an earlier page
+doesn't skip the next message. Keep those two ordering fields unchanged throughout the import. Run the import while
+nobody can send, or set `IMPORT_BEFORE` and mirror new messages (Step 4). This doesn't synchronize edits or deletions
+of messages that have already been imported.
 
 ### Files
 
@@ -957,6 +963,44 @@ const tooBig = [];      // messages CometChat would refuse
 let tooOld = 0;         // messages older than the archival period and its margin
 let nearCutoff = 0;     // messages within MARGIN_MS of the limit, left out to be safe (not counted in tooOld)
 const notRemoved = [];  // former members whose removal failed: the import stops with an error at the end
+
+// The same lock protects joins, leaves, account deletion and changes to owner_id on your server and in the mirror.
+async function reconcileRoomMembers(roomId, guid) {
+  await db.withRoomMembersLock(roomId, async () => {
+    const [room] = await db.query('SELECT owner_id FROM rooms WHERE id = $1', [roomId]);
+    if (!room) throw new Error(`Room ${roomId} disappeared during the import`);
+    const current = await db.query(`SELECT m.user_id FROM room_members m JOIN users u ON u.id = m.user_id
+      WHERE m.room_id = $1 AND u.deleted_at IS NULL`, [roomId]);
+    const owner = current.some((m) => m.user_id === room.owner_id) ? toCometChatId(room.owner_id) : SYSTEM_UID;
+    const group = await cometchat('GET', `/groups/${guid}`);
+    if (group.metadata?.appRoomId !== String(roomId)) throw new Error(`Group ${guid} no longer belongs to this import`);
+
+    // A departed owner cannot be removed until the ownership is transferred. The REST API requires the new
+    // owner to be a non-banned member (including our chat-system user), so add them first if needed.
+    if (group.owner !== owner) {
+      if (!(await groupMembers(guid)).some((m) => m.uid === owner)) {
+        await importAll('members', [{ memberId: `${guid}_member_${owner}`, guid, uid: owner, scope: 'admin' }], (m) => m.memberId);
+      }
+      await cometchat('PUT', `/groups/${guid}`, { owner }); // REST API key only, without onBehalfOf
+      const updated = await cometchat('GET', `/groups/${guid}`);
+      if (updated.owner !== owner || updated.metadata?.appRoomId !== String(roomId)) {
+        throw new Error(`Ownership of ${guid} could not be verified; rerun the import before cutover`);
+      }
+    }
+    const keep = new Set([SYSTEM_UID, owner, ...current.map((m) => toCometChatId(m.user_id))]);
+    for (const member of await groupMembers(guid)) {
+      if (keep.has(member.uid)) continue;
+      try {
+        await cometchat('DELETE', `/groups/${guid}/members/${member.uid}`);
+      } catch (err) {
+        if (err.code === 'ERR_NOT_A_MEMBER' || err.code === 'ERR_UID_NOT_FOUND') continue; // already gone
+        console.log(`${guid}: ${member.uid} could not be removed`, err.message);
+        notRemoved.push({ guid, uid: member.uid, error: err.message });
+      }
+    }
+  });
+}
+
 for (const r of [...rooms.filter((r) => direct.has(String(r.id))), ...groupRooms]) {
   const pair = direct.get(String(r.id));
   const start = oldestAccepted(); // again, for each room: the cutoff moves on while the import runs
@@ -964,8 +1008,9 @@ for (const r of [...rooms.filter((r) => direct.has(String(r.id))), ...groupRooms
   tooOld += older;
   nearCutoff += (await countBefore(r.id, start)) - older;
   try {
-    for (let offset = 0; ; offset += PAGE) {
-      const page = await messagePage(r.id, start, offset);
+    let after;
+    for (;;) {
+      const page = await messagePage(r.id, start, after);
       const oldest = oldestAccepted(); // the boundary now
       const rows = [];
       for (const m of page) {
@@ -979,29 +1024,13 @@ for (const r of [...rooms.filter((r) => direct.has(String(r.id))), ...groupRooms
       }
       await importAll('messages', rows, (row) => row.muid);
       if (page.length < PAGE) break;
+      const last = page[page.length - 1];
+      after = { createdAt: last.cursor_created_at, id: last.id }; // advance even if every row was left out
     }
   } finally {
-    // Importing a message from someone who isn't in the group adds them to it. Make the group's members match the
-    // room's members again, also when the import stopped in this room. The members are read again now, while the room's
-    // lock is held, so nobody who joined while the import ran is removed and nobody who left stays.
-    if (!pair) {
-      const guid = toCometChatId(r.id);
-      await db.withRoomMembersLock(r.id, async () => {                 // the lock your join and leave code takes
-        const current = await db.query(`SELECT m.user_id FROM room_members m JOIN users u ON u.id = m.user_id
-          WHERE m.room_id = $1 AND u.deleted_at IS NULL`, [r.id]);
-        const keep = new Set([SYSTEM_UID, ownerOf(r), ...current.map((m) => toCometChatId(m.user_id))]);
-        for (const member of await groupMembers(guid)) {
-          if (keep.has(member.uid)) continue;
-          try {
-            await cometchat('DELETE', `/groups/${guid}/members/${member.uid}`);
-          } catch (err) {
-            if (err.code === 'ERR_NOT_A_MEMBER' || err.code === 'ERR_UID_NOT_FOUND') continue; // already gone
-            console.log(`${guid}: ${member.uid} could not be removed`, err.message);
-            notRemoved.push({ guid, uid: member.uid, error: err.message });
-          }
-        }
-      });
-    }
+    // Importing messages can add former members again. Reconcile ownership and membership under the room lock,
+    // even when a message page fails.
+    if (!pair) await reconcileRoomMembers(r.id, toCometChatId(r.id));
   }
 }
 
@@ -1048,13 +1077,14 @@ Things to know about the import:
   messages keep a sender, and is deactivated at the end of a run that has nothing left to retry. They're never a
   room's owner or a member: a room whose owner was deleted or has left is owned by `chat-system`.
 - **Former members stay out.** Importing a message from someone who has left a room adds them to the group, so after
-  each room the import reads the room's members again and removes everyone who isn't a member in your database, the
-  owner or `chat-system`. `db.withRoomMembersLock()` stands for the lock your server's join and leave code takes for a
-  room, for example a PostgreSQL advisory lock (`pg_advisory_xact_lock`) taken in the same transaction as the change.
-  Holding it while the members are read and removed means a user who joins or leaves meanwhile, while a mirror runs
-  (Step 4), is neither removed by mistake nor kept. In a maintenance window nobody joins or leaves, so the lock can do
-  nothing. A removal can leave a "kicked" action message in the group. With **Include Group Actions** on, as it is by
-  default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
+  each room the import reads its current owner and members again, transfers ownership if necessary (to the current
+  owner or `chat-system`), then removes former members. If ownership cannot be transferred or verified, the import
+  stops: fix the cause and rerun before cutover. `db.withRoomMembersLock()` stands for the same lock your server and
+  mirror take for joins, leaves, account deletions and ownership changes, for example a PostgreSQL advisory lock
+  (`pg_advisory_xact_lock`) taken in the same transaction as the change. Holding it while the owner and members are read
+  and reconciled means a user who joins or leaves meanwhile is neither removed by mistake nor kept. In a maintenance
+  window nobody changes rooms, so the lock can do nothing. A removal can leave a "kicked" action message in the group.
+  With **Include Group Actions** on, as it is by default (see [Chat settings](/dashboard/chat/settings#customise-conversation-previews-and-unread-counts)), a group's latest
   activity in the conversation list can be the removal of a former member, counted as unread. If a removal fails, the
   import logs it, still tries the others, and stops with an error at the end: run it again. Removing members needs a
   plan that lets you kick and ban members: on one that doesn't, each removal fails with `ERR_PLAN_RESTRICTION`.
