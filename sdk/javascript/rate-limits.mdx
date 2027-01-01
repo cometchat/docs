@@ -1,92 +1,110 @@
 ---
-title: "Rate Limits"
-description: "Understand CometChat JavaScript SDK and REST API rate limits, response headers, 429 errors, and retry handling."
+title: "Rate limits"
+description: "Handle JavaScript Chat SDK rate-limit errors with defensive checks and bounded retries."
 ---
 
-### CometChat REST API Rate Limits
+<Accordion title="Quick reference" defaultOpen>
 
-<Note>
-  Rate limits are cumulative within each tier. For example, if you make 5,000
-  login requests and 5,000 create user requests in one minute, you've hit the
-  10,000 core operations limit.
-</Note>
+| Field | Value |
+| --- | --- |
+| Package and import | `@cometchat/chat-sdk-javascript` · `import { CometChat } from "@cometchat/chat-sdk-javascript";` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/javascript.json) |
+| Methods | `UsersRequest.fetchNext` — `fetchNext(): Promise<User[] \| []>` |
+|  | `UsersRequest.fetchNext` — `fetchNext(listener: UserFetchListener): Promise<User[] \| []>` |
+|  | `UsersRequestBuilder.build` — `build(): UsersRequest` |
+|  | `UsersRequestBuilder.setLimit` — `setLimit(limit: number): this` |
+| Returns | `UsersRequest.fetchNext()`: Promise resolving the declared array.<br/><br/>`UsersRequestBuilder.build()`: Sync instance of the class the signature names.<br/><br/>`UsersRequestBuilder.setLimit()`: Builder, for chaining. |
+| Prerequisites | `UsersRequest.fetchNext()`: A built request with an explicit limit; signed-in user for the server phase.<br/><br/>`UsersRequestBuilder.build()`: None: it only creates the object. Credentials matter when the request is fetched.<br/><br/>`UsersRequestBuilder.setLimit()`: Pass the value the signature declares. The call only configures; nothing is fetched or sent. |
+| Limits and defaults | `UsersRequestBuilder.setLimit()` is required, maximum 100. |
+| Errors | `UsersRequest.fetchNext()`: Validation and API failures reject; a concurrent call resolves an empty array, with or without a listener. Listener overloads can deliver cached and server callbacks and onError while still returning the Promise; cached data is not the server result.<br/><br/>`UsersRequestBuilder.build()` · `UsersRequestBuilder.setLimit()`: Synchronous. Incorrect configuration can surface when fetching the request or starting the SDK. Rate-limit error code: `ERR_TOO_MANY_REQUESTS`. |
+| Related | [Error codes](/sdk/javascript/error-codes) · [REST rate limits](/rest-api/rate-limits) |
 
-## Response Headers
+</Accordion>
 
-CometChat includes rate limit information in response headers:
+Handle rate-limit errors from SDK reads with a bounded retry loop. For quotas and direct REST requests, see [REST API rate limits](/rest-api/rate-limits).
 
-| Header                   | Description                               |
-| ------------------------ | ----------------------------------------- |
-| `X-Rate-Limit`           | Your current rate limit                   |
-| `X-Rate-Limit-Remaining` | Requests remaining in current window      |
-| `Retry-After`            | Seconds to wait before retrying (on 429)  |
-| `X-Rate-Limit-Reset`     | Unix timestamp when limit resets (on 429) |
+## Prerequisites
 
-## Handling Rate Limits
+These examples use `@cometchat/chat-sdk-javascript` 4.3.1. [Initialize the SDK](/sdk/javascript/setup-sdk) and [log in](/sdk/javascript/authentication-overview) before running the read example.
 
-When you exceed the rate limit, CometChat returns HTTP `429 Too Many Requests`. Implement exponential backoff to handle this gracefully:
+## Response headers
+
+The SDK methods shown here return data or reject with an error; they do not expose HTTP response headers. If you make REST requests directly, use the [REST rate-limit response headers](/rest-api/rate-limits#rate-limit-response-headers).
+
+## Handling rate limits
+
+Check for `ERR_TOO_MANY_REQUESTS` or `ERR_TOO_MANY_REQUESTS_FOR_AN_APP` before retrying. The classifier handles both exception instances and plain objects, and returns false for absent or unexpected codes.
+
+The functions below are application helpers. This example retries the read up to three times after the first attempt, waiting 1, 2 and 4 seconds. These delays are example choices, not SDK defaults or server reset times. Other errors and the final failed attempt are rethrown unchanged.
+
+Use this wrapper for the illustrated read. Before retrying writes or offline sends, follow the operation-specific guidance to avoid duplicate actions.
 
 <Tabs>
 <Tab title="TypeScript">
 ```typescript
-async function callWithRetry<T>(
-  apiCall: () => Promise<T>,
-  maxRetries: number = 3
-): Promise<T> {
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    try {
-      return await apiCall();
-    } catch (error: any) {
-      if (error.code === "TOO_MANY_REQUEST" && attempt < maxRetries - 1) {
-        const waitTime = Math.pow(2, attempt) * 1000;
-        console.log(`Rate limited. Retrying in ${waitTime / 1000}s...`);
-        await new Promise((resolve) => setTimeout(resolve, waitTime));
-      } else {
-        throw error;
-      }
-    }
+import { CometChat } from "@cometchat/chat-sdk-javascript";
+
+function isRateLimited(error: unknown): boolean {
+  if (error === null || typeof error !== "object" || !("code" in error)) {
+    return false;
   }
-  throw new Error("Max retries exceeded");
+  return error.code === "ERR_TOO_MANY_REQUESTS" ||
+    error.code === "ERR_TOO_MANY_REQUESTS_FOR_AN_APP";
 }
 
-// Usage
-const users: CometChat.User[] = await callWithRetry(() =>
-new CometChat.UsersRequestBuilder().setLimit(30).build().fetchNext()
-);
+async function callWithRetry<T>(apiCall: () => Promise<T>): Promise<T> {
+  for (let retry = 0; ; retry++) {
+    try {
+      return await apiCall();
+    } catch (error: unknown) {
+      if (!isRateLimited(error) || retry >= 3) throw error;
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, 1000 * 2 ** retry)
+      );
+    }
+  }
+}
 
-````
+// After initialization and login, reuse this request to preserve its cursor.
+const request = new CometChat.UsersRequestBuilder().setLimit(30).build();
+const users = await callWithRetry(() => request.fetchNext());
+```
 </Tab>
 <Tab title="JavaScript">
 ```javascript
-async function callWithRetry(apiCall, maxRetries = 3) {
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
+import { CometChat } from "@cometchat/chat-sdk-javascript";
+
+function isRateLimited(error) {
+  if (error === null || typeof error !== "object" || !("code" in error)) {
+    return false;
+  }
+  return error.code === "ERR_TOO_MANY_REQUESTS" ||
+    error.code === "ERR_TOO_MANY_REQUESTS_FOR_AN_APP";
+}
+
+async function callWithRetry(apiCall) {
+  for (let retry = 0; ; retry++) {
     try {
       return await apiCall();
     } catch (error) {
-      if (error.code === "TOO_MANY_REQUEST" && attempt < maxRetries - 1) {
-        const waitTime = Math.pow(2, attempt) * 1000; // 1s, 2s, 4s
-        console.log(`Rate limited. Retrying in ${waitTime / 1000}s...`);
-        await new Promise((resolve) => setTimeout(resolve, waitTime));
-      } else {
-        throw error;
-      }
+      if (!isRateLimited(error) || retry >= 3) throw error;
+      await new Promise((resolve) =>
+        setTimeout(resolve, 1000 * 2 ** retry)
+      );
     }
   }
 }
 
-// Usage
-const users = await callWithRetry(() =>
-  new CometChat.UsersRequestBuilder().setLimit(30).build().fetchNext()
-);
-````
-
+// After initialization and login, reuse this request to preserve its cursor.
+const request = new CometChat.UsersRequestBuilder().setLimit(30).build();
+const users = await callWithRetry(() => request.fetchNext());
+```
 </Tab>
 </Tabs>
 
-## Tips for Staying Within Limits
+## Tips for staying within limits
 
 - **Batch operations** — Space out bulk operations over time instead of firing all at once
-- **Monitor headers** — Check `X-Rate-Limit-Remaining` to proactively slow down before hitting limits
+- **Handle SDK errors** — Use the [classifier above](#handling-rate-limits) for SDK reads. For direct REST calls, use the [REST response headers](/rest-api/rate-limits#rate-limit-response-headers). What the SDK returns does not include these headers.
 - **Avoid frequent login/logout** — Core operations share a lower limit; minimize login cycles
 - **Use pagination** — Fetch data in reasonable page sizes (30-50 items) rather than requesting everything at once
 
@@ -95,20 +113,20 @@ const users = await callWithRetry(() =>
   support if you need higher limits.
 </Note>
 
----
+
 
 ## Next Steps
 
 <CardGroup cols={2}>
   <Card
-    title="Error Codes"
+    title="Error codes"
     icon="triangle-exclamation"
     href="/sdk/javascript/error-codes"
   >
     Complete SDK error code reference
   </Card>
   <Card
-    title="Best Practices"
+    title="Best practices"
     icon="star"
     href="/sdk/javascript/best-practices"
   >
@@ -121,7 +139,7 @@ const users = await callWithRetry(() =>
   >
     Common issues and solutions
   </Card>
-  <Card title="Key Concepts" icon="book" href="/sdk/javascript/key-concepts">
+  <Card title="Key concepts" icon="book" href="/sdk/javascript/key-concepts">
     Learn the core concepts behind CometChat
   </Card>
 </CardGroup>

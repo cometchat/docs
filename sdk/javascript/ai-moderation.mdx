@@ -4,35 +4,20 @@ sidebarTitle: "AI Moderation"
 description: "Automatically moderate chat messages using AI to detect and block inappropriate content in real-time."
 ---
 
-<Accordion title="AI Integration Quick Reference">
+<Accordion title="Quick reference" defaultOpen>
 
-```javascript
-let textMessage = new CometChat.TextMessage(
-  "UID",
-  "Hello",
-  CometChat.RECEIVER_TYPE.USER
-);
-
-// Send message — check moderation status
-CometChat.sendMessage(textMessage).then((message) => {
-  const status = message.getModerationStatus();
-  // CometChat.ModerationStatus.PENDING | APPROVED | DISAPPROVED
-});
-
-// Listen for moderation results
-CometChat.addMessageListener(
-  "MOD_LISTENER",
-  new CometChat.MessageListener({
-    onMessageModerated: (message) => {
-      const status = message.getModerationStatus();
-      // Handle APPROVED or DISAPPROVED
-    }
-  })
-);
-```
-
-**Supported types:** Text, Image, Video messages only
-**Statuses:** `PENDING` → `APPROVED` or `DISAPPROVED`
+| Field | Value |
+| --- | --- |
+| Package and import | `@cometchat/chat-sdk-javascript` · `import { CometChat } from "@cometchat/chat-sdk-javascript";` · [SDK version source](https://github.com/cometchat/docs/blob/main/scripts/llms/facts/javascript.json) |
+| Methods | `CometChat.addMessageListener` — `static addMessageListener(name: string, messageListener: MessageListener): void` |
+|  | `CometChat.removeMessageListener` — `static removeMessageListener(name: string): void` |
+|  | `CometChat.sendMessage` — `static sendMessage(message: TextMessage \| MediaMessage \| CustomMessage \| InteractiveMessage \| any): Promise<TextMessage \| MediaMessage \| CustomMessage \| BaseMessage>` |
+|  | `CometChat.sendMessage` — `static sendMessage(message: any, listener: MessageSentListener): Promise<TextMessage \| MediaMessage \| CustomMessage \| BaseMessage>` |
+| Returns | `CometChat.addMessageListener()` · `CometChat.removeMessageListener()`: Void. Registration and removal are local; nothing is returned.<br/><br/>`CometChat.sendMessage()`: Promise resolving the declared message union, also from the listener overload; success resolves the accepted message. |
+| Prerequisites | `CometChat.addMessageListener()` · `CometChat.removeMessageListener()`: For registration, a listener object and registration ID; for removal, the registered ID. Listeners can register before `CometChat.init()` and login; events need a live session.<br/><br/>`CometChat.sendMessage()`: Signed-in user; a valid message of the declared class. Offline queuing also needs active offline support and a MessageSentListener. |
+| Limits and defaults | None recorded in the facts file. |
+| Errors | `CometChat.addMessageListener()` · `CometChat.removeMessageListener()`: Synchronous; a registration error is caught and logged.<br/><br/>`CometChat.sendMessage()`: Validation, API and send failures reject. For a message queued offline this Promise can reject while the queue still sends it later. |
+| Related | [SDK overview](/sdk/javascript/overview) |
 
 </Accordion>
 
@@ -77,7 +62,7 @@ sequenceDiagram
 | 3. AI Processing  | Moderation service analyzes the content            |
 | 4. Result Event   | `onMessageModerated` event fires with final status |
 
-The `PENDING` here is the moderation status (`getModerationStatus()`). It is separate from the send status: with offline support enabled and a `MessageSentListener`, `onMessagePending` fires first, before the message reaches the server, and `onError` can mean the message is queued, not failed. See [Send While Offline](/sdk/javascript/offline-send).
+The `PENDING` here is the moderation status (`getModerationStatus()`). It is separate from the send status: with offline support enabled and a `MessageSentListener`, `onMessagePending` fires first, before the message reaches the server, and `onError` can mean the message is queued, not failed. See [Send while offline](/sdk/javascript/offline-send).
 
 ## Supported Message Types
 
@@ -270,145 +255,186 @@ Here's a complete implementation showing the full moderation flow:
 <Tabs>
 <Tab title="TypeScript">
 ```typescript
-    class ModerationHandler {
-      constructor() {
-        this.pendingMessages = new Map();
-        this.setupListener();
-      }
+type ModeratedMessage = CometChat.TextMessage | CometChat.MediaMessage;
 
-      setupListener() {
-        CometChat.addMessageListener(
-          "MODERATION_LISTENER",
-          new CometChat.MessageListener({
-            onMessageModerated: (message) => this.onModerated(message)
-          })
-        );
-      }
+type ModerationResult = {
+  messageId: number;
+  status: CometChat.ModerationStatus;
+  approved: boolean;
+  message: ModeratedMessage;
+};
 
-      async sendMessage(receiverUID, text) {
-        const textMessage = new CometChat.TextMessage(
-          receiverUID,
-          text,
-          CometChat.RECEIVER_TYPE.USER
-        );
+class ModerationHandler {
+  private pendingMessages: Map<number, ModeratedMessage> = new Map();
+  private onModerationResult: (result: ModerationResult) => void;
 
-        try {
-          const message = await CometChat.sendMessage(textMessage);
-          const status = message.getModerationStatus();
+  constructor(onModerationResult: (result: ModerationResult) => void) {
+    this.onModerationResult = onModerationResult;
+    this.setupListener();
+  }
 
-          if (status === CometChat.ModerationStatus.PENDING) {
-            // Track pending message
-            this.pendingMessages.set(message.getId(), message);
-            return { success: true, pending: true, message };
+  setupListener(): void {
+    CometChat.addMessageListener(
+      "MODERATION_LISTENER",
+      new CometChat.MessageListener({
+        onMessageModerated: (message: CometChat.BaseMessage) => {
+          if (
+            message instanceof CometChat.TextMessage ||
+            message instanceof CometChat.MediaMessage
+          ) {
+            this.onModerated(message);
           }
-
-          return { success: true, pending: false, message };
-        } catch (error) {
-          return { success: false, error };
         }
+      })
+    );
+  }
+
+  async sendMessage(receiverUID: string, text: string) {
+    const textMessage = new CometChat.TextMessage(
+      receiverUID,
+      text,
+      CometChat.RECEIVER_TYPE.USER
+    );
+
+    try {
+      const message = await CometChat.sendMessage(textMessage);
+
+      if (
+        message instanceof CometChat.TextMessage &&
+        message.getModerationStatus() === CometChat.ModerationStatus.PENDING
+      ) {
+        // Track pending message
+        this.pendingMessages.set(message.getId(), message);
+        return { success: true as const, pending: true, message };
       }
 
-      onModerated(message) {
-        const messageId = message.getId();
-        const status = message.getModerationStatus();
-
-        // Remove from pending
-        this.pendingMessages.delete(messageId);
-
-        // Emit event for UI update
-        this.emit("moderationResult", {
-          messageId,
-          status,
-          approved: status === CometChat.ModerationStatus.APPROVED,
-          message
-        });
-      }
-
-      cleanup() {
-        CometChat.removeMessageListener("MODERATION_LISTENER");
-      }
+      return { success: true as const, pending: false, message };
+    } catch (error: unknown) {
+      return { success: false as const, error };
     }
+  }
 
-    // Usage
-    const handler = new ModerationHandler();
-    const result = await handler.sendMessage("user123", "Hello!");
+  onModerated(message: ModeratedMessage): void {
+    const messageId = message.getId();
+    const status = message.getModerationStatus();
 
-    if (result.pending) {
-      console.log("Message pending moderation...");
-    }
-    ```
+    // Remove from pending
+    this.pendingMessages.delete(messageId);
+
+    // Hand the result to the UI
+    this.onModerationResult({
+      messageId,
+      status,
+      approved: status === CometChat.ModerationStatus.APPROVED,
+      message
+    });
+  }
+
+  cleanup(): void {
+    CometChat.removeMessageListener("MODERATION_LISTENER");
+  }
+}
+
+// Usage
+const handler = new ModerationHandler((result) => {
+  console.log(
+    `Message ${result.messageId} ${result.approved ? "approved" : "not approved"}:`,
+    result.status
+  );
+});
+const result = await handler.sendMessage("user123", "Hello!");
+
+if (result.success && result.pending) {
+  console.log("Message pending moderation...");
+}
+```
 
 </Tab>
 
 <Tab title="JavaScript">
 ```javascript
-    class ModerationHandler {
-      constructor() {
-        this.pendingMessages = new Map();
-        this.setupListener();
-      }
+class ModerationHandler {
+  constructor(onModerationResult) {
+    this.pendingMessages = new Map();
+    this.onModerationResult = onModerationResult;
+    this.setupListener();
+  }
 
-      setupListener() {
-        CometChat.addMessageListener(
-          "MODERATION_LISTENER",
-          new CometChat.MessageListener({
-            onMessageModerated: (message) => this.onModerated(message)
-          })
-        );
-      }
-
-      async sendMessage(receiverUID, text) {
-        const textMessage = new CometChat.TextMessage(
-          receiverUID,
-          text,
-          CometChat.RECEIVER_TYPE.USER
-        );
-
-        try {
-          const message = await CometChat.sendMessage(textMessage);
-          const status = message.getModerationStatus();
-
-          if (status === CometChat.ModerationStatus.PENDING) {
-            // Track pending message
-            this.pendingMessages.set(message.getId(), message);
-            return { success: true, pending: true, message };
+  setupListener() {
+    CometChat.addMessageListener(
+      "MODERATION_LISTENER",
+      new CometChat.MessageListener({
+        onMessageModerated: (message) => {
+          if (
+            message instanceof CometChat.TextMessage ||
+            message instanceof CometChat.MediaMessage
+          ) {
+            this.onModerated(message);
           }
-
-          return { success: true, pending: false, message };
-        } catch (error) {
-          return { success: false, error };
         }
+      })
+    );
+  }
+
+  async sendMessage(receiverUID, text) {
+    const textMessage = new CometChat.TextMessage(
+      receiverUID,
+      text,
+      CometChat.RECEIVER_TYPE.USER
+    );
+
+    try {
+      const message = await CometChat.sendMessage(textMessage);
+
+      if (
+        message instanceof CometChat.TextMessage &&
+        message.getModerationStatus() === CometChat.ModerationStatus.PENDING
+      ) {
+        // Track pending message
+        this.pendingMessages.set(message.getId(), message);
+        return { success: true, pending: true, message };
       }
 
-      onModerated(message) {
-        const messageId = message.getId();
-        const status = message.getModerationStatus();
-
-        // Remove from pending
-        this.pendingMessages.delete(messageId);
-
-        // Emit event for UI update
-        this.emit("moderationResult", {
-          messageId,
-          status,
-          approved: status === CometChat.ModerationStatus.APPROVED,
-          message
-        });
-      }
-
-      cleanup() {
-        CometChat.removeMessageListener("MODERATION_LISTENER");
-      }
+      return { success: true, pending: false, message };
+    } catch (error) {
+      return { success: false, error };
     }
+  }
 
-    // Usage
-    const handler = new ModerationHandler();
-    const result = await handler.sendMessage("user123", "Hello!");
+  onModerated(message) {
+    const messageId = message.getId();
+    const status = message.getModerationStatus();
 
-    if (result.pending) {
-      console.log("Message pending moderation...");
-    }
-    ```
+    // Remove from pending
+    this.pendingMessages.delete(messageId);
+
+    // Hand the result to the UI
+    this.onModerationResult({
+      messageId,
+      status,
+      approved: status === CometChat.ModerationStatus.APPROVED,
+      message
+    });
+  }
+
+  cleanup() {
+    CometChat.removeMessageListener("MODERATION_LISTENER");
+  }
+}
+
+// Usage
+const handler = new ModerationHandler((result) => {
+  console.log(
+    `Message ${result.messageId} ${result.approved ? "approved" : "not approved"}:`,
+    result.status
+  );
+});
+const result = await handler.sendMessage("user123", "Hello!");
+
+if (result.success && result.pending) {
+  console.log("Message pending moderation...");
+}
+```
 
 </Tab>
 
@@ -423,7 +449,7 @@ Here's a complete implementation showing the full moderation flow:
 ## Next Steps
 
 <CardGroup cols={2}>
-  <Card title="Flag Message" icon="flag" href="/sdk/javascript/flag-message">
+  <Card title="Flag message" icon="flag" href="/sdk/javascript/flag-message">
     Allow users to report inappropriate messages manually
   </Card>
   <Card title="AI Agents" icon="robot" href="/sdk/javascript/ai-agents">
