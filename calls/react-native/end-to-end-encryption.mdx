@@ -1,0 +1,164 @@
+---
+title: "End-to-End Encryption"
+sidebarTitle: "End-to-End Encryption"
+sdk_version: "5.x"
+description: "Encrypt call audio and video end to end with CometChat Calls SDK v5 on React Native, rotate keys, and handle encryption events and errors."
+---
+
+<Note>
+**Beta.** End-to-end encryption requires a Calls SDK version later than 5.2.0. A minor release may change its methods, settings, event payloads, and error codes.
+</Note>
+
+Encrypt a call's audio and video with a key that your app supplies. Read [End-to-End Encryption for Calls](/calls/platform/end-to-end-encryption) first. It covers what is protected, how to create and share the key, and which features are unavailable in an encrypted call.
+
+<Warning>
+**Calls that ring through the Push Notifications SDK 2.0 can't be answered encrypted.** While the phone rings, that SDK prepares the session without a key. Joining it with `e2ee` is refused with `SESSION_ALREADY_PREPARED`.
+</Warning>
+
+## Set up your project
+
+The SDK encrypts only with the WebRTC builds it was tested with. A plain `react-native-webrtc` install accepts any 155 build, so an update can install an untested one. Joining then fails with `E2EE_NOT_SUPPORTED`. Pin the tested versions:
+
+1. Install `react-native-webrtc` 155.0.1:
+
+   ```bash
+   npm install --save-exact react-native-webrtc@155.0.1
+   ```
+
+2. Pin the Android build in `android/app/build.gradle`:
+
+   ```groovy
+   configurations.all {
+     resolutionStrategy.force 'org.jitsi:webrtc:155.0.1'
+   }
+   ```
+
+3. Pin the iOS build in your app's target in `ios/Podfile`:
+
+   ```ruby
+   pod 'JitsiWebRTC', '155.0.1'
+   ```
+
+4. Run `pod install` in the `ios` folder.
+
+On Android, the SDK compiles a small C++ library, so the build needs the Android NDK and CMake.
+
+## Check device support
+
+```tsx
+if (!CometChatCalls.isE2EESupported()) {
+  // Offer an unencrypted call instead.
+}
+```
+
+This returns `false` on x86_64 emulators and simulators, and when the app has an untested WebRTC build.
+
+<Warning>
+**With `allowPlainFallback` on, an unsupported device or untested WebRTC build causes no error.** The participant joins unencrypted, and everyone else who allows the fallback stops encrypting too. Check `isE2EESupported()` in your release build.
+</Warning>
+
+## Join an encrypted session
+
+Pass `e2ee` in `sessionSettings`:
+
+```tsx
+<CometChatCalls.Component
+  sessionId={sessionId}
+  sessionSettings={{
+    // ... other settings
+    e2ee: {
+      enabled: true,
+      key: keyFromYourBackend, // the same key for every participant
+      keyIndex: 0,
+    },
+  }}
+/>
+```
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `enabled` | boolean | - | Set to `true` to encrypt the session |
+| `key` | `Uint8Array`, `ArrayBuffer`, or string | - | 16 or 32 bytes, or the same bytes as a base64 string |
+| `keyIndex` | number | `0` | Index of the key, from 0 to 15 |
+| `allowPlainFallback` | boolean | `false` | Continue unencrypted when someone in the call, or this device, can't encrypt. See [Fall back to unencrypted media](/calls/platform/end-to-end-encryption#fall-back-to-unencrypted-media) |
+
+The SDK keeps the key in JavaScript memory until the session ends, because it needs the key to reconnect.
+
+## Prepare an encrypted session
+
+`connect()` and `initiateCall()` take the same `e2ee` settings. Pass them again to the component when you join:
+
+```tsx
+const e2ee = { enabled: true, key: keyFromYourBackend, keyIndex: 0 };
+
+const session = await CometChatCalls.connect(sessionId, { sessionType: 'VIDEO', e2ee });
+
+// When the user joins:
+<CometChatCalls.Component
+  sessionId={sessionId}
+  sessionSettings={{ sessionType: 'VIDEO', e2ee }}
+/>
+```
+
+<Warning>
+**Always pass `e2ee` to the component, even for a prepared session.** A prepared session ends if its prepare fails or nobody joins within 5 minutes. The component then joins directly with the settings you pass. If those settings don't include `e2ee`, that join can be unencrypted.
+</Warning>
+
+## Rotate the key
+
+```tsx
+const { error } = await CometChatCalls.setEncryptionKey(newKey, 1);
+```
+
+To change the key, always use `setEncryptionKey()`. If you pass a different key to `connect()` or the component for a session that is already prepared, the session keeps the old key and returns no error.
+
+Every participant must switch to the same key and index. See [Rotate the key](/calls/platform/end-to-end-encryption#rotate-the-key).
+
+## Listen for encryption events
+
+```tsx
+CometChatCalls.addEventListener('onE2EEFailed', ({ message }) => {
+  console.error('Encryption stopped working:', message);
+  // Call CometChatCalls.leaveSession() if your app can't continue without encryption.
+});
+```
+
+| Event | Payload | Description |
+|-------|---------|-------------|
+| `onE2EEFailed` | `{ message }` | Encryption stopped working after the session was joined or prepared |
+| `onE2EEDecryptionFailed` | `{ participant, mediaType }` | A participant's `audio` or `video` doesn't decrypt, usually because they have a different key |
+| `onE2EEDecryptionRecovered` | `{ participant, mediaType }` | That media decrypts again |
+| `onParticipantE2EEStatusChanged` | `{ participant, encrypted }` | A participant's encryption status became known or changed |
+| `onE2EEFallbackToPlain` | - | The session continues unencrypted. Fires only with `allowPlainFallback` |
+
+`CometChatCalls.isE2EEEnabled()` returns whether the current session was started with encryption. It stays `true` after a fallback, so use `onE2EEFallbackToPlain` to detect one.
+
+## Hide the encryption status
+
+Set `hideE2EEIndicator: true` in `sessionSettings` to hide the status in the call header. The "Not end-to-end encrypted" status, the tile warnings, and the "Encryption failed" message still show.
+
+If your app sets `hideHeaderPanel: true`, the whole header is hidden, including "Not end-to-end encrypted". In that case, listen for `onE2EEFallbackToPlain` and show the status yourself.
+
+## Errors
+
+When the component refuses to join, it shows the reason in place of the call. For the `E2EE_*` codes and `SESSION_ENDED`, it also fires `onConnectionFailed`:
+
+```tsx
+CometChatCalls.addEventListener('onConnectionFailed', ({ name, message }) => {
+  console.error(name, message); // for example, E2EE_NOT_SUPPORTED
+});
+```
+
+`connect()` rejects with `{ name, message }`. `initiateCall()` and `setEncryptionKey()` return the error in `error`.
+
+In a one-to-one call (`isPeerCall`), leaving a prepared session ends the call for the other person too, so pass the key the first time you prepare it.
+
+| Code | Cause | Fix |
+|------|-------|-----|
+| `E2EE_NOT_SUPPORTED` | The device is not arm64, or the app has an untested WebRTC build | [Pin the tested versions](#set-up-your-project) and test on an arm64 device |
+| `E2EE_INVALID_KEY` | The key is missing or malformed, or the index is not from 0 to 15 | Pass 16 or 32 bytes and a valid index |
+| `E2EE_FAILED` | The encryption could not start, or `setEncryptionKey()` failed | Join again with the key. After a failed rotation, try it again. If `onE2EEFailed` also fired, leave and join again |
+| `E2EE_NOT_ENABLED` | `setEncryptionKey()` was called with no encrypted session | Call it during an encrypted session |
+| `SESSION_ALREADY_ACTIVE` | A session is already live. `connect()` and `initiateCall()` always return it then, and the component does if its encryption settings differ | Leave the live session first |
+| `SESSION_ALREADY_PREPARED` | The session is prepared without encryption, or with another `allowPlainFallback` | Leave it, then call `connect()` again with the key |
+| `SESSION_ENDED` | The encrypted prepared session is no longer live | Call `connect()` again with the key, or pass `e2ee` to the component |

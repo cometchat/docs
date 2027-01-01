@@ -1,0 +1,156 @@
+---
+title: "End-to-End Encryption"
+sidebarTitle: "End-to-End Encryption"
+sdk_version: "5.x"
+description: "Encrypt call audio and video end to end with CometChat Calls SDK v5 on JavaScript, rotate keys, and handle encryption events and errors."
+---
+
+<Note>
+**Beta.** End-to-end encryption requires a Calls SDK version later than 5.2.0. A minor release may change its methods, settings, event payloads, and error codes.
+</Note>
+
+Encrypt a call's audio and video with a key that your app supplies. Read [End-to-End Encryption for Calls](/calls/platform/end-to-end-encryption) first. It covers what is protected, how to create and share the key, and which features are unavailable in an encrypted call.
+
+## Check browser support
+
+```javascript
+if (!CometChatCalls.isE2EESupported()) {
+  // Offer an unencrypted call, or ask the user to switch browsers.
+}
+```
+
+| Browser | Minimum version | Platforms |
+|---------|-----------------|-----------|
+| Chrome, Edge, and other Chromium browsers | 141 | Windows, macOS, Linux, Android |
+| Firefox | 142 | Windows, macOS, Linux, Android |
+| Safari | 26.4 | macOS |
+
+No browser on iPhone or iPad is supported. Encrypted calls use more CPU and battery in Safari, because Safari encodes VP8 video in software.
+
+## Allow the worker in your Content Security Policy
+
+The encryption runs in a Web Worker that starts from a `blob:` URL. If your site sets a Content Security Policy, allow it:
+
+```
+worker-src blob:;
+```
+
+If your policy has no `worker-src`, add `blob:` to the first of `child-src`, `script-src`, and `default-src` that it sets. If the policy blocks the worker, the join fails with `E2EE_FAILED`.
+
+## Join an encrypted session
+
+Pass `e2ee` in the session settings:
+
+```javascript
+const { error } = await CometChatCalls.joinSession(
+  callToken,
+  {
+    // ... other settings
+    e2ee: {
+      enabled: true,
+      key: keyFromYourBackend, // the same key for every participant
+      keyIndex: 0,
+    },
+  },
+  container
+);
+
+if (error) {
+  console.error(error.name, error.message); // for example, E2EE_NOT_SUPPORTED
+}
+```
+
+| Property | Type | Default | Description |
+|----------|------|---------|-------------|
+| `enabled` | Boolean | - | Set to `true` to encrypt the session |
+| `key` | `Uint8Array`, `ArrayBuffer`, String, or `CryptoKey` | - | 16 or 32 bytes, the same bytes as a base64 string, or an AES-GCM `CryptoKey` with the `encrypt` and `decrypt` usages |
+| `keyIndex` | Number | `0` | Index of the key, from 0 to 15 |
+| `allowPlainFallback` | Boolean | `false` | Continue unencrypted when someone in the call, or this browser, can't encrypt. See [Fall back to unencrypted media](/calls/platform/end-to-end-encryption#fall-back-to-unencrypted-media) |
+
+Prefer bytes or a non-extractable `CryptoKey` to a base64 string. The SDK copies the bytes, so you can overwrite yours after the call returns. JavaScript can't overwrite a string.
+
+## Encrypt a ringing call
+
+Pass the same `e2ee` settings when you prepare the session: in `sessionSettings` for `initiateCall()` on the caller, and to `connect()` on the callee.
+
+```javascript
+// Rejects with { name, message }, for example E2EE_NOT_SUPPORTED.
+const session = await CometChatCalls.connect(sessionId, {
+  sessionType: "VIDEO",
+  isPeerCall: true,
+  e2ee: { enabled: true, key: keyFromYourBackend, keyIndex: 0 },
+});
+
+// When the user answers. The prepared session already has its key.
+const { error } = await session.join(container);
+```
+
+If the prepare fails or expires, its key is dropped and `session.join(container)` returns `SESSION_ENDED`. Prepare or join again with the key.
+
+<Warning>
+If your app falls back to `joinSession()` when a prepare fails, as the [ringing example](/calls/javascript/ringing#answer-a-call) does, pass `e2ee` there too. A `joinSession()` without `e2ee` joins unencrypted.
+</Warning>
+
+## Rotate the key
+
+```javascript
+const { error } = await CometChatCalls.setEncryptionKey(newKey, 1);
+```
+
+To change the key, always use `setEncryptionKey()`. Calling `connect()` again for a prepared session, or `joinSession()` again for a live one, keeps the old key and returns no error.
+
+Every participant must switch to the same key and index. See [Rotate the key](/calls/platform/end-to-end-encryption#rotate-the-key).
+
+## Listen for encryption events
+
+```javascript
+CometChatCalls.addEventListener("onE2EEFailed", ({ message }) => {
+  console.error("Encryption stopped working:", message);
+  // Call CometChatCalls.leaveSession() if your app can't continue without encryption.
+});
+
+CometChatCalls.addEventListener("onE2EEDecryptionFailed", ({ participant, mediaType }) => {
+  console.warn(`Can't decrypt ${mediaType} from ${participant.name}`);
+});
+```
+
+| Event | Payload | Description |
+|-------|---------|-------------|
+| `onE2EEFailed` | `{ message }` | Encryption stopped working after the session was joined or prepared |
+| `onE2EEDecryptionFailed` | `{ participant, mediaType }` | A participant's `audio` or `video` doesn't decrypt, usually because they have a different key |
+| `onE2EEDecryptionRecovered` | `{ participant, mediaType }` | That media decrypts again |
+| `onParticipantE2EEStatusChanged` | `{ participant, encrypted }` | A participant's encryption status became known or changed |
+| `onE2EEFallbackToPlain` | - | The session continues unencrypted. Fires only with `allowPlainFallback` |
+
+After `onE2EEFailed`, media is never sent unencrypted. The call may continue without media. If the failure stops the media connection from starting, the SDK leaves the session.
+
+`CometChatCalls.isE2EEEnabled()` returns whether the current session was started with encryption. It stays `true` after a fallback, so use `onE2EEFallbackToPlain` to detect one.
+
+## Hide the encryption status
+
+Set `hideE2EEIndicator: true` in the session settings to hide the status in the call header. The "Not end-to-end encrypted" status, the tile warnings, and the "Encryption failed" message still show.
+
+If your app sets `hideHeaderPanel: true`, the whole header is hidden, including "Not end-to-end encrypted". In that case, listen for `onE2EEFallbackToPlain` and show the status yourself.
+
+## Errors
+
+The error code is in `error.name`. `connect()` rejects with `{ name, message }`, and the other methods return the error in `error`. If the prepare fails after `initiateCall()` succeeds, the error is only in `data.session.error`.
+
+In a one-to-one call (`isPeerCall`), leaving a prepared session ends the call for the other person too, so pass the key the first time you prepare it.
+
+| Code | Cause | Fix |
+|------|-------|-----|
+| `E2EE_NOT_SUPPORTED` | The browser isn't supported, or the page loaded another copy of lib-jitsi-meet | Check `isE2EESupported()` before you join |
+| `E2EE_INVALID_KEY` | The key is missing or malformed, or the index is not from 0 to 15 | Pass 16 or 32 bytes and a valid index |
+| `E2EE_FAILED` | The encryption could not start, often because the Content Security Policy blocks `blob:` workers | Check your [Content Security Policy](#allow-the-worker-in-your-content-security-policy), then join again. If `session.join()` returned it, call `session.leave()` first |
+| `E2EE_NOT_ENABLED` | `setEncryptionKey()` was called with no encrypted session, or the session ended first | Call it during an encrypted session |
+| `SESSION_ALREADY_ACTIVE` | A session is already live, and this call is for another session or has different encryption settings | Leave the live session first |
+| `SESSION_ALREADY_PREPARED` | `connect()` asked for encryption, but the session is prepared without it or with another `allowPlainFallback`. `joinSession()` also returns it while any session is prepared | Call `session.leave()`, then `connect()` again with the key. After `joinSession()`, use `session.join(container)` instead |
+| `SESSION_CANCELLED` | The encrypted prepare was cancelled or replaced | Call `connect()` again with the key |
+| `SESSION_ENDED` | The encrypted prepared session is no longer live | Call `connect()` or `joinSession()` again with the key |
+
+When an encrypted `initiateCall()` returns `SESSION_ALREADY_ACTIVE` or `SESSION_CANCELLED`, the call may already exist and be ringing. If `error.details.sessionId` is set, cancel that call with `endCall()`.
+
+## Known limitation
+
+In large calls, a decryption warning or event can name a participant who has left instead of the current one. The media stays encrypted.

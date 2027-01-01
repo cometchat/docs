@@ -1,0 +1,119 @@
+---
+title: "End-to-End Encryption"
+sidebarTitle: "End-to-End Encryption"
+sdk_version: "5.x"
+description: "Encrypt call audio and video end to end with CometChat Calls SDK v5 on iOS, rotate keys, and handle encryption events and errors."
+---
+
+<Note>
+**Beta.** End-to-end encryption requires a Calls SDK version later than 5.2.0. A minor release may change its methods, settings, event payloads, and error codes.
+</Note>
+
+Encrypt a call's audio and video with a key that your app supplies. Read [End-to-End Encryption for Calls](/calls/platform/end-to-end-encryption) first. It covers what is protected, how to create and share the key, and which features are unavailable in an encrypted call.
+
+<Warning>
+**Calls that ring through the Push Notifications SDK 2.0 can't be answered encrypted.** While the phone rings, that SDK prepares the session without a key. Joining it with `setE2EE` fails with `SESSION_ALREADY_PREPARED`.
+</Warning>
+
+## Check device support
+
+`CometChatCalls.isE2EESupported()` returns `true` on arm64 devices and on simulators on Apple silicon Macs. It returns `false` on x86_64 simulators, and when the app loads a WebRTC build other than the one that ships with the SDK.
+
+## Join an encrypted session
+
+Call `setE2EE` with the key and its index when you build the session settings:
+
+```swift
+let key: Data = keyFromYourBackend() // 16 or 32 bytes, the same for every participant
+
+do {
+    let sessionSettings = try SessionSettingsBuilder()
+        .setSessionType(.video)
+        .setE2EE(key, keyIndex: 0)
+        .build()
+
+    CometChatCalls.joinSession(
+        sessionID: sessionId,
+        callSetting: sessionSettings,
+        container: callViewContainer,
+        onSuccess: { message in
+            print("Joined session")
+        },
+        onError: { error in
+            print("Failed: \(error?.errorCode ?? "")") // for example, E2EE_NOT_SUPPORTED
+        }
+    )
+} catch {
+    print("Invalid key or key index: \(error)")
+}
+```
+
+<Warning>
+**Create a new `SessionSettingsBuilder()` for each encrypted session.** `CometChatCalls.sessionSettingsBuilder` is one shared builder. If you call `setE2EE` on it, encryption stays on for every later call that uses it, and those calls fail with `E2EE_INVALID_KEY` because the key was already used.
+</Warning>
+
+- `setE2EE` copies the key, so you can overwrite your `Data` after it returns.
+- `setE2EE` throws a `CometChatCallException` with the code `E2EE_INVALID_KEY` if the key is not 16 or 32 bytes, or the index is not from 0 to 15.
+- `onSuccess` means that the call view is on screen, not that the encryption has started. If the encryption can't start, `onE2EEFailed` fires and the call doesn't start. `onSessionLeft` may not fire, so close your call screen in `onE2EEFailed`. To retry, call `CallSession.shared.leave()` and join with new settings.
+
+To let the call continue unencrypted when someone in the call, or this device, can't encrypt, also call `setE2EEAllowPlainFallback(true)`. Read [Fall back to unencrypted media](/calls/platform/end-to-end-encryption#fall-back-to-unencrypted-media) before you turn it on.
+
+<Warning>
+**With the fallback on, an unsupported device or untested WebRTC build causes no error.** The participant joins unencrypted, and everyone else who allows the fallback stops encrypting too. Check `isE2EESupported()` in your release build.
+</Warning>
+
+## Prepare an encrypted session
+
+`connect` and `initiateCall` accept the same settings. The session they prepare is encrypted, and `joinSession` then joins it with the key, key index, and fallback setting it was prepared with. `joinSession` ignores the ones you pass and returns no error. To change the key, use `setEncryptionKey`. To change the fallback setting, leave the session and prepare it again.
+
+<Warning>
+**Always pass settings with `setE2EE` to `joinSession`, even for a prepared session.** A prepared session ends if its prepare fails or nobody joins within 5 minutes, and `joinSession` then joins directly with the settings you pass:
+
+- With settings that never had `setE2EE`, that join is unencrypted.
+- With the same settings object you gave `connect`, it fails with `E2EE_INVALID_KEY`, because the key was already used. Build new settings with the key and retry.
+</Warning>
+
+## Rotate the key
+
+```swift
+CallSession.shared.setEncryptionKey(newKey, keyIndex: 1, onSuccess: {
+    print("New key in use")
+}, onError: { error in
+    print("Rotation failed: \(error?.errorCode ?? "")")
+})
+```
+
+Every participant must switch to the same key and index. See [Rotate the key](/calls/platform/end-to-end-encryption#rotate-the-key).
+
+## Listen for encryption events
+
+These callbacks are on `MediaEventsListener`, except `onParticipantE2EEStatusChanged`, which is on `ParticipantEventListener`. See [Events](/calls/ios/events) for how to register them.
+
+| Event | Parameters | Description |
+|-------|------------|-------------|
+| `onE2EEFailed(message:)` | `String` | The encryption could not start, or stopped working |
+| `onE2EEDecryptionFailed(participant:mediaType:)` | `Participant`, `String` | A participant's `audio` or `video` doesn't decrypt, usually because they have a different key |
+| `onE2EEDecryptionRecovered(participant:mediaType:)` | `Participant`, `String` | That media decrypts again |
+| `onE2EEFallbackToPlain()` | - | The session continues unencrypted. Fires only with `setE2EEAllowPlainFallback(true)` |
+| `onParticipantE2EEStatusChanged(participant:encrypted:)` | `Participant`, `Bool` | A participant's encryption status became known or changed |
+
+If encryption stops working during a call, the call can continue, but media is never sent unencrypted. Call `CallSession.shared.leave()` if your app can't continue without encryption.
+
+`CallSession.shared.isE2EEEnabled()` returns whether the live session was started with encryption. It stays `true` after a fallback, so use `onE2EEFallbackToPlain()` to detect one.
+
+The call header shows "Not end-to-end encrypted" after a fallback. `hideHeaderPanel(true)` hides that status too. In that case, listen for `onE2EEFallbackToPlain()` and show the status yourself.
+
+## Errors
+
+`CometChatCallException.errorCode` holds one of these codes:
+
+| Code | Cause | Fix |
+|------|-------|-----|
+| `E2EE_NOT_SUPPORTED` | The device is not arm64, or the app loaded an untested WebRTC build | See [Check device support](#check-device-support) |
+| `E2EE_INVALID_KEY` | The key or index is malformed, or the settings object's key was already used | Build new settings with 16 or 32 bytes and an index from 0 to 15 |
+| `E2EE_NOT_ENABLED` | `setEncryptionKey` was called with no encrypted session, or the session ended first | Call it during an encrypted session |
+| `E2EE_FAILED` | `connect` couldn't start the encryption. Or a key rotation failed, wasn't confirmed within 30 seconds, or was refused because 16 are waiting | After `connect`, prepare again with new settings. After a rotation, try again. A rotation that timed out may still apply later. If `onE2EEFailed` also fired, leave and join again |
+| `SESSION_ALREADY_ACTIVE` | `connect` or `initiateCall` was called during a live call | Leave the live session first |
+| `SESSION_ALREADY_PREPARED` | The session is prepared without encryption | Leave it, then call `connect` again with the key |
+
+In a one-to-one call (`isPeerCall`), leaving a prepared session ends the call for the other person too, so pass the key the first time you prepare it.
