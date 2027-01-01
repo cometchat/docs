@@ -3,12 +3,12 @@ title: "Custom Providers"
 description: "Send CometChat email notifications through a custom webhook provider with payload fields, credentials, and secure endpoint setup."
 ---
 
-Use a custom provider to send CometChat email notifications through any gateway via webhook. SendGrid is built-in; choose custom when you want another service or your own SMTP bridge.
+Use a custom provider to send CometChat email notifications through any gateway via webhook. SendGrid, Mailgun, and Postmark are built-in; choose custom when you want another service or your own SMTP bridge.
 
 ## Prerequisites
 
 1. Public `https://` webhook that accepts `POST` JSON.
-2. Return `200 OK` within ~2 seconds (do heavy work async).
+2. Return `200 OK` within ~2 seconds (do heavy work async). [Campaign emails](#campaign-emails) allow 5 seconds.
 3. Secure the endpoint (recommended): Basic Auth or a verified signature. With Basic Auth, the request includes:
 
 ```html
@@ -127,14 +127,48 @@ Example: if a group has 100 members, your webhook receives 100 POSTs.
 
 </Tabs>
 
-#### Sample server-side code
+## Campaign emails
+
+If you send [Campaigns](/campaigns) by email and your custom provider is the one that sends them, the same webhook receives a **different payload**. Check the `trigger` value to tell them apart:
+
+| `trigger` | Sent for | Content |
+| --- | --- | --- |
+| `email-notification-payload-generated` | Unread messages | `messages`, for you to turn into an email |
+| `campaign-email-delivery` | Campaigns | `subject` and `htmlContent`, ready to send |
+
+```json
+{
+  "trigger": "campaign-email-delivery",
+  "appId": "app123",
+  "data": {
+    "to": "andrew-joseph@example.com", // Present if "Trigger only if email address is stored with CometChat" is enabled
+    "receiver": "cometchat-uid-1",
+    "subject": "Your order has shipped",
+    "htmlContent": "<html>...</html>",
+    "campaignId": "campaign-id",
+    "notificationId": "notification-id"
+  }
+}
+```
+
+- `to` is the email address itself, not an object. `receiver` is the user's UID.
+- The payload has no `region` or `webhook` field.
+- Campaigns only reach users whose email address is [stored with CometChat](/notifications/email-integration#4-store-contact-details), whatever the toggle is set to.
+- Respond with a `2xx` status within 5 seconds, instead of the 2 seconds for unread message emails. Any other response, or a timeout after the request was sent, marks the email as **Unconfirmed**. CometChat doesn't retry it, because it may already have been sent.
+
+<Warning>
+If your webhook rejects triggers it doesn't recognize, update it before you send email campaigns. Otherwise your campaign emails won't be sent.
+</Warning>
+
+## Sample server-side code
 
 ```javascript
 const express = require('express');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.use(express.json());
+// Campaign emails include the full HTML, which can exceed the default 100 KB limit
+app.use(express.json({ limit: '1mb' }));
 
 // Optional: Basic authentication middleware
 const basicAuth = (req, res, next) => {
@@ -166,9 +200,31 @@ const triggerEmailNotification = async (to, data) => {
   await sendEmail(email, subject, data.messages);
 };
 
+const sendCampaignEmail = async ({ to, receiver, subject, htmlContent }) => {
+  // Your implementation to fetch Email ID when it isn't in the payload
+  const email = to ?? (await fetchEmailIDFor(receiver));
+
+  // Your implementation for sending the email
+  await sendHtmlEmail(email, subject, htmlContent);
+};
+
 app.post('/webhook', basicAuth, (req, res) => {
   const { trigger, data, appId, region, webhook } = req.body || {};
   const { to } = data || {};
+
+  // Campaign emails arrive with their own trigger and ready-to-send HTML
+  if (trigger === 'campaign-email-delivery') {
+    sendCampaignEmail(data).catch((error) => {
+      console.error(
+        'Something went wrong while sending campaign email for',
+        appId,
+        data.receiver,
+        error.message
+      );
+    });
+
+    return res.status(200).json({ message: 'Webhook received successfully' });
+  }
 
   if (
     trigger !== 'email-notification-payload-generated' ||
