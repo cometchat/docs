@@ -12,6 +12,7 @@ description: "Set up CometChat JavaScript SDK offline support in an Electron app
 //   npx @electron/rebuild -f -w better-sqlite3-multiple-ciphers
 
 // main.js (main process)
+const path = require("path");
 const { app, BrowserWindow } = require("electron");
 const { registerOfflineIpc } = require("@cometchat/chat-sdk-javascript/electron/main");
 
@@ -19,8 +20,9 @@ app.whenReady().then(() => {
   registerOfflineIpc({ allowedOrigins: ["file://"] }); // the origins your renderer loads from
   const win = new BrowserWindow({
     webPreferences: {
-      // From v4.4.0: the SDK's own preload, which works with sandbox: true.
-      preload: require.resolve("@cometchat/chat-sdk-javascript/electron/sandboxed-preload"),
+      // Your preload, bundled (see "Install the bridge from a preload"). It calls installCometChatBridge()
+      // from "@cometchat/chat-sdk-javascript/electron/preload".
+      preload: path.join(__dirname, "preload.js"),
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
@@ -56,14 +58,14 @@ You set up three things, then turn offline on as usual:
 
 | | Version |
 |---|---|
-| CometChat JavaScript SDK | 4.3.1 or later. The ready-made sandboxed preload (`electron/sandboxed-preload`) is in v4.4.0 and later. |
+| CometChat JavaScript SDK | 4.3.1 |
 | Electron | 20 or later, checked in the main process. On older versions offline stays off. The SDK is tested on Electron 43 to 46. |
 | `better-sqlite3-multiple-ciphers` | 9.0.0 or later. |
 
-The SDK declares `electron`, `better-sqlite3-multiple-ciphers` and (from v4.4.0) `better-sqlite3` as optional peer dependencies with no version range. npm doesn't install optional peers, so you install the driver yourself. The version checks above run when offline opens, not at install time.
+The SDK declares `electron` and `better-sqlite3-multiple-ciphers` as optional peer dependencies with no version range. npm doesn't install optional peers, so you install the driver yourself. The version checks above run when offline opens, not at install time.
 
 <Note>
-**Electron 42 and older is deprecated for offline from v4.4.0.** It keeps working in every 4.x release, and the main process logs one warning when offline opens. Chat SDK v5 will need a tested Electron version, 43 or later.
+**Chat SDK 5.0.0 needs Electron 43 or later for offline.** SDK 4.x works with Electron 20 or later. For a new app, start with Electron 43 or later.
 </Note>
 
 ## 1. Install the SQLite driver
@@ -137,37 +139,16 @@ With neither option, the SDK trusts the first origin that opens a cache, keeps t
 
 ## 3. Install the bridge from a preload
 
-The bridge adds `window.cometchatDb` and `window.cometchatNative` through `contextBridge`. The window needs `contextIsolation: true` and `nodeIntegration: false`, which are Electron's defaults. Pick the option that matches your app.
+The bridge adds `window.cometchatDb` and `window.cometchatNative` through `contextBridge`. The window needs `contextIsolation: true` and `nodeIntegration: false`, which are Electron's defaults.
 
-### If you don't have a preload (v4.4.0 and later)
-
-Point the window at the SDK's ready-made preload. It's a single file that only requires `electron`, so it works in a sandboxed window (`sandbox: true`, Electron's default since version 20).
-
-```javascript
-const win = new BrowserWindow({
-  webPreferences: {
-    preload: require.resolve("@cometchat/chat-sdk-javascript/electron/sandboxed-preload"),
-    sandbox: true,
-    contextIsolation: true,
-    nodeIntegration: false,
-  },
-});
-```
-
-<Tip>
-If a bundler builds your main process, `require.resolve` must still return a real file path. Leave the SDK out of the main bundle (mark it external), or copy `node_modules/@cometchat/chat-sdk-javascript/dist/electron/sandboxed-preload.js` into your build and point `preload` at the copy.
-</Tip>
-
-### If you have your own preload
-
-Call `installCometChatBridge()` from it:
+Call `installCometChatBridge()` from your preload. If your app has none, this is the whole file:
 
 ```javascript
 // preload.js
 const { installCometChatBridge } = require("@cometchat/chat-sdk-javascript/electron/preload");
 
 installCometChatBridge();
-// ...the rest of your preload
+// ...the rest of your preload, if you have one
 ```
 
 In a sandboxed window, a preload can only `require` `electron` and a few built-in modules (`events`, `timers`, `url`). The `require` above then fails with "module not found", and the bridge isn't installed. To keep the sandbox, bundle your preload so the SDK's code is inlined and only `electron` stays external. With webpack, for example:
@@ -218,10 +199,9 @@ To fix it, run a keyring (GNOME Keyring or KWallet), or choose one with Electron
 **macOS during development.** The Keychain entry belongs to the Electron binary that created it. After an Electron upgrade, macOS may ask for the login keychain password the first time the new binary reads the key. If you delete the entry, the SDK can't unseal the old key. It then rebuilds the cache and messages sync again from the server, but unsent messages are lost (see [Cache resets on key loss](/sdk/javascript/offline-encryption#cache-resets-on-key-loss)).
 
 **Electron versions.** Electron 45 deprecated `safeStorage`'s synchronous calls, and Electron 46 removes them.
-- From v4.4.0, the SDK uses the asynchronous calls wherever Electron has them (Electron 42 and later), so Electron 45 logs no deprecation warnings.
-- Up to 4.3.x, the SDK works on Electron 46, but on Electron 45 it logs two deprecation warnings when offline opens.
-- A key sealed by the synchronous calls opens with the asynchronous ones, so upgrading the SDK or Electron keeps the cache.
-- Moving an app back below Electron 42 after that can make the SDK rebuild the cache once.
+- SDK 4.3.1 works on Electron 46, where it uses the asynchronous calls. On Electron 45 it logs two deprecation warnings when offline opens.
+- A key sealed by the synchronous calls opens with the asynchronous ones, so upgrading Electron keeps the cache.
+- Moving an app back from Electron 46 to an older version can make the SDK rebuild the cache once.
 
 ## Where the data lives
 
@@ -238,7 +218,7 @@ The SDK logs each of these in the renderer's console unless a row says otherwise
 
 | What you see | Cause | Fix |
 |---|---|---|
-| `atRest` is `"FIELD_AES_GCM"`, or `window.cometchatDb` is `undefined` | The preload didn't install the bridge, so the SDK uses the browser store. | Check the window's `preload` path. In a sandboxed window, use `electron/sandboxed-preload` or bundle your preload. The renderer console and the `preload-error` event on `webContents` show the preload's error. |
+| `atRest` is `"FIELD_AES_GCM"`, or `window.cometchatDb` is `undefined` | The preload didn't install the bridge, so the SDK uses the browser store. | Check the window's `preload` path. In a sandboxed window, bundle your preload. The renderer console and the `preload-error` event on `webContents` show the preload's error. |
 | Main-process warning: "registerOfflineIpc was given neither `allowedOrigins` nor `isTrustedSender`" | No origin rule was given. | Pass `allowedOrigins`. |
 | "the Electron main process rejected this sender; running online-only" | The page's origin isn't in `allowedOrigins`, `isTrustedSender` returned `false`, or the call came from an iframe. | Add the origin exactly as in the table in step 2. |
 | An error naming `NODE_MODULE_VERSION`, or "built for a different Node ABI" | The driver was compiled for Node, not for your Electron. | Rebuild it with `@electron/rebuild` (step 1). |
@@ -246,7 +226,6 @@ The SDK logs each of these in the renderer's console unless a row says otherwise
 | "Electron native backend unavailable, falling back to IndexedDB" | Encryption is off, and neither driver could load. | Install a driver and rebuild it for Electron. |
 | An error mentioning `'basic_text'` or "no keyring" (Linux) | No OS keyring is running. | Run a keyring, or pass `--password-store`. |
 | "needs Electron 20 or later" | The main process runs an older Electron. | Upgrade Electron. |
-| Main-process warning: "is tested on Electron 43 to 46" (v4.4.0 and later) | The app runs Electron 20 to 42. Offline still works. | Upgrade to Electron 43 or later before you move to Chat SDK v5. |
 | "needs better-sqlite3-multiple-ciphers 9.0.0 or later" | The driver is older than 9.0.0. | Upgrade the driver. |
 
 When encryption can't run, offline stays off for that session by default. With `encryptionFailureBehavior: PLAINTEXT_FALLBACK`, the SDK opens an unencrypted cache instead.
